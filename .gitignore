@@ -117,3 +117,5 @@ app-web/node_modules/
 
 # Remotion's Chrome Headless Shell download (film.mjs renders from the folder it runs in)
 .remotion/
+
+lib/webp/
