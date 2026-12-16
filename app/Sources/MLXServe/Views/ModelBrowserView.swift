@@ -353,7 +353,7 @@ private struct MiniCapability: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
-        .glassEffect(.regular, in: .rect(cornerRadius: 6))
+        .sequoiaGlassRect(cornerRadius: 6)
         .allowsHitTesting(false)
     }
 

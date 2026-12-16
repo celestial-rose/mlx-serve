@@ -34,7 +34,7 @@ struct SlashSkillMenu: View {
         // Glass is a backdrop, not a clip: the selected row's square highlight
         // would otherwise poke past the rounded corner.
         .clipShape(.rect(cornerRadius: 12))
-        .glassEffect(.regular, in: .rect(cornerRadius: 12))
+        .sequoiaGlassRect(cornerRadius: 12)
     }
 }
 

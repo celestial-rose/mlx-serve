@@ -7,6 +7,7 @@ const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
 const naxSdpaPreferred = @import("sdpa.zig").naxSdpaPreferred;
+const macosProductVersion = @import("../../../mlx/device.zig").macosProductVersion;
 
 // ── Fused head_dim-256 prefill attention (flash-style Metal kernel) ──
 //
@@ -76,7 +77,17 @@ fn getAttn256Kernel() !mlx.mlx_fast_metal_kernel {
 
 
 pub fn fused256Enabled() bool {
-    return fused256_override orelse true;
+    if (fused256_override) |v| return v;
+    // Metal 3.2 JIT on macOS < 26 (Sequoia) fails compiling msv_attn_p256; fall back cleanly to composed SDPA.
+    var ver_buf: [64]u8 = undefined;
+    if (macosProductVersion(&ver_buf)) |ver| {
+        var it = std.mem.splitScalar(u8, ver, '.');
+        if (it.next()) |maj_str| {
+            const maj = std.fmt.parseInt(u32, maj_str, 10) catch 0;
+            if (maj > 0 and maj < 26) return false;
+        }
+    }
+    return true;
 }
 
 /// Plain-CAUSAL dispatch mode. Default `.all` since the kv-chunk dispatch

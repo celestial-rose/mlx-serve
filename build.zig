@@ -33,7 +33,7 @@ pub fn build(b: *std.Build) void {
     // floor (glibc has no 26.2) and break the native Linux graph.
     const target = b.standardTargetOptions(.{
         .default_target = if (builtin.os.tag == .macos) .{
-            .os_version_min = .{ .semver = .{ .major = 26, .minor = 2, .patch = 0 } },
+            .os_version_min = .{ .semver = .{ .major = 15, .minor = 0, .patch = 0 } },
         } else .{},
     });
     const optimize = b.standardOptimizeOption(.{});

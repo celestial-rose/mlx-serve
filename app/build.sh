@@ -3,7 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_NAME="MLX-Serve"
+APP_NAME="${APP_NAME:-MLX-Serve}"
 BUNDLE_ID="com.dalcu.mlx-core"
 
 # FAST_DEV=1 trades everything a RELEASE needs for iteration speed: an
@@ -102,14 +102,18 @@ fi
 
 # Brewfile tools (cmake builds mlx, webp links into mlx-serve). Homebrew itself
 # needs an interactive sudo install, so its absence stops the build by name.
-if ! command -v brew >/dev/null 2>&1; then
-    echo "ERROR: Homebrew not found — it provides cmake + webp (Brewfile). Install it, then re-run:"
-    echo '       /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+if [ -d "$PROJECT_ROOT/lib/webp/lib" ]; then
+    echo "→ Using local staged lib/webp (no Homebrew required)"
+    ZIG_WEBP_FLAGS=(-Dwebp-prefix="$PROJECT_ROOT/lib/webp")
+elif command -v brew >/dev/null 2>&1; then
+    if ! brew bundle check --file="$PROJECT_ROOT/Brewfile" >/dev/null 2>&1; then
+        echo "→ Installing Brewfile dependencies (cmake, webp)..."
+        brew bundle install --file="$PROJECT_ROOT/Brewfile"
+    fi
+    ZIG_WEBP_FLAGS=()
+else
+    echo "ERROR: Neither lib/webp nor Homebrew found."
     exit 1
-fi
-if ! brew bundle check --file="$PROJECT_ROOT/Brewfile" >/dev/null 2>&1; then
-    echo "→ Installing Brewfile dependencies (cmake, webp)..."
-    brew bundle install --file="$PROJECT_ROOT/Brewfile"
 fi
 
 MAS="${MAS:-0}"
@@ -146,7 +150,7 @@ YM="$(TZ=America/New_York date +%y.%-m)"
 if [ "$FAST_DEV" = "1" ] || [ "$IDENTITY" = "-" ]; then
     # The newest release tag behind HEAD (the plist's version without one): `mlx-serve --version` names the plugin
     # kit the app downloads, so a source build must report the release its code is (scripts/dev-version.sh).
-    CALVER="$(bash "$PROJECT_ROOT/scripts/dev-version.sh" "$PROJECT_ROOT" "$INFO_PLIST_SRC" 2>/dev/null || echo "${YM}.0")"
+    CALVER="${CALVER:-$(bash "$PROJECT_ROOT/scripts/dev-version.sh" "$PROJECT_ROOT" "$INFO_PLIST_SRC" 2>/dev/null || echo "${YM}.0")}"
 else
     # `gh` is the only thing that knows what has already been published, so its
     # failure is not defaultable. It used to end in `|| echo "0"`, which turns a
@@ -226,9 +230,9 @@ build_engine() {
     local start=$SECONDS
     DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build "${ZIG_OPT[@]}" -Dversion="$MLX_SERVE_VERSION" \
       -Dmlx-c-version="${mlxc_version:-unknown}" -Dllama-tag="${llama_tag:-unknown}" \
-      ${ZIG_MODE_FLAGS[@]+"${ZIG_MODE_FLAGS[@]}"} 2>&1 | tail -3
+      ${ZIG_WEBP_FLAGS[@]+"${ZIG_WEBP_FLAGS[@]}"} ${ZIG_MODE_FLAGS[@]+"${ZIG_MODE_FLAGS[@]}"} 2>&1 | tail -3
     # The bundled guest agent (static aarch64-linux ELF) rides inside the app.
-    DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build vz-agent 2>&1 | tail -1
+    DEVELOPER_DIR="$ZIG_DEVELOPER_DIR" "$ZIG" build vz-agent ${ZIG_WEBP_FLAGS[@]+"${ZIG_WEBP_FLAGS[@]}"} 2>&1 | tail -1
     echo "  Zig build done in $((SECONDS - start))s"
 }
 echo "→ Building mlx-serve (Zig) in the background — log: $ZIG_LOG"
@@ -387,6 +391,8 @@ cp "$PROJECT_ROOT/$MLX_BIN" "$CONTENTS/MacOS/mlx-serve"
 cp "$INFO_PLIST_SRC" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $CALVER" "$CONTENTS/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $CALVER" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" "$CONTENTS/Info.plist"
 
 # The vz-agent guest binary ships in EVERY build variant (issue #89: it was
 # MAS-only, so Developer ID / ad-hoc builds always booted the legacy console
@@ -457,7 +463,11 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     cp "$MLX_STAGE_LIB/mlx.metallib" "$CONTENTS/Frameworks/"
 
     # libwebp + libsharpyuv for WebP image decoding in vision pipeline
-    WEBP_LIB="$(brew --prefix webp 2>/dev/null || echo "/opt/homebrew/opt/webp")/lib"
+    if [ -d "$PROJECT_ROOT/lib/webp/lib" ]; then
+        WEBP_LIB="$PROJECT_ROOT/lib/webp/lib"
+    else
+        WEBP_LIB="$(brew --prefix webp 2>/dev/null || echo "/opt/homebrew/opt/webp")/lib"
+    fi
     for wlib in libwebp.dylib libsharpyuv.dylib; do
         [ -f "$WEBP_LIB/$wlib" ] && cp "$WEBP_LIB/$wlib" "$CONTENTS/Frameworks/"
     done
@@ -685,7 +695,7 @@ fi
 
 # ── Phase 7: Create DMG installer ──
 echo "→ Creating DMG..."
-DMG_PATH="$SCRIPT_DIR/MLX-Serve.dmg"
+DMG_PATH="$SCRIPT_DIR/${APP_NAME}.dmg"
 bash "$PROJECT_ROOT/scripts/create-dmg.sh" "$APP" "$DMG_PATH"
 
 echo ""

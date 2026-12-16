@@ -506,7 +506,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 // What the allocator returned, not what the cache was billed for.
                 evicted_live_bytes = report.bytes;
                 fits = report.admitted;
-                if (!fits and hot_matched > 0) if (module_binding) |binding| {
+                if (!fits and !scheduler_mod.skip_mem_preflight and hot_matched > 0) if (module_binding) |binding| {
                     // The live state pins the buffers it shares with its entry. Drop it once.
                     try beginModulePrompt(slot, binding, 0);
                     hot_matched = 0;
@@ -531,13 +531,17 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                         }
                         return error.PrefillHeldForMemory;
                     }
-                    log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
-                    if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
-                        slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                    if (scheduler_mod.skip_mem_preflight) {
+                        log.warn("[scheduler] prefill would be refused ({d} tokens do not fit in memory calculation), but --skip-mem-preflight is enabled — proceeding anyway\n", .{slot.full_prompt.len});
+                    } else {
+                        log.warn("[scheduler] prefill refused: {d} tokens do not fit even with an empty hot cache\n", .{slot.full_prompt.len});
+                        if (scheduler_mod.prefill_admission_refused_log) |report_fn| {
+                            slot.refused_bill = report_fn(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
+                        }
+                        // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
+                        // machine cannot hold, a named 400.
+                        return error.PrefillDoesNotFit;
                     }
-                    // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
-                    // machine cannot hold, a named 400.
-                    return error.PrefillDoesNotFit;
                 }
             }
         }

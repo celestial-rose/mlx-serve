@@ -225,6 +225,6 @@ struct ComposerTipCard: View {
         .multilineTextAlignment(.leading)
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .glassEffect(.regular, in: .rect(cornerRadius: 10))
+        .sequoiaGlassRect(cornerRadius: 10)
     }
 }

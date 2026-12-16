@@ -1315,13 +1315,25 @@ final class VideoGenService: ObservableObject {
         let targets = SeamTargets(images)
         // The composition keeps the shots' own frame timing; a frame is matched by
         // the span it shows for, nudged past the start so rounding cannot miss it.
-        return try await AVVideoComposition(applyingFiltersTo: comp) { params in
-            let t = params.compositionTime.seconds + 1e-4
-            guard let blend = blends.first(where: { $0.frame.contains(t) }),
-                  let target = targets.images[blend.join] else {
-                return AVCIImageFilteringResult(resultImage: params.sourceImage)
+        if #available(macOS 26.0, *) {
+            return try await AVVideoComposition(applyingFiltersTo: comp) { params in
+                let t = params.compositionTime.seconds + 1e-4
+                guard let blend = blends.first(where: { $0.frame.contains(t) }),
+                      let target = targets.images[blend.join] else {
+                    return AVCIImageFilteringResult(resultImage: params.sourceImage)
+                }
+                return AVCIImageFilteringResult(resultImage: dissolve(params.sourceImage, into: target, weight: blend.weight))
             }
-            return AVCIImageFilteringResult(resultImage: dissolve(params.sourceImage, into: target, weight: blend.weight))
+        } else {
+            return AVVideoComposition(asset: comp, applyingCIFiltersWithHandler: { request in
+                let t = request.compositionTime.seconds + 1e-4
+                guard let blend = blends.first(where: { $0.frame.contains(t) }),
+                      let target = targets.images[blend.join] else {
+                    request.finish(with: request.sourceImage, context: nil)
+                    return
+                }
+                request.finish(with: dissolve(request.sourceImage, into: target, weight: blend.weight), context: nil)
+            })
         }
     }
 

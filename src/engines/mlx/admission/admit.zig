@@ -221,6 +221,7 @@ pub fn installSchedulerHooks(on: bool) void {
 /// unloading every idle model but `keep`.
 pub fn admitPrompt(config: *const model_mod.ModelConfig, keep: []const u8, prompt_ids: []const u32, max_tokens: u32, kv_override: ?transformer_mod.KVQuantConfig, enable_mtp: bool, media_bytes: u64, out: *AdmissionBill) bool {
     const prompt_len: usize = prompt_ids.len;
+    if (scheduler_mod.skip_mem_preflight) return true;
     if (config.num_attention_heads == 0) return true; // unknown architecture, skip check
     // The connection thread has no slot and no cache: it bills cold and defers a warm prompt.
     var bill = prefillAdmissionBill(config, prompt_len, max_tokens, kv_override, prompt_ids, .{ .mtp_on = enable_mtp });

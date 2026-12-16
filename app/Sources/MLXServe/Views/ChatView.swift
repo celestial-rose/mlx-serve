@@ -1224,7 +1224,7 @@ struct ChatSidebar: View {
         // The platform's own soft scroll edge at both ends. Not a hand-drawn
         // band — a custom strip pulled into this area once looked native and
         // swallowed every click in it.
-        .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        .modifier(ScrollEdgeEffectModifier(axes: [.top, .bottom]))
         // No blanket `.onChange(of: activeChatId) { showConversation() }`:
         // every deliberate route into a conversation (the row button above,
         // New Chat, the quick launcher) calls showConversation() itself, and
@@ -2794,7 +2794,7 @@ struct ChatDetailView: View {
         // the other half, frosting the content as it passes UNDER them,
         // drawn by the scroll view itself so nothing new can intercept
         // a click.
-        .scrollEdgeEffectStyle(.soft, for: .top)
+        .modifier(ScrollEdgeEffectModifier(axes: [.top]))
         // The empty toolbar band gives that effect nothing to frost, so
         // unclipped rows would run under it to the window's top edge.
         .clipped()
@@ -3847,7 +3847,7 @@ struct ChatDetailView: View {
                 .font(.app(.callout, weight: .semibold))
                 .foregroundStyle(.primary)
                 .frame(width: 28, height: 28)
-                .glassEffect(.regular.interactive(), in: .circle)
+                .sequoiaGlassCircleInteractive()
         }
         .buttonStyle(.plain)
         .help("Jump to the latest message")
@@ -7217,5 +7217,36 @@ final class ComposerTextView: NSTextView {
         let ok = super.resignFirstResponder()
         if ok { onResignFocus?() }
         return ok
+    }
+}
+
+private struct ScrollEdgeEffectModifier: ViewModifier {
+    let axes: Edge.Set
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: axes)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func sequoiaGlassRect(cornerRadius: CGFloat) -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+        } else {
+            self.background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
+        }
+    }
+
+    @ViewBuilder
+    func sequoiaGlassCircleInteractive() -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: .circle)
+        } else {
+            self.background(.ultraThinMaterial, in: Circle())
+        }
     }
 }

@@ -462,9 +462,14 @@ enum TerminalPalette {
     }()
 
     static func mix(_ a: UInt32, _ b: UInt32, _ t: Double) -> UInt32 {
-        [16, 8, 0].reduce(0) { acc, sh in
-            acc | UInt32((Double(a >> sh & 255) * (1 - t) + Double(b >> sh & 255) * t).rounded()) << sh
+        var out: UInt32 = 0
+        for sh: UInt32 in [16, 8, 0] {
+            let ca = Double((a >> sh) & 255)
+            let cb = Double((b >> sh) & 255)
+            let v = UInt32((ca * (1.0 - t) + cb * t).rounded())
+            out |= v << sh
         }
+        return out
     }
 
     /// A cell's text and ground, its terminal's defaults being fg and bg.

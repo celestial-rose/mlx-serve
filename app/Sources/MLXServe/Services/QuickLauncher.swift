@@ -442,9 +442,6 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         p.delegate = self
         p.onCancel = { [weak self] in self?.hide() }
 
-        let effect = NSGlassEffectView()
-        effect.cornerRadius = 16
-
         let hosting = NSHostingView(rootView: AnyView(
             QuickLauncherView(controller: self, engine: appState.chatEngine)
                 .environmentObject(appState)
@@ -452,8 +449,22 @@ final class QuickLauncherController: NSObject, ObservableObject, NSWindowDelegat
         ))
         hosting.autoresizingMask = [.width, .height]
         hosting.frame = NSRect(origin: .zero, size: size)
-        effect.contentView = hosting
-        p.contentView = effect
+        if #available(macOS 26.0, *) {
+            let effect = NSGlassEffectView()
+            effect.cornerRadius = 16
+            effect.contentView = hosting
+            p.contentView = effect
+        } else {
+            let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+            effect.material = .hudWindow
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.wantsLayer = true
+            effect.layer?.cornerRadius = 16
+            effect.layer?.masksToBounds = true
+            effect.addSubview(hosting)
+            p.contentView = effect
+        }
         panel = p
         return p
     }
