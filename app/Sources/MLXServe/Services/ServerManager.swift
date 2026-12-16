@@ -10,6 +10,16 @@ class ServerManager: ObservableObject {
     /// loop. UI uses this for the "Loaded Models" section and the model
     /// picker. First entry mirrors `modelInfo` (server sorts default first).
     @Published var allModels: [ModelInfo] = []
+    /// Each model mid-load, by path, whichever client asked for it, while the server process is up.
+    @Published private(set) var loadProgress: [String: LoadProgress] = [:]
+    private var loadsInFlight = 0
+    /// `/props` `registry_generation` as last read (`modelListMoved`).
+    private var seenRegistryGeneration: UInt64?
+    private var loadProgressPoll: Task<Void, Never>?
+    /// LAN peers running with --api-key that we hold no working key for.
+    @Published var lanPeersNeedingKey: [String] = []
+    /// Every LAN peer, with what it says about itself (its kind, a Thunderbolt pair it leads).
+    @Published var lanPeers: [String: LanPeer] = [:]
     /// Chat target when the user picked a LAN model in the tray: the remote
     /// routing id (`<model>@<peer>`). nil = the local server's default model.
     /// Persisted so the choice survives relaunch; cleared by picking a local
@@ -22,6 +32,12 @@ class ServerManager: ObservableObject {
     /// else the local default. Every chat surface reads THIS, never
     /// `modelInfo?.name` directly, so a LAN selection applies everywhere.
     var chatModelId: String? { lanChatModelId ?? residentChatModel?.name }
+    /// The model a chat REQUEST names: the picker's selection, the local pick by
+    /// PATH (the server cold-loads it, or waits out a load in flight). Never the
+    /// bare alias while something is picked: a headless server has no default.
+    func chatRequestModelId(selectedPath: String) -> String? {
+        lanChatModelId ?? (selectedPath.isEmpty ? residentChatModel?.name : selectedPath)
+    }
     /// Metadata for the chat model (context length, vision, architecture):
     /// the LAN entry when one is selected and discovered, else the local
     /// model that can actually hold a conversation.
@@ -29,6 +45,8 @@ class ServerManager: ObservableObject {
         if let lan = lanChatModelId, let info = allModels.first(where: { $0.name == lan }) { return info }
         return residentChatModel
     }
+    /// This server answers the chat (no provider, no LAN peer), so its generation defaults apply.
+    var chatIsLocal: Bool { chatModelInfo?.provider == nil && lanChatModelId == nil }
     /// The local entry that can ANSWER a chat request. Also the benchmark
     /// target: `modelInfo` is whatever loaded first (an image model counts),
     /// and a LAN entry would measure another Mac under this one's hardware row.
@@ -54,12 +72,8 @@ class ServerManager: ObservableObject {
     /// resident model. nil = the per-silicon tables applied.
     @Published var specCost: SpecCostInfo?
     @Published var batching: BatchingInfo?
-    /// Live throughput, nil when the server runs without `--metrics`.
-    @Published var throughput: ThroughputSnapshot?
-    /// Live decode / prefill tok/s, derived from the gauge delta between the
-    /// last two polls.
-    @Published var decodeTPSNow: Double?
-    @Published var prefillTPSNow: Double?
+    /// The Thunderbolt cluster this server hosts, from `/props`; nil when it hosts none.
+    @Published var cluster: ClusterInfo?
     @Published var port: UInt16 = 11234
     @Published var currentModelPath: String = ""
     @Published var lastError: String = ""
@@ -69,6 +83,12 @@ class ServerManager: ObservableObject {
     private var healthTask: Task<Void, Never>?
     private var pollSource: DispatchSourceTimer?
     let api = APIClient()
+    /// What this server serves, counted day by day for the dashboard: polled for as long as the process runs. The one
+    /// reader of `/metrics.json`: the tray and the chat window's strip both show its rates.
+    private(set) lazy var usage = UsageTracker { [weak self] in
+        guard let self else { return nil }
+        return try? await self.api.fetchThroughput(port: self.port)
+    }
     /// True while the tray popover is on screen. Drives the live /props
     /// ticker — when the popover is closed there's nothing to render, so we
     /// stop polling entirely instead of burning 3 s ticks in the background.
@@ -92,6 +112,16 @@ class ServerManager: ObservableObject {
     /// Settings UI compares this against the current options to decide whether
     /// the restart banner should appear.
     @Published var lastLaunchedOptions: ServerOptions?
+
+    /// What the last launch ran, replayed as is when a crash is restarted.
+    private var lastLaunchArgs: [String] = []
+    /// When the server last became `.running`: a load's own time is not uptime.
+    private var runningSince = Date()
+    private var crashRestart = CrashRestartPolicy()
+    private var restartTask: Task<Void, Never>?
+    var restartPending: Bool { restartTask != nil }
+    /// Read at each exit, so the Settings toggle applies to the server already running.
+    var restartOnCrash: () -> Bool = { ServerOptions.load().restartOnCrash }
 
     var baseURL: String { "http://localhost:\(port)" }
 
@@ -117,6 +147,7 @@ class ServerManager: ObservableObject {
 
     func start(modelPath: String, options: ServerOptions) {
         guard status != .running, status != .starting else { return }
+        cancelCrashRestart()
 
         let resolvedModel = Self.launchModelPath(modelPath)
         currentModelPath = resolvedModel
@@ -144,6 +175,19 @@ class ServerManager: ObservableObject {
         running && launchedModelPath.isEmpty && !chatResident && !selectedModelPath.isEmpty
     }
 
+    /// The local model a chat surface may load or start with: none while chat goes to a provider
+    /// or LAN peer (`lanChatModelId` carries both), whatever local model is remembered underneath.
+    func localChatLoadPath(selectedPath: String) -> String? {
+        lanChatModelId == nil && !selectedPath.isEmpty ? selectedPath : nil
+    }
+
+    /// Whether `ensureDefaultChatModel` would load the selected model first.
+    func chatLoadNeeded(selectedModelPath: String) -> Bool {
+        guard localChatLoadPath(selectedPath: selectedModelPath) != nil else { return false }
+        return Self.shouldEnsureChatDefault(running: status == .running, launchedModelPath: currentModelPath,
+                                            chatResident: residentChatModel != nil, selectedModelPath: selectedModelPath)
+    }
+
     /// Called by chat surfaces (chat window / quick launcher via
     /// ChatTurnEngine, the avatar) before a turn: when the running server was
     /// started headless for media generation, hot-load the user's selected
@@ -152,10 +196,7 @@ class ServerManager: ObservableObject {
     /// default, so the alias-addressed request that follows resolves).
     /// Failures are left to the request itself to surface.
     func ensureDefaultChatModel(selectedModelPath: String) async {
-        guard Self.shouldEnsureChatDefault(running: status == .running,
-                                           launchedModelPath: currentModelPath,
-                                           chatResident: residentChatModel != nil,
-                                           selectedModelPath: selectedModelPath) else { return }
+        guard chatLoadNeeded(selectedModelPath: selectedModelPath) else { return }
         if (try? await loadModel(id: selectedModelPath)) != nil {
             // Recorded here, not in `loadModel`: this hot-load passes no `setDefault`.
             StartupModelChoice.recordLoaded(path: selectedModelPath)
@@ -169,6 +210,7 @@ class ServerManager: ObservableObject {
     /// chat + image + audio + video under one memory budget.
     func startHeadless(modelsDir: String, options: ServerOptions) {
         guard status != .running, status != .starting else { return }
+        cancelCrashRestart()
         currentModelPath = ""
         // `modelsDir` is the caller's primary root; the rest of the library's
         // folders ride along so a headless boot discovers everything the picker
@@ -182,9 +224,17 @@ class ServerManager: ObservableObject {
     /// Shared process launch for `start` / `startHeadless`. `args` already
     /// carries `--model`/`--model-dir`; this wires the env, stderr capture,
     /// termination handler, and health polling.
-    private func launch(args: [String], options: ServerOptions) {
+    private func launch(args: [String], options: ServerOptions, logPreface: String = "") {
+        lastLaunchArgs = args
+        do { try GenerationDefaultsFile.migrate(options) }
+        catch {
+            lastError = "Could not save generation defaults: \(error.localizedDescription)"
+            status = .error(lastError)
+            return
+        }
         port = options.port
         api.host = options.host
+        APIClient.localKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         status = .starting
         lastError = ""
         clearServerLog()
@@ -207,19 +257,14 @@ class ServerManager: ObservableObject {
         proc.arguments = args
         lastLaunchedOptions = options
 
-        // Inherit environment + add framework paths for dylib loading
-        var env = ProcessInfo.processInfo.environment
-        if let frameworksPath = Bundle.main.privateFrameworksPath {
-            let existing = env["DYLD_LIBRARY_PATH"] ?? ""
-            env["DYLD_LIBRARY_PATH"] = existing.isEmpty ? frameworksPath : "\(frameworksPath):\(existing)"
-            env["MLX_METAL_PATH"] = frameworksPath
-        }
-        proc.environment = env
+        var environment = Self.launchEnvironment()
+        environment[AgentConfigs.keyEnv] = APIClient.localKey.isEmpty ? nil : APIClient.localKey
+        proc.environment = environment
 
         // Echo the launch command at the top of the log (the buffer was just
         // cleared, so this lands above the server's own first line). Lets the
         // user see and reproduce the exact invocation.
-        logBuffer.append(Self.launchCommandLine(binaryPath: binaryPath, args: args) + "\n\n")
+        logBuffer.append(logPreface + Self.launchCommandLine(binaryPath: binaryPath, args: args) + "\n\n")
 
         // Capture stderr to show errors in the UI
         let errPipe = Pipe()
@@ -228,7 +273,8 @@ class ServerManager: ObservableObject {
 
         errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let str = String(data: data, encoding: .utf8) else { return }
+            if data.isEmpty { handle.readabilityHandler = nil; return }  // EOF: see ProcessRegistry.capture
+            guard let str = String(data: data, encoding: .utf8) else { return }
             // Pure off-main append. No `Task @MainActor`, no `DispatchQueue.main`,
             // no `@Published` publish — none of which the inference path can
             // afford. The log views poll `currentServerLogSnapshot()` on their
@@ -246,11 +292,15 @@ class ServerManager: ObservableObject {
             try proc.run()
             process = proc
             startHealthPolling()
+            startLoadProgressPolling()
+            usage.start()
         } catch {
             status = .error(error.localizedDescription)
             lastError = error.localizedDescription
         }
     }
+
+    private let modelDirResolver: @MainActor (String) -> String?
 
     /// The server is a CHILD PROCESS, so quitting the app has to signal it or
     /// it survives with the whole model resident (#133: ⌘Q and the Quit menu
@@ -259,7 +309,8 @@ class ServerManager: ObservableObject {
     /// The teardown belongs here rather than on a button or in the app
     /// delegate: this object spawned the process, and there is exactly one of
     /// it, so every quit route is covered by construction.
-    init() {
+    init(resolveModelDir: @escaping @MainActor (String) -> String? = ServerManager.resolveModelDir(repo:)) {
+        self.modelDirResolver = resolveModelDir
         quitObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
@@ -270,8 +321,11 @@ class ServerManager: ObservableObject {
     private var quitObserver: NSObjectProtocol?
 
     func stop() {
+        cancelCrashRestart()
         pollSource?.cancel()
         pollSource = nil
+        stopLoadProgressPolling()
+        usage.stop()
         healthTask?.cancel()
         healthTask = nil
         healthTimer?.invalidate()
@@ -301,12 +355,10 @@ class ServerManager: ObservableObject {
         // model that was resident before the stop instead of the one just
         // picked, and Start looked like it might launch either one.
         allModels = []
+        lanPeersNeedingKey = []
         memoryInfo = nil
         specCost = nil
         batching = nil
-        throughput = nil
-        decodeTPSNow = nil
-        prefillTPSNow = nil
     }
 
     /// Distill a crashed server's stderr tail into one human-meaningful line for
@@ -364,9 +416,11 @@ class ServerManager: ObservableObject {
             || (log.contains("[METAL]") && log.localizedCaseInsensitiveContains("Insufficient Memory"))
     }
 
-    private func handleTermination(exitCode: Int32) {
+    func handleTermination(exitCode: Int32) {
         pollSource?.cancel()
         pollSource = nil
+        stopLoadProgressPolling()
+        usage.stop()
         healthTask?.cancel()
         healthTask = nil
         healthTimer?.invalidate()
@@ -382,17 +436,45 @@ class ServerManager: ObservableObject {
         let shortErr = Self.summarizeCrash(errSnippet, exitCode: exitCode)
         let fullLog = errSnippet.isEmpty ? "(no stderr captured — exit code \(exitCode))" : errSnippet
 
-        if case .running = status {
+        if status == .running || status == .starting,
+           case .restart(let delay, let attempt) = crashRestart.onExit(
+               enabled: restartOnCrash(), wasRunning: status == .running, log: errSnippet,
+               uptime: Date().timeIntervalSince(runningSince)) {
+            scheduleCrashRestart(after: delay, attempt: attempt, exitCode: exitCode, reason: shortErr)
+        } else if case .running = status {
             status = .error("Exited unexpectedly")
             lastError = shortErr
-            presentCrashAlert(title: "mlx-serve exited unexpectedly", log: fullLog, exitCode: exitCode)
+            presentCrashAlert(title: L10n.text("mlx-serve exited unexpectedly"), log: fullLog, exitCode: exitCode)
         } else if case .starting = status {
             status = .error("Failed to start")
             lastError = shortErr
-            presentCrashAlert(title: "mlx-serve failed to start", log: fullLog, exitCode: exitCode)
+            presentCrashAlert(title: L10n.text("mlx-serve failed to start"), log: fullLog, exitCode: exitCode)
         } else {
             status = .stopped
         }
+    }
+
+    /// Relaunch with the dead process's own arguments after `delay`; Stop, Start and Quit cancel it.
+    private func scheduleCrashRestart(after delay: TimeInterval, attempt: Int, exitCode: Int32, reason: String) {
+        let tries = CrashRestartPolicy.delays.count
+        status = .error("Restarting after a crash")
+        lastError = L10n.format("Restarting after a crash (try %lld of %lld): %@", attempt, tries, reason)
+        if attempt == 1 { TaskNotifier.shared.notifyServerRestarting(reason: reason) }
+        // `launch` clears the log, so the exit that caused this rides at the top of the next one.
+        let preface = "[app] server exited (code \(exitCode)): \(reason)\n[app] restart \(attempt) of \(tries)\n"
+        let args = lastLaunchArgs, options = lastLaunchedOptions ?? ServerOptions()
+        restartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.restartTask = nil
+            self.launch(args: args, options: options, logPreface: preface)
+        }
+    }
+
+    private func cancelCrashRestart() {
+        restartTask?.cancel()
+        restartTask = nil
+        crashRestart.reset()
     }
 
     // MARK: - Server log (throttled)
@@ -460,7 +542,7 @@ class ServerManager: ObservableObject {
         let textView = NSTextView(frame: NSRect(origin: .zero, size: scroll.contentSize))
         textView.isEditable = false
         textView.isSelectable = true
-        textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.font = AppType.monospaced(.subheadline)
         textView.string = log
         // Wrap lines to the visible width instead of horizontal-scrolling.
         textView.isHorizontallyResizable = false
@@ -492,21 +574,21 @@ class ServerManager: ObservableObject {
         if Self.isMemoryFailure(log) {
             let apps = RunningAppsMemory.topApps(limit: 4)
             if apps.isEmpty {
-                info = "Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n"
+                info = L10n.text("Not enough free memory to load the model. Quit some other apps to free memory, or turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n")
             } else {
                 let freed = MemoryInfo.format(RunningAppsMemory.totalBytes(apps))
-                info = "Not enough free memory to load the model. Using the most right now: \(RunningAppsMemory.summaryLine(apps)) — quitting these frees about \(freed). You can also turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n"
+                info = L10n.format("Not enough free memory to load the model. Using the most right now: %@ — quitting these frees about %@. You can also turn on Settings ▸ Skip memory preflight, or pick a smaller model.\n\n", RunningAppsMemory.summaryLine(apps), freed)
             }
         }
-        info += "Exit code \(exitCode). Full server log below — select & copy, or use the Copy Log button."
+        info += L10n.format("Exit code %lld. Full server log below — select & copy, or use the Copy Log button.", Int(exitCode))
         alert.informativeText = info
         alert.alertStyle = .warning
 
         // Scrollable, selectable, monospaced log view as the accessory.
         alert.accessoryView = Self.makeCrashLogScrollView(log: log, width: 640, height: 280)
 
-        alert.addButton(withTitle: "Copy Log")
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: L10n.text("Copy Log"))
+        alert.addButton(withTitle: L10n.text("OK"))
 
         // LSUIElement app: surface the alert above any focused app.
         NSApp.activate(ignoringOtherApps: true)
@@ -567,6 +649,7 @@ class ServerManager: ObservableObject {
     private func transitionToRunning() {
         guard status != .running else { return }
         status = .running
+        runningSince = Date()
         // A `--model` launch gets here only once loaded; headless leaves the path empty.
         StartupModelChoice.recordLoaded(path: currentModelPath)
         Task { await self.refreshModels() }
@@ -607,30 +690,51 @@ class ServerManager: ObservableObject {
 
     private func refreshStatus() async {
         if let props = try? await api.fetchProps(port: port) {
-            memoryInfo = props.memory
+            var memory = props.memory
+            memory.gpuLimitBytes = SystemMetrics.gpuMemoryLimitBytes()
+            memoryInfo = memory
             specCost = props.specCost
             batching = props.batching
+            noteCluster(props.cluster)
+            await noteRegistryGeneration(props.registryGeneration)
         }
-        if let snap = try? await api.fetchThroughput(port: port) {
-            if let prev = throughput {
-                decodeTPSNow = snap.decodeTPS(since: prev)
-                prefillTPSNow = snap.prefillTPS(since: prev)
-            }
-            throughput = snap
-        }
-        // Intentionally do NOT poll /v1/models here. The registry snapshot is
-        // already populated once on `transitionToRunning` and again after every
-        // explicit `loadModel(id:)` the app makes — those are the only events
-        // that can change the loaded/unloaded badges from within this app.
-        // Hot-load / eviction triggered by a different client (curl, another
-        // app) won't be reflected until the next user-initiated load or a
-        // restart; that's an acceptable trade for not hitting /v1/models
-        // every 3 s for the lifetime of the session.
+        // `/v1/models` reads every model's config, so it is re-read only when
+        // `registry_generation` says a load, unload or eviction (from any
+        // client) has changed it.
+    }
+
+    /// Takes `/props`' pair state, stored only when it moved (as `noteLoadProgress`).
+    func noteCluster(_ reading: ClusterInfo?) {
+        if reading != cluster { cluster = reading }
+    }
+
+    private func noteRegistryGeneration(_ reported: UInt64?) async {
+        let moved = Self.modelListMoved(seen: seenRegistryGeneration, reported: reported)
+        seenRegistryGeneration = reported ?? seenRegistryGeneration
+        if moved { await refreshModels() }
+    }
+
+    /// The Thunderbolt pair's state from `/props`, and `/v1/models` only when it moved (a load,
+    /// or a network machine coming, going or changing): cheap enough to run in the background,
+    /// where the tray's `/props` ticker does not.
+    func refreshPairState() async {
+        guard status == .running, let props = try? await api.fetchProps(port: port) else { return }
+        noteCluster(props.cluster)
+        await noteRegistryGeneration(props.registryGeneration)
+    }
+
+    /// Whether the registry changed since the last `/props`: the first reading only records it
+    /// (opening the tray re-reads the list anyway).
+    nonisolated static func modelListMoved(seen: UInt64?, reported: UInt64?) -> Bool {
+        guard let seen, let reported else { return false }
+        return seen != reported
     }
 
     func refreshModels() async {
-        if let all = try? await api.fetchAllModels(port: port) {
+        if let (all, needsKey, peers) = try? await api.fetchModelList(port: port) {
             allModels = all
+            lanPeersNeedingKey = needsKey
+            lanPeers = peers
             // Headless servers sort no default first, so the head row can be an unloaded stub.
             modelInfo = all.first { $0.loaded && $0.lanPeer == nil }
         }
@@ -667,8 +771,14 @@ class ServerManager: ObservableObject {
     /// `setDefault` = a model SWITCH: the server re-points its default, so
     /// the refreshed list sorts the new model first (`modelInfo` follows) and
     /// aliased requests route to it — the parts a restart used to provide.
-    func loadModel(id: String, drafterPath: String? = nil, setDefault: Bool = false) async throws -> ModelInfo {
-        let info = try await api.loadModel(port: port, id: id, drafterPath: drafterPath, setDefault: setDefault)
+    func loadModel(id: String, setDefault: Bool = false) async throws -> ModelInfo {
+        watchLoads(1)
+        defer { watchLoads(-1) }
+        let started = Date()
+        let info = try await api.loadModel(port: port, id: id, setDefault: setDefault)
+        if LoadProgress.notifiesReady(after: Date().timeIntervalSince(started), appActive: NSApp?.isActive ?? true) {
+            TaskNotifier.shared.notifyModelReady(name: ModelDisplayName.pretty(info.name))
+        }
         // A switch moves what the process is serving without restarting it;
         // keep `currentModelPath` honest for the readers that gate on it
         // (TaskScheduler's pinned-model check, TestServer's status).
@@ -681,10 +791,56 @@ class ServerManager: ObservableObject {
         return info
     }
 
+    /// A load this app asks for reads progress from its first moment, not the next slow poll.
+    private func watchLoads(_ delta: Int) {
+        loadsInFlight += delta
+        if delta > 0, loadsInFlight == 1, process != nil { startLoadProgressPolling() }
+    }
+
+    /// How often `/v1/load-progress` is read: often while anything loads, else a slow look for a
+    /// load another client starts. It reads no configs, so the slow look costs next to nothing.
+    nonisolated static func loadProgressInterval(loading: Bool) -> Duration {
+        loading ? .milliseconds(400) : .seconds(2)
+    }
+
+    /// From launch (the startup load answers too) until the process stops.
+    private func startLoadProgressPolling() {
+        loadProgressPoll?.cancel()
+        loadProgressPoll = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if let p = try? await self.api.loadProgress(port: self.port), !Task.isCancelled {
+                    // Another client's load ended: the model list moved.
+                    if self.noteLoadProgress(p), self.loadsInFlight == 0, self.status == .running { await self.refreshModels() }
+                }
+                let loading = !self.loadProgress.isEmpty || self.loadsInFlight > 0
+                try? await Task.sleep(for: Self.loadProgressInterval(loading: loading))
+            }
+        }
+    }
+
+    /// Takes one reading of `/v1/load-progress`; true when the last load just ended. Stored only when it moved:
+    /// `@Published` announces every assignment, and `AppState` passes each one on to every view.
+    func noteLoadProgress(_ reading: [String: LoadProgress]) -> Bool {
+        let ended = !loadProgress.isEmpty && reading.isEmpty
+        if reading != loadProgress { loadProgress = reading }
+        return ended
+    }
+
+    private func stopLoadProgressPolling() {
+        loadProgressPoll?.cancel()
+        loadProgressPoll = nil
+        loadProgress = [:]
+    }
+
+    func resolveModelDir(_ repo: String) -> String? {
+        modelDirResolver(repo)
+    }
+
     /// Free a model's resident GPU state (registry keeps the stub). Used by the
     /// media-gen load→generate→unload flow. Idempotent.
-    func unloadModel(id: String) async throws {
-        try await api.unloadModel(port: port, id: id)
+    func unloadModel(id: String, ifIdle: Bool = false) async throws {
+        try await api.unloadModel(port: port, id: id, ifIdle: ifIdle)
         await refreshModels()
     }
 
@@ -699,7 +855,7 @@ class ServerManager: ObservableObject {
             let port = try await ensureRunning(forGenModelDir: "")
             return (port, lan, nil)
         }
-        guard let dir = Self.resolveModelDir(repo: repo) else {
+        guard let dir = resolveModelDir(repo) else {
             throw GenServerError.modelMissing(repo)
         }
         let port = try await ensureRunning(forGenModelDir: dir)
@@ -820,7 +976,8 @@ class ServerManager: ObservableObject {
     /// `.modelMissing` from every gen service.
     nonisolated static func resolveModelDir(repo: String, modelsRoot: String) -> String? {
         guard let dir = DownloadManager.existingModelDir(rootDir: modelsRoot, repoId: repo) else { return nil }
-        return DownloadManager.holdsWeightLayout(dir) ? dir : nil
+        guard DownloadManager.holdsWeightLayout(dir), DownloadManager.holdsCompleteMediaPack(dir) else { return nil }
+        return dir
     }
 
     private func killOrphanedServers(on port: UInt16) {
@@ -865,6 +1022,22 @@ class ServerManager: ObservableObject {
     /// executable, else the dev `zig-out/bin/mlx-serve`, else the bare name.
     /// `nonisolated static` so version probing (`EngineVersions.probe`) can find
     /// it without touching `@MainActor` server state.
+    /// The app's environment plus the bundled frameworks the engine loads its dylibs from.
+    nonisolated static func launchEnvironment(process: [String: String] = ProcessInfo.processInfo.environment,
+                                              hubSetting: String = HubEndpointSetting.current) -> [String: String] {
+        var env = process
+        // The server's own pulls (`/api/pull`, `run`) must reach the hub the app uses: a Finder launch
+        // has no shell environment to inherit it from.
+        let hf = LoginShellEnv.huggingFaceEnvironment(process: env, hubSetting: hubSetting)
+        for name in ["HF_ENDPOINT", "HF_TOKEN"] { env[name] = hf[name] }
+        if let frameworksPath = Bundle.main.privateFrameworksPath {
+            let existing = env["DYLD_LIBRARY_PATH"] ?? ""
+            env["DYLD_LIBRARY_PATH"] = existing.isEmpty ? frameworksPath : "\(frameworksPath):\(existing)"
+            env["MLX_METAL_PATH"] = frameworksPath
+        }
+        return env
+    }
+
     nonisolated static func resolveBinaryPath() -> String {
         // 1. Bundled: Contents/MacOS/mlx-serve (same dir as the Swift binary)
         if let execURL = Bundle.main.executableURL {
@@ -873,19 +1046,19 @@ class ServerManager: ObservableObject {
                 return bundled
             }
         }
-        // 2. Development: zig-out/bin/mlx-serve relative to this source file's repo root
-        //    The Swift package lives in app/, so the repo root is one level up.
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // Services/
-            .deletingLastPathComponent() // MLXServe/
-            .deletingLastPathComponent() // Sources/
-            .deletingLastPathComponent() // app/
-            .path
-        let zigOut = (repoRoot as NSString).appendingPathComponent("zig-out/bin/mlx-serve")
-        if FileManager.default.fileExists(atPath: zigOut) {
-            return zigOut
+        // 2. Development: the checkout's own build.
+        if FileManager.default.fileExists(atPath: sourceBuildBinaryPath) {
+            return sourceBuildBinaryPath
         }
         return "mlx-serve"
+    }
+
+    /// `zig-out/bin/mlx-serve` at the checkout root, which sits four folders above this file
+    /// (app/Sources/MLXServe/Services/).
+    nonisolated static var sourceBuildBinaryPath: String {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        return root.appendingPathComponent("zig-out/bin/mlx-serve").path
     }
 
     /// Note this never runs at app exit — a `@StateObject` is not deallocated

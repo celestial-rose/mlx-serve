@@ -22,7 +22,7 @@ enum MediaModelPicks {
     /// order is the catalogue's order and neither can surprise the other.
     static func featured<P: MediaModelSizing>(
         _ presets: [P],
-        physicalMemoryBytes: UInt64,
+        memory: SystemMemoryInfo,
         capabilityOf: (P) -> String
     ) -> [Pick<P>] {
         var order: [String] = []
@@ -35,7 +35,7 @@ enum MediaModelPicks {
 
         return order.compactMap { capability in
             guard let candidates = grouped[capability], !candidates.isEmpty else { return nil }
-            let fitting = candidates.filter { $0.meetsSystemRequirements(physicalMemoryBytes: physicalMemoryBytes) }
+            let fitting = candidates.filter { $0.meetsSystemRequirements(memory: memory) }
             if let best = fitting.max(by: { $0.approxRAMGB < $1.approxRAMGB }) {
                 return Pick(preset: best, capability: capability, fits: true)
             }
@@ -60,8 +60,12 @@ enum MediaModelPicks {
 /// not the architecture. They're also the grouping key, so two models sharing a
 /// label are treated as a ranking and only the better one is featured.
 extension ImageModelPreset {
+    /// Qwen-Image and MiniMax-H3-Image edit too, but they stay generators first:
+    /// moving them into the editor group would change which model each group features.
     var capabilityLabel: String {
-        supportsReferenceEdit ? "Best for editing photos" : "Best for creating images"
+        let editsFirst = supportsReferenceEdit && variant != .qwenImage21 && variant != .qwenImage21Turbo
+            && variant != .minimaxH3Image
+        return editsFirst ? "Best for editing photos" : "Best for creating images"
     }
 }
 
@@ -80,10 +84,20 @@ extension AudioModelPreset {
 
 extension MusicModelPreset {
     var capabilityLabel: String {
-        family == .acestep ? "Fastest music (8-step Turbo)" : "Best for full songs with vocals"
+        switch family {
+        case .acestep: return "Fastest music (8-step Turbo)"
+        case .minimaxMusic3: return "Best for full songs with vocals"
+        case .yue2: return "Best for editable songs (score + vocals)"
+        case .heartmula: return "Best for multilingual songs from tags (Apache-2.0)"
+        case .acemusic: return "Plans the song for you (ACE Music)"
+        }
     }
 }
 
 extension Model3DModelPreset {
-    var capabilityLabel: String { "Best for turning a photo into a 3D model" }
+    /// A splat is a different job from a mesh (a point cloud of Gaussians, not a surface to texture), so Idol
+    /// is featured on its own beside the best mesh model.
+    var capabilityLabel: String {
+        family == .idol ? "Best for turning a photo into a Gaussian splat" : "Best for turning a photo into a 3D model"
+    }
 }

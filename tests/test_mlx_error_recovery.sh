@@ -1,12 +1,17 @@
 #!/bin/bash
-# An MLX error costs ONE REQUEST, never the server (#353). mlx-c's default handler was
-# exit(-1). `MLX_SERVE_MLX_FAULT_CHUNK=<n>` / `_STEP=<n>` latch a synthetic Metal OOM at the
-# n-th prefill-chunk / decode-step checkpoint and disarm, so one boot exercises the failure
-# (a 503 with a body, `[mlx]` in the log) and the recovery (200 on the next request).
+# test_mlx_error_recovery.sh — an MLX error costs ONE REQUEST, never the server. MLX_SERVE_DIAG=mlx-fault-chunk=<n> /
+# mlx-fault-step=<n> latch a synthetic Metal OOM at the n-th prefill-chunk / decode-step checkpoint and disarm: the faulting
+# request gets a 503 with a body (streaming: the SSE `error` event), `[mlx]` is logged, the process lives, and the
+# next request is a 200 with content; plus a long prompt with no max_tokens. mlx-fault-kind=cuda_lost: the
+# faulting and every later request answer the named 503 `gpu_context_lost`, /health answers 503 `gpu context lost`,
+# the loss is logged once, the process stays up.
 #
-# Usage: ./tests/test_mlx_error_recovery.sh [model_dir] [port]
+#   ./tests/test_mlx_error_recovery.sh [model_dir] [port]
+source "$(dirname "$0")/_lib_models.sh"
+
 set -u
-MODEL=${1:-"$HOME/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit"}
+source "$(dirname "$0")/lib/server.sh"
+MODEL="${1:-$(find_model mlx-community/Qwen3.5-0.8B-MLX-4bit || echo "$HOME/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit")}"
 PORT=${2:-8151}
 BASE="http://127.0.0.1:$PORT"
 PASS=0; FAIL=0
@@ -16,13 +21,13 @@ bad()  { echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 [ -d "$MODEL" ] || { echo "SKIP: model not found at $MODEL"; exit 0; }
 [ -x ./zig-out/bin/mlx-serve ] || { echo "FAIL: build with -Doptimize=ReleaseFast first"; exit 1; }
 
-LOG=$(mktemp -t mlxerr).log
+LOG=$(mktemp -t mlxerr.XXXXXX).log
 # Chunk 2, not 1, so real forward work precedes the fault.
-MLX_SERVE_MLX_FAULT_CHUNK=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+MLX_SERVE_DIAG=mlx-fault-chunk=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
-for _ in $(seq 1 120); do curl -sf -m 2 "$BASE/health" >/dev/null 2>&1 && break; sleep 1; done
+srv_wait_health "$BASE" 120 1 || true
 
 req() { # $1 = prompt
   curl -s -o /tmp/mlxerr_body.json -w '%{http_code}' -m 300 \
@@ -64,12 +69,12 @@ kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 
 # The decode checkpoint: a decode-time failure used to finish 200 and become the next request's 503.
 echo "[4] an MLX error during DECODE fails that request, not the next one"
-LOG2=$(mktemp -t mlxerr2).log
-MLX_SERVE_MLX_FAULT_STEP=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+LOG2=$(mktemp -t mlxerr2.XXXXXX).log
+MLX_SERVE_DIAG=mlx-fault-step=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG2" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
-for _ in $(seq 1 120); do curl -sf -m 2 "$BASE/health" >/dev/null 2>&1 && break; sleep 1; done
+srv_wait_health "$BASE" 120 1 || true
 CODE4=$(req "Write one sentence about the sea.")
 case "$CODE4" in
   503|500) ok "decode-time MLX error answered $CODE4" ;;
@@ -88,12 +93,12 @@ fi
 # The streaming half: the SSE head is already on the wire, so the bar is the terminal `error` event.
 echo "[6] a decode-time MLX error on a STREAMING request sends the mapped SSE error"
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
-LOG3=$(mktemp -t mlxerr3).log
-MLX_SERVE_MLX_FAULT_STEP=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+LOG3=$(mktemp -t mlxerr3.XXXXXX).log
+MLX_SERVE_DIAG=mlx-fault-step=2 ./zig-out/bin/mlx-serve serve --model "$MODEL" \
   --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG3" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
-for _ in $(seq 1 120); do curl -sf -m 2 "$BASE/health" >/dev/null 2>&1 && break; sleep 1; done
+srv_wait_health "$BASE" 120 1 || true
 curl -s -m 300 -N -H 'content-type: application/json' \
   -d '{"model":"mlx-serve","messages":[{"role":"user","content":"Write one sentence about the sea."}],"max_tokens":32,"temperature":0,"stream":true}' \
   "$BASE/v1/chat/completions" > /tmp/mlxerr_stream.txt 2>&1
@@ -119,10 +124,11 @@ CTX=$(curl -s -m 10 "$BASE/v1/models" | python3 -c "import json,sys; d=json.load
 if [ "${CTX:-0}" -lt 65536 ]; then
   echo "  SKIP: model context $CTX < 65536 — no room for a 45k-token prompt"
 else
-LONG=$(python3 -c "print(('The quick brown fox jumps over the lazy dog. ' * 9000)[:180000])")
-CODE6=$(python3 - "$BASE" "$LONG" <<'PY2'
+# Built in Python: one 180 KB argv string is past Linux's 128 KB per-argument limit.
+CODE6=$(python3 - "$BASE" <<'PY2'
 import json,sys,urllib.request,urllib.error
-base,long_text=sys.argv[1:3]
+base=sys.argv[1]
+long_text=('The quick brown fox jumps over the lazy dog. ' * 9000)[:180000]
 body={"model":"mlx-serve","messages":[{"role":"user","content":long_text+"\n\nReply with one word."}],
       "temperature":0,"stream":False}   # NO max_tokens field on purpose
 req=urllib.request.Request(base+"/v1/chat/completions",data=json.dumps(body).encode(),
@@ -142,6 +148,30 @@ else
   bad "omitted max_tokens refused with $CODE6: $(head -c 240 /tmp/mlxerr_body.json)"
 fi
 fi
+
+# A sticky CUDA error poisons the context for good: refuse by name and say so on /health, never crash.
+echo "[7] a lost GPU context: every request is a named 503, /health says so, the process stays up"
+kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+LOG7=$(mktemp -t mlxerr7.XXXXXX).log
+MLX_SERVE_DIAG=mlx-fault-step=2,mlx-fault-kind=cuda_lost ./zig-out/bin/mlx-serve serve --model "$MODEL" \
+  --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG7" 2>&1 &
+SRV=$!
+trap 'kill $SRV 2>/dev/null' EXIT
+srv_wait_health "$BASE" 120 1 || true
+CODE8=$(req "Write one sentence about the sea.")
+[ "$CODE8" = "503" ] && grep -q 'GPU context was lost' /tmp/mlxerr_body.json &&
+  ok "the faulting request answered the named 503" ||
+  bad "faulting request status $CODE8: $(head -c 200 /tmp/mlxerr_body.json)"
+CODE9=$(req "Say hello.")
+[ "$CODE9" = "503" ] && grep -q 'gpu_context_lost' /tmp/mlxerr_body.json &&
+  ok "the next request is refused by name" ||
+  bad "post-loss request status $CODE9: $(head -c 200 /tmp/mlxerr_body.json)"
+HEALTH=$(curl -s -m 5 -w ' %{http_code}' "$BASE/health")
+[ "$HEALTH" = '{"status":"gpu context lost"} 503' ] && ok "/health answers 503 gpu context lost" ||
+  bad "/health after the loss: $HEALTH"
+kill -0 $SRV 2>/dev/null && ok "the process is still up" || bad "the process died"
+N=$(grep -c 'GPU context lost' "$LOG7")
+[ "$N" = "1" ] && ok "the loss is logged once" || bad "the loss is logged $N times"
 
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
 echo "---- $PASS passed, $FAIL failed ----"

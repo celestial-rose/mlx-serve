@@ -1,11 +1,12 @@
 import Foundation
 
-/// Weight format filter for the Model Browser's HuggingFace search. MLX and GGUF
-/// are queried via distinct HF `filter` tags; `both` runs each and merges.
+/// Weight format filter for the Model Browser's HuggingFace search, one HF `filter`
+/// tag set per format. `other` is packs served as published that are neither MLX nor
+/// GGUF: NVIDIA ModelOpt today.
 enum ModelFormat: String, CaseIterable, Identifiable, Sendable {
     case mlx
     case gguf
-    case both
+    case other
 
     var id: String { rawValue }
 
@@ -13,16 +14,17 @@ enum ModelFormat: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .mlx: return "MLX"
         case .gguf: return "GGUF"
-        case .both: return "Both"
+        case .other: return "Other"
         }
     }
 
-    /// HF API `filter` tags to query. `both` queries each tag and merges results.
+    /// HF API `filter` tags to query, each its own request, merged.
+    /// Sushi's DeepSeek packs are served on the MLX path (the `sushi_ds41` plugin) but tagged `sushi`, not `mlx`.
     var filterTags: [String] {
         switch self {
-        case .mlx: return ["mlx"]
+        case .mlx: return ["mlx", "sushi"]
         case .gguf: return ["gguf"]
-        case .both: return ["mlx", "gguf"]
+        case .other: return ["modelopt"]
         }
     }
 }
@@ -44,6 +46,7 @@ class HFSearchService: ObservableObject {
     private let pageSize = 50
     private var currentSkip = 0
     let systemRAM = ProcessInfo.processInfo.physicalMemory
+    private let memory = SystemMemoryInfo.current()
 
     /// All fetched models (unsorted). Sorting is applied client-side on `models`.
     private var fetchedModels: [HFModel] = []
@@ -92,20 +95,7 @@ class HFSearchService: ObservableObject {
     }
 
     func ramFitness(for model: HFModel) -> RAMFitness {
-        let size = model.ramEstimateBytes
-        guard size > 0 else { return .unknown }
-        let ram = Double(systemRAM)
-        let ratio = Double(size) / ram
-        if ratio < 0.60 { return .fits }
-        if ratio < 0.85 { return .tight }
-        return .wontFit
-    }
-
-    /// True when the host has at least 96 GB of physical RAM — gate for surfacing
-    /// the DeepSeek-V4-Flash ds4 download entry (model card claims 96 GB+ minimum
-    /// for the IQ2XXS checkpoint).
-    static func isSystemRAM96Plus() -> Bool {
-        return ProcessInfo.processInfo.physicalMemory >= (96 * (UInt64(1) << 30))
+        RAMFitness.of(bytes: Int64(model.ramEstimateBytes), memory: memory)
     }
 
     private func fetchPage() async {
@@ -123,13 +113,11 @@ class HFSearchService: ObservableObject {
             rawAll.append(contentsOf: raw)
         }
 
-        // Filter out MLX-format DeepSeek-V4 checkpoints — the Zig MLX path
-        // rejects them; users grab the GGUF + ds4 entry from the built-in
-        // catalog. Also filter out Gemma 4 assistant drafters — they aren't
+        // Filter out DeepSeek-V4-Flash repos. Also filter out Gemma 4 assistant drafters — they aren't
         // loadable as a chat target on their own, and already have a
         // dedicated home (the Drafters tab), so showing them in Discover
         // (e.g. searching "assistant") was just confusing clutter.
-        let filtered = rawAll.filter { !$0.id.lowercased().contains("deepseek-v4-flash") && !$0.isDrafter }
+        let filtered = Self.shown(rawAll, format: format).filter { !$0.id.lowercased().contains("deepseek-v4-flash") && !$0.isDrafter }
 
         var seen = Set(fetchedModels.map { $0.id })
         for m in filtered where !seen.contains(m.id) {
@@ -181,9 +169,15 @@ class HFSearchService: ObservableObject {
         }
     }
 
+    /// The `modelopt` tag spans every architecture NVIDIA quantizes, and the loader serves a few
+    /// layouts, so Other lists only those; the other formats list everything and say why.
+    nonisolated static func shown(_ models: [HFModel], format: ModelFormat) -> [HFModel] {
+        format == .other ? models.filter { $0.incompatibleReason == nil } : models
+    }
+
     /// Build the HF API query URL for the given page parameters. Exposed for tests.
     nonisolated static func searchURL(query: String, filter: String, skip: Int, limit: Int) -> URL? {
-        var components = URLComponents(string: "https://huggingface.co/api/models")!
+        var components = URLComponents(string: DownloadManager.hubBase() + "/api/models")!
         var items: [URLQueryItem] = [
             URLQueryItem(name: "filter", value: filter),
             URLQueryItem(name: "sort", value: "downloads"),
@@ -214,7 +208,7 @@ class HFSearchService: ObservableObject {
                     // `?recursive=true` so a sharded GGUF's nested shards are
                     // listed — `parseFallbackSize` sums each quant's shards, so
                     // a subfoldered repo reports a real size instead of "—".
-                    guard let url = URL(string: "https://huggingface.co/api/models/\(model.id)/tree/main?recursive=true") else { return nil }
+                    guard let url = DownloadManager.hubURL("/api/models/\(model.id)/tree/main?recursive=true") else { return nil }
                     guard let (data, response) = try? await DownloadSession.shared.data(for: DownloadManager.hfApiRequest(url)),
                           let http = response as? HTTPURLResponse, http.statusCode == 200,
                           let raw = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
@@ -271,7 +265,7 @@ class HFSearchService: ObservableObject {
         // is what verifies its structure and earns (or denies) the Download
         // button. Once verified either way, never refetched.
         if model.isServedMediaRepo { return model.mediaStructureVerified == nil }
-        return model.estimatedSizeBytes == 0 && model.isCompatible
+        return (model.estimatedSizeBytes == 0 || model.sizeIsPricedFromName) && model.isCompatible
     }
 
     /// Marker check against a repo TREE: a marker names a file (exact path)
@@ -346,8 +340,9 @@ class HFSearchService: ObservableObject {
         let variants = MlxVariantScan.variants(files: files)
         if !variants.isEmpty { return .mlxVariants(variants) }
 
+        // DeepSeek-V4.1's `engram/` tables are read from disk, never resident.
         let safetensorsSum = files
-            .filter { $0.path.hasSuffix(".safetensors") }
+            .filter { $0.path.hasSuffix(".safetensors") && !$0.path.hasPrefix("engram/") }
             .reduce(Int64(0)) { $0 + $1.size }
         if safetensorsSum > 0 {
             return .safetensorsSum(safetensorsSum)

@@ -93,9 +93,9 @@ struct NewTaskSheet: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(L10n.text(isEditing ? "Edit Task" : "New Task"))
-                .font(.title3.weight(.semibold))
+                .font(.app(.title3).weight(.semibold))
             Text("A goal the agent runs on its own, on a schedule.")
-                .font(.subheadline)
+                .font(.app(.subheadline))
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -110,7 +110,7 @@ struct NewTaskSheet: View {
         field("Goal") {
             ZStack(alignment: .topLeading) {
                 TextEditor(text: $goal)
-                    .font(.body)
+                    .font(.app(.body))
                     .scrollContentBackground(.hidden)
                     .padding(8)
                     .frame(minHeight: 88)
@@ -119,7 +119,7 @@ struct NewTaskSheet: View {
                 // there is something to read instead.
                 if goal.isEmpty {
                     Text("Check Hacker News and write me the top AI stories")
-                        .font(.body)
+                        .font(.app(.body))
                         .foregroundStyle(.tertiary)
                         // The editor's own 8pt padding, plus the 5pt
                         // line-fragment padding NSTextView puts inside its text
@@ -129,6 +129,7 @@ struct NewTaskSheet: View {
                         // standing in for.
                         .padding(.horizontal, 8 + 5)
                         .padding(.vertical, 8)
+                        .clearOfEditorScroller()
                         .allowsHitTesting(false)
                 }
             }
@@ -167,7 +168,7 @@ struct NewTaskSheet: View {
                             .foregroundStyle(.orange)
                     }
                 }
-                .font(.caption)
+                .font(.app(.caption))
                 .frame(minHeight: 15, alignment: .leading)
             }
         }
@@ -180,7 +181,7 @@ struct NewTaskSheet: View {
             .caseInsensitiveCompare(value) == .orderedSame
         return Button { scheduleText = value } label: {
             Text(L10n.text(title))
-                .font(.caption.weight(.medium))
+                .font(.app(.caption).weight(.medium))
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background(
@@ -204,7 +205,7 @@ struct NewTaskSheet: View {
                 .pickerStyle(.segmented)
                 Label(L10n.text(autonomy.blurb),
                       systemImage: autonomy == .yolo ? "exclamationmark.octagon.fill" : "info.circle")
-                    .font(.caption)
+                    .font(.app(.caption))
                     .foregroundStyle(autonomy == .yolo ? Color.red : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -222,13 +223,13 @@ struct NewTaskSheet: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
+                        .font(.app(.caption).weight(.semibold))
                         .rotationEffect(.degrees(showOptions ? 90 : 0))
                         .foregroundStyle(.secondary)
-                    Text("Options").font(.subheadline.weight(.semibold))
+                    Text("Options").font(.app(.headline).weight(.semibold))
                     if !showOptions, let summary = optionsSummary {
                         Text(L10n.text(summary))
-                            .font(.caption)
+                            .font(.app(.caption))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -243,9 +244,9 @@ struct NewTaskSheet: View {
                 VStack(alignment: .leading, spacing: 18) {
                     field("Run as", hint: "An agent brings its own prompt, tools, model and workspace.") {
                         Picker("", selection: $agentId) {
-                            Text("None (app defaults)").tag(UUID?.none)
+                            Text("None (app defaults)").font(.app(.body)).tag(UUID?.none)
                             ForEach(appState.agents.allAgents) { agent in
-                                Text(agent.name).tag(UUID?.some(agent.id))
+                                Text(agent.name).font(.app(.body)).tag(UUID?.some(agent.id))
                             }
                         }
                         .labelsHidden()
@@ -254,9 +255,9 @@ struct NewTaskSheet: View {
                     if !baseModels.isEmpty {
                         field("Model") {
                             Picker("", selection: $modelPath) {
-                                Text("Use current model").tag(String?.none)
+                                Text("Use current model").font(.app(.body)).tag(String?.none)
                                 ForEach(baseModels) { model in
-                                    Text(model.name).tag(String?.some(model.path))
+                                    Text(model.name).font(.app(.body)).tag(String?.some(model.path))
                                 }
                             }
                             .labelsHidden()
@@ -266,7 +267,7 @@ struct NewTaskSheet: View {
                     field("MCP tools",
                           hint: "Your enabled MCP servers (configure them in Chat ▸ MCP). Outside Read-only/Workspace, MCP calls pause for approval.") {
                         Toggle(isOn: $useMCP) {
-                            Text("Available to this task").font(.subheadline)
+                            Text("Available to this task").font(.app(.subheadline))
                         }
                         .toggleStyle(.switch)
                     }
@@ -289,9 +290,11 @@ struct NewTaskSheet: View {
     private var footer: some View {
         HStack {
             Spacer()
-            Button("Cancel") { dismiss() }
+            Button { dismiss() } label: { Text("Cancel")
+                .font(.app(.body)) }
                 .keyboardShortcut(.cancelAction)
-            Button(L10n.text(isEditing ? "Save" : "Create Task")) { submit() }
+            Button { submit() } label: { Text(L10n.text(isEditing ? "Save" : "Create Task"))
+                .font(.app(.body)) }
                 .buttonStyle(.borderedProminent)
                 .disabled(!canSave)
                 .keyboardShortcut(.defaultAction)
@@ -307,11 +310,11 @@ struct NewTaskSheet: View {
     private func field<Content: View>(_ title: String, hint: String? = nil,
                                       @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(L10n.text(title)).font(.subheadline.weight(.semibold))
+            Text(L10n.text(title)).font(.app(.subheadline).weight(.semibold))
             content()
             if let hint {
                 Text(L10n.text(hint))
-                    .font(.caption)
+                    .font(.app(.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

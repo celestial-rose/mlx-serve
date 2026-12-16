@@ -34,9 +34,11 @@ enum ChatEmptyState {
         }
     }
 
-    /// The four generation windows behind the "Create Media" chip — and the
-    /// Tools menu's media section (same array, deliberately).
+    /// The Create pages behind the "Create Media" chip — and the Tools menu's
+    /// media section (same array, deliberately).
     static let mediaItems: [Item] = [
+        Item(id: "media-templates", title: "Quick Create", systemImage: "sparkles.rectangle.stack",
+             tint: .orange, action: .create(.templates)),
         Item(id: "media-image", title: "Image Generation", systemImage: "photo",
              tint: .purple, action: .create(.image)),
         Item(id: "media-video", title: "Video Generation", systemImage: "film",
@@ -107,7 +109,7 @@ struct EmptyStateChipRow: View {
                     chipMenu(item) {
                         ForEach(ChatEmptyState.mediaItems) { media in
                             Button { open(media) } label: {
-                                Label(L10n.text(media.title), systemImage: media.systemImage)
+                                Label(L10n.text(media.title), systemImage: media.systemImage).font(.app(.body))
                             }
                         }
                     }
@@ -183,14 +185,14 @@ private struct EmptyStateChipLabel: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: item.systemImage)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.app(.subheadline, weight: .semibold))
                 .foregroundStyle(item.tint)
             Text(L10n.text(item.title))
-                .font(.system(size: 12.5, weight: .medium))
+                .font(.app(.callout, weight: .medium))
                 .foregroundStyle(.primary)
             if showsChevron {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.app(.caption2, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
         }

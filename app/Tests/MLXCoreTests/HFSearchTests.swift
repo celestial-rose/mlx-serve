@@ -59,16 +59,8 @@ private struct TestHFModel: Identifiable, Codable {
     var estimatedSizeBytes: Int64 {
         HFModel.estimateWeightBytes(parameters: safetensors?.parameters, id: id) ?? 0
     }
-    var modelSize: String {
-        let name = modelName
-        let pattern = #"(?:^|[-_])[Ee]?(\d+(?:\.\d+)?[BbMm])(?![Ii])"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)),
-              let range = Range(match.range(at: 1), in: name) else {
-            return "\u{2014}"
-        }
-        return String(name[range]).uppercased()
-    }
+    // Delegates to the real parser so this replica can't drift from it.
+    var modelSize: String { HFModel.paramSizeLabel(forName: modelName) ?? "\u{2014}" }
     var lastModifiedDate: Date? {
         guard let lastModified else { return nil }
         let formatter = ISO8601DateFormatter()
@@ -238,6 +230,9 @@ final class HFModelTests: XCTestCase {
     func testModelSize_DoesNotMatchQuantBits() {
         // "8bit" should NOT be parsed as "8B"
         XCTAssertEqual(TestHFModel.make(id: "x/Qwen3-Coder-Next-8bit").modelSize, "\u{2014}")
+        // A bits-per-weight tag is not a parameter count.
+        XCTAssertEqual(TestHFModel.make(id: "x/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw").modelSize, "\u{2014}")
+        XCTAssertEqual(TestHFModel.make(id: "x/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-Pruned192-2.25bpw").modelSize, "\u{2014}")
         XCTAssertEqual(TestHFModel.make(id: "x/GLM-4.7-Flash-MLX-8bit").modelSize, "\u{2014}")
     }
 
@@ -362,6 +357,15 @@ private extension TestHFModel {
 
 final class HFFallbackSizeTests: XCTestCase {
     private typealias Entry = HFSearchService.TreeFileEntry
+
+    func testSafetensorsSum_leavesOutTheEngramTablesThatStayOnDisk() {
+        let files: [Entry] = [
+            .init(path: "model-00001-of-00002.safetensors", size: 2_000_000_000),
+            .init(path: "model-00002-of-00002.safetensors", size: 3_000_000_000),
+            .init(path: "engram/model-00003-of-00003.safetensors", size: 100_000_000_000),
+        ]
+        XCTAssertEqual(HFSearchService.parseFallbackSize(files: files), .safetensorsSum(5_000_000_000))
+    }
 
     func testSafetensorsSum_winsWhenPresent() {
         let files: [Entry] = [
@@ -518,6 +522,18 @@ final class HFFallbackFetchGateTests: XCTestCase {
         XCTAssertFalse(HFSearchService.needsFallbackFetch(mlxWithParams(id: "mlx-community/has-params")))
     }
 
+    /// Packed weights are priced from the width in the id, a guess (Inkling 2 Mini 8-bit read 8.5 GB for
+    /// 19.7 GB of files): the row fetches its tree, and the tree's exact size replaces the guess.
+    func testQuantizedRow_isFetchedAndTheTreeSizeWins() {
+        let st = HFSafetensors(parameters: ["U32": 5_139_578_880, "BF16": 333_660_672, "U8": 1_401_421_824], total: nil)
+        var m = HFModel(id: "ddalcu/Inkling-2-Mini-MLX-8bit", downloads: 100, likes: 10, lastModified: nil,
+                        tags: ["mlx"], safetensors: st, pipelineTag: "text-generation")
+        XCTAssertTrue(HFSearchService.needsFallbackFetch(m))
+        m.fallbackSizeBytes = 19_720_000_000
+        XCTAssertEqual(m.estimatedSizeBytes, 19_720_000_000)
+        XCTAssertFalse(HFSearchService.needsFallbackFetch(m))
+    }
+
     func testIncompatibleRow_isSkipped() {
         // `text-to-image` and similar pipeline tags aren't loadable by
         // mlx-serve — burning a tree-API request on them just wastes a
@@ -572,14 +588,6 @@ final class HFModelQuantGateTests: XCTestCase {
                       "local encoder checkpoints (config.json model_type=bert) must not be flagged unsupported")
     }
 
-    func testDiffusionGemmaIsSupportedModelType() {
-        // DiffusionGemma (block diffusion, config.json model_type=diffusion_gemma)
-        // is served by the canvas-denoising loop since v26.6.10 — the browser
-        // must not flag mlx-community/diffusiongemma-* as unsupported.
-        XCTAssertTrue(supportedModelTypes.contains("diffusion_gemma"),
-                      "diffusion_gemma checkpoints are served (src/diffusion.zig) and must not be flagged unsupported")
-    }
-
     func testNvfp4_servedSinceV26_6_10_notFlagged() {
         let m = mlx(id: "mlx-community/Qwen3-30B-A3B-nvfp4", tags: ["mlx", "qwen3"])
         XCTAssertNil(m.unsupportedQuantization)
@@ -625,28 +633,10 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertEqual(m.incompatibleReason, "Unsupported architecture")
     }
 
-    func testHunyuan3IsSupportedArchitecture() {
-        // Tencent Hunyuan 3 (config.json model_type=hy_v3) is served by the MLX
-        // engine since the HY3 release — the search/recommended rows must not
-        // flag the real repo "Unsupported architecture". Its HF tags carry no
-        // gemma/qwen/llama family prefix, only hunyuan/hy_v3/hy3 (verified live
-        // against the shipped default mlx-community/Hy3-oQ2e), so the tag gate
-        // has to know them.
-        let m = mlx(id: "mlx-community/Hy3-oQ2e",
-                    tags: ["mlx", "safetensors", "hy_v3", "oq", "oqe", "imatrix",
-                           "quantized", "moe", "hunyuan", "text-generation", "conversational"])
-        XCTAssertTrue(m.isSupportedArchitecture,
-                      "hy_v3 is served (supportedModelTypes + Zig supported_model_types) — the HF tag gate must accept it")
-        XCTAssertNil(m.incompatibleReason)
-        // Keep the tag gate in lockstep with the model_type gate the local
-        // (downloaded) rows use — both must agree hy_v3 is supported.
-        XCTAssertTrue(supportedModelTypes.contains("hy_v3"))
-    }
-
     func testLagunaIsSupportedArchitecture() {
         // poolside Laguna S 2.1 (config.json model_type=laguna) is served by the
         // MLX engine — Discover rows must not flag it "Unsupported architecture".
-        // Same class as hy_v3: the HF tag gate never learned the family. Tags
+        // The HF tag gate has to know the family. Tags
         // verified live 2026-07-29: poolside/Laguna-S-2.1 carries
         // ["laguna", "laguna-s-2.1", ...], the mlx-community oQ quants carry
         // ["laguna", ...] — no gemma/qwen/llama prefix anywhere.
@@ -660,9 +650,23 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertTrue(supportedModelTypes.contains("laguna"))
     }
 
+    func testMiniCPMV47IsSupportedArchitecture() {
+        // MiniCPM-V 4.7 (model_type minicpmv4_7): a Qwen3.5 trunk behind a SigLIP2 tower.
+        let m = mlx(id: "mlx-community/MiniCPM-V-4.7-35B-A3B-4bit",
+                    tags: ["mlx", "safetensors", "minicpmv4_7", "image-text-to-text",
+                           "minicpm-v", "multimodal", "moe", "conversational", "4-bit"])
+        XCTAssertTrue(m.isSupportedArchitecture)
+        XCTAssertNil(m.incompatibleReason)
+        XCTAssertTrue(supportedModelTypes.contains("minicpmv4_7"))
+        // Only 4.7 is served; earlier MiniCPM-V generations are a different trunk.
+        let older = mlx(id: "mlx-community/MiniCPM-V-4.6-4bit",
+                        tags: ["mlx", "safetensors", "minicpmv4_6", "image-text-to-text"])
+        XCTAssertFalse(older.isSupportedArchitecture)
+    }
+
     func testMuseGlimmerIsSupportedArchitecture() {
         // meta-models Muse-Glimmer-30B (config.json model_type=muse_glimmer) is
-        // served by the MLX engine — same class as hy_v3/laguna: the model_type
+        // served by the MLX engine — same class as laguna: the model_type
         // gate learned it, the HF tag gate never did. Tags verified live
         // 2026-08-11: our 8-bit mirror carries ["mlx", "muse_glimmer", ...] and
         // upstream carries ["transformers", "muse_glimmer", ...] — no
@@ -716,6 +720,27 @@ final class HFModelQuantGateTests: XCTestCase {
         XCTAssertTrue(m.isSupportedArchitecture,
                       "gpt_oss tags should be treated as supported architecture")
         XCTAssertNil(m.incompatibleReason)
+    }
+
+    func testNemotronVariantTagsAreSupportedArchitectures() {
+        for type in ["nemotron_h", "nemotron_h_puzzle", "nemotron_h_omni"] {
+            let model = mlx(id: "org/Nemotron-MLX-4bit",
+                            tags: ["mlx", "safetensors", type, "image-text-to-text"])
+            XCTAssertTrue(model.isSupportedArchitecture, "\(type) must be recognized in search")
+            XCTAssertNil(model.incompatibleReason)
+        }
+    }
+
+    func testGlm5NextIsSupportedButOtherGlmIsNot() {
+        // GLM-5.3-Flash packs carry model_type glm5_next (text config glm5_next_text).
+        for type in ["glm5_next", "glm5_next_text"] {
+            XCTAssertTrue(supportedModelTypes.contains(type))
+            XCTAssertTrue(mlx(id: "TensorFold/GLM-5.3-Flash-MLX-oQ4-MTP",
+                              tags: ["mlx", "safetensors", type, "glm", "text-generation"]).isSupportedArchitecture)
+        }
+        // GLM-5 (glm_moe_dsa) and GLM-4 MoE are not served.
+        XCTAssertFalse(mlx(id: "mlx-community/GLM-5-4bit", tags: ["mlx", "safetensors", "glm_moe_dsa", "glm"]).isSupportedArchitecture)
+        XCTAssertFalse(mlx(id: "mlx-community/GLM-4.6-4bit", tags: ["mlx", "safetensors", "glm4_moe", "glm"]).isSupportedArchitecture)
     }
 
     /// HF tags a repo with its config.json model_type, so a served model_type
@@ -986,34 +1011,61 @@ final class HFModelIsDrafterTests: XCTestCase {
 
 // MARK: - Zig <-> Swift supported model_type sync
 
-/// The server's `supported_model_types` (src/model_discovery.zig) and the
-/// app's `supportedModelTypes` are the same list spelled twice. Every new
-/// arch has been added to one and forgotten on the other at least once, so
-/// this reads the Zig list and asserts the app knows every entry.
+/// The model types the server's language-model plugins claim (each `src/plugins/<name>/config.zig`'s
+/// `model_types`; media plugins are not chat models) and the app's `supportedModelTypes` are the
+/// same list spelled twice.
+/// Every new arch has been added to one and forgotten on the other at least once, so
+/// this reads the plugins' lists and asserts the app knows every entry.
 final class SupportedModelTypeSyncTests: XCTestCase {
     func testEveryZigSupportedModelTypeIsInTheAppSet() throws {
-        let zig = URL(fileURLWithPath: #filePath)
+        let plugins = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("src/model_discovery.zig")
-        let src = try String(contentsOf: zig, encoding: .utf8)
-        guard let start = src.range(of: "const supported_model_types = [_][]const u8{"),
-              let end = src.range(of: "};", range: start.upperBound..<src.endIndex) else {
-            return XCTFail("supported_model_types list not found in model_discovery.zig")
-        }
+            .appendingPathComponent("src/plugins")
         var types: [String] = []
-        for line in src[start.upperBound..<end.lowerBound].split(separator: "\n") {
-            let code = line.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
-            for m in code.split(separator: ",") {
-                let t = m.trimmingCharacters(in: .whitespaces)
-                if t.hasPrefix("\"") && t.hasSuffix("\"") && t.count > 2 {
-                    types.append(String(t.dropFirst().dropLast()))
+        for dir in try FileManager.default.contentsOfDirectory(atPath: plugins.path) where !dir.hasPrefix("_") {
+            let folder = plugins.appendingPathComponent(dir)
+            let table = (try? String(contentsOf: folder.appendingPathComponent("plugin.zig"), encoding: .utf8)) ?? ""
+            guard let src = try? String(contentsOf: folder.appendingPathComponent("config.zig"), encoding: .utf8),
+                  !(src + table).contains(".kind = .media"),
+                  let start = src.range(of: "model_types = [_][]const u8{"),
+                  let end = src.range(of: "};", range: start.upperBound..<src.endIndex) else { continue }
+            for line in src[start.upperBound..<end.lowerBound].split(separator: "\n") {
+                let code = line.split(separator: "/", maxSplits: 1).first.map(String.init) ?? ""
+                for m in code.split(separator: ",") {
+                    let t = m.trimmingCharacters(in: .whitespaces)
+                    if t.hasPrefix("\"") && t.hasSuffix("\"") && t.count > 2 {
+                        types.append(String(t.dropFirst().dropLast()))
+                    }
                 }
             }
         }
-        XCTAssertGreaterThan(types.count, 20, "parsed too few entries; the Zig list's shape changed")
+        XCTAssertGreaterThan(types.count, 20, "parsed too few entries; the plugins' model_types shape changed")
         let missing = types.filter { !supportedModelTypes.contains($0) }
         XCTAssertTrue(missing.isEmpty,
                       "served by Zig but missing from HFModels.swift supportedModelTypes: \(missing)")
+    }
+}
+
+/// Discover's dot reads what the GPU can give a model, by the Recommended pane's rule, never physical RAM.
+final class RAMFitnessTests: XCTestCase {
+    private let gib: Int64 = 1_073_741_824
+
+    func testTheDotReadsTheUsableBudgetNotPhysicalRam() {
+        let mac96 = SystemMemoryInfo(totalBytes: 96 * 1_073_741_824, usableBytes: 72 * 1_073_741_824)
+        XCTAssertEqual(RAMFitness.of(bytes: 78 * gib, memory: mac96), .wontFit)
+        XCTAssertEqual(RAMFitness.of(bytes: 70 * gib, memory: mac96), .tight)
+        XCTAssertEqual(RAMFitness.of(bytes: 42 * gib, memory: mac96), .fits)
+        XCTAssertEqual(RAMFitness.of(bytes: 0, memory: mac96), .unknown)
+    }
+}
+
+/// Inkling 2 Mini's official release is a ModelOpt pack (NVFP4/MXFP8 experts) the engine serves as released.
+final class InklingReleaseSupportTests: XCTestCase {
+    func testTheOfficialReleaseIsOfferedAsSupported() {
+        let release = HFModel(id: "thinkingmachines/Inkling-2-Mini", downloads: 100, likes: 10, lastModified: nil,
+                              tags: ["transformers", "safetensors", "inkling2_loop", "image-text-to-text", "moe", "8-bit", "modelopt"],
+                              safetensors: nil, pipelineTag: "image-text-to-text")
+        XCTAssertNil(release.incompatibleReason)
     }
 }

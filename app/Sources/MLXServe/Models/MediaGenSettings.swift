@@ -11,10 +11,42 @@ struct LoraAdapter: Codable, Equatable, Identifiable {
     /// Absolute path to a `.safetensors` adapter. Empty rows (mid-edit, e.g.
     /// right after tapping "+") are dropped before the request is sent.
     var path: String = ""
-    /// Strength multiplier on top of the file's own alpha/rank scale.
+    /// Strength multiplier on top of the file's own alpha/rank scale. Negative
+    /// values reverse the effect and only slider-style LoRAs want them, so the
+    /// row keeps a 0 floor until `allowsNegative` is switched on.
     var scale: Double = 1.0
+    var allowsNegative: Bool = false
 
-    private enum CodingKeys: String, CodingKey { case path, scale }
+    private enum CodingKeys: String, CodingKey { case path, scale, allowsNegative }
+}
+
+extension LoraAdapter {
+    /// `allowsNegative` is absent from older blobs; a saved negative scale implies it.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? 1.0
+        allowsNegative = try c.decodeIfPresent(Bool.self, forKey: .allowsNegative) ?? (scale < 0)
+    }
+}
+
+/// What the LoRA picker offers for a strength. The server takes any finite
+/// number; the slider only has to be usable, so it widens to fit the value.
+enum LoraScale {
+    /// Far past any published slider adapter (±20); only keeps a typo from overflowing bf16.
+    static let limit = 100.0
+
+    static func clamped(_ value: Double, allowsNegative: Bool) -> Double {
+        value.isNaN ? 0 : min(limit, max(allowsNegative ? -limit : 0, value))
+    }
+
+    /// Slider half-range: ±2 until a value outside it is entered, then the next multiple of 10.
+    static func sliderBound(for value: Double) -> Double {
+        let m = abs(value)
+        return m <= 2 ? 2 : min(limit, (m / 10).rounded(.up) * 10)
+    }
+
+    static func sliderStep(bound: Double) -> Double { bound <= 2 ? 0.05 : 0.5 }
 }
 
 /// Keys for the pre-multi-LoRA single `loraPath`/`loraScale` fields, kept
@@ -51,8 +83,8 @@ enum PromptEditorHeight {
 /// Presets (`ImageModelPreset` / `AudioModelPreset` / `VideoModelPreset`) and
 /// `ResolutionOption` are NOT Codable but have stable string `id`s, so we
 /// persist the id and reconstruct via `.all.first { $0.id == }` with the preset
-/// default as the unknown-id fallback. The prompt and transient inputs
-/// (reference audio, first-frame image) are deliberately NOT persisted.
+/// default as the unknown-id fallback. Each pane's draft (prompt, picked
+/// files) is persisted by path and checked on hydrate.
 
 // MARK: - Image
 
@@ -63,8 +95,7 @@ struct ImageGenSettings: Codable, Equatable {
     var steps: Int = 8
     var seed: Int = -1
     var keepResident: Bool = false
-    /// img2img renoise strength (the source image path itself is transient —
-    /// not persisted, like video's first-frame).
+    /// img2img renoise strength.
     var strength: Double = 0.6
     /// Source-image mode: instruction edit (FLUX.2) vs renoise variation.
     var editMode: Bool = true
@@ -72,15 +103,24 @@ struct ImageGenSettings: Codable, Equatable {
     var condGain: Double = 1.0
     var condWeightsText: String = ""
     /// Classifier-free guidance (Advanced, `ImageModelPreset.supportsGuidance`
-    /// models only): 1.0 = off. The negative prompt itself is transient, like
-    /// the main prompt — not persisted.
+    /// models only): 1.0 = off.
     var guidanceScale: Double = 1.0
+    /// The draft: what the pane shows when it is reopened. Paths are checked
+    /// on hydrate and dropped when the file is gone.
+    var prompt: String = ""
+    var negativePrompt: String = ""
+    var promptHeight: Double = PromptEditorHeight.defaultHeight
+    var showAdvanced: Bool = false
+    /// Per-step latent previews on the SSE stream. Default OFF: every step
+    /// solves for x0 and copies the latent to the CPU.
+    var livePreview: Bool = false
+    var sourcePath: String? = nil
+    var refPaths: [String] = []
     /// Style LoRAs (Advanced): sticky stack of adapter path + strength pairs.
     /// Empty = none attached.
     var loras: [LoraAdapter] = []
-    /// The size last typed into the Custom… fields. Kept even while a fixed
-    /// bucket is selected, so switching back to Custom restores what you had —
-    /// the same convention as the H3 reference lists surviving a preset switch.
+    /// The canvas the fields hold; what the Custom sentinel in `resolutionId`
+    /// resolves to.
     var customWidth: Int = 1024
     var customHeight: Int = 1024
 
@@ -173,6 +213,15 @@ extension ImageGenSettings {
         }
         if let v = try c.decodeIfPresent(Int.self, forKey: .customWidth) { customWidth = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .customHeight) { customHeight = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .prompt) { prompt = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .negativePrompt) { negativePrompt = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .promptHeight) {
+            promptHeight = PromptEditorHeight.clamp(v)
+        }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .livePreview) { livePreview = v }
+        sourcePath = try c.decodeIfPresent(String.self, forKey: .sourcePath)
+        if let v = try c.decodeIfPresent([String].self, forKey: .refPaths) { refPaths = v }
     }
 }
 
@@ -233,6 +282,8 @@ extension AudioGenSettings {
 struct MusicGenSettings: Codable, Equatable {
     var modelId: String = MusicModelPreset.acestepXLTurbo8bit.id
     var durationSeconds: Int = 60
+    /// YuE2: let the model end the song (no cap). On by default: the cap cut songs mid-lyric.
+    var autoLength: Bool = true
     var vocalLanguage: String = "en"
     var keepResident: Bool = false
     // Everything below used to live in plain `@State`. The pane is UNMOUNTED
@@ -245,12 +296,18 @@ struct MusicGenSettings: Codable, Equatable {
     var seed: Int = -1
     var steps: Int? = nil
     var instrumental: Bool = false
+    /// YuE2's score plan and the hand-edited ABC (part of the draft).
+    var plan: MusicPlan = .full
+    var score: String = ""
     /// Advanced starts OPEN. Collapsed-by-default is why tempo, key, seed and
     /// steps read as missing features — they were one unlabeled chevron away.
     var showAdvanced: Bool = true
     /// The draft (see `AudioGenSettings.text`).
     var prompt: String = ""
     var lyrics: String = ""
+    /// Height of the lyrics editor, dragged by its handle (see the video
+    /// pane's prompt box).
+    var lyricsHeight: Double = PromptEditorHeight.defaultHeight
     var refAudioPath: String? = nil
     /// Source-audio task state (ACE-Step cover / complete), part of the draft.
     var task: MusicTask = .text2music
@@ -258,6 +315,10 @@ struct MusicGenSettings: Codable, Equatable {
     var coverStrength: Double = 1.0
     var coverNoiseStrength: Double = 0.0
     var trackClasses: [String] = []
+    /// HeartMuLa's sampler; nil = the server default.
+    var cfgScale: Double? = nil
+    var temperature: Double? = nil
+    var topK: Int? = nil
 
     private static let storageKey = "musicGenSettings"
 
@@ -294,6 +355,7 @@ extension MusicGenSettings {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if let v = try c.decodeIfPresent(String.self, forKey: .modelId) { modelId = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .durationSeconds) { durationSeconds = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .autoLength) { autoLength = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .vocalLanguage) { vocalLanguage = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
         bpm = try c.decodeIfPresent(Int.self, forKey: .bpm)
@@ -302,16 +364,72 @@ extension MusicGenSettings {
         if let v = try c.decodeIfPresent(Int.self, forKey: .seed) { seed = v }
         steps = try c.decodeIfPresent(Int.self, forKey: .steps)
         if let v = try c.decodeIfPresent(Bool.self, forKey: .instrumental) { instrumental = v }
+        if let v = try c.decodeIfPresent(MusicPlan.self, forKey: .plan) { plan = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .score) { score = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prompt) { prompt = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lyrics) { lyrics = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .lyricsHeight) {
+            lyricsHeight = PromptEditorHeight.clamp(v)
+        }
         refAudioPath = try c.decodeIfPresent(String.self, forKey: .refAudioPath)
         if let v = try c.decodeIfPresent(MusicTask.self, forKey: .task) { task = v }
         srcAudioPath = try c.decodeIfPresent(String.self, forKey: .srcAudioPath)
         if let v = try c.decodeIfPresent(Double.self, forKey: .coverStrength) { coverStrength = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .coverNoiseStrength) { coverNoiseStrength = v }
         if let v = try c.decodeIfPresent([String].self, forKey: .trackClasses) { trackClasses = v }
+        cfgScale = try c.decodeIfPresent(Double.self, forKey: .cfgScale)
+        temperature = try c.decodeIfPresent(Double.self, forKey: .temperature)
+        topK = try c.decodeIfPresent(Int.self, forKey: .topK)
     }
+}
+
+// MARK: - Sound effects
+
+struct SoundGenSettings: Codable, Equatable {
+    var modelId: String = SoundModelPreset.stableAudio3SmallSFX.id
+    var prompt: String = ""
+    var durationSeconds: Double = 10
+    var steps: Int? = nil
+    var seed: Int = -1
+    var keepResident: Bool = false
+    var showAdvanced: Bool = true
+
+    private static let storageKey = "soundGenSettings"
+
+    static func load() -> SoundGenSettings {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let v = try? JSONDecoder().decode(SoundGenSettings.self, from: data) else {
+            return SoundGenSettings()
+        }
+        return v
+    }
+
+    func save() {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        UserDefaults.standard.set(data, forKey: Self.storageKey)
+    }
+
+    func resolvedModel(models: [ModelInfo]) -> SoundModelPreset {
+        SoundModelPreset.all.first { $0.id == modelId }
+            ?? CustomMediaModels.soundPreset(for: modelId, from: models)
+            ?? .stableAudio3SmallSFX
+    }
+
+    /// Every key optional (see `MusicGenSettings`).
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if let v = try c.decodeIfPresent(String.self, forKey: .modelId) { modelId = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .prompt) { prompt = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .durationSeconds) { durationSeconds = v }
+        steps = try c.decodeIfPresent(Int.self, forKey: .steps)
+        if let v = try c.decodeIfPresent(Int.self, forKey: .seed) { seed = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
+    }
+
+    init() {}
 }
 
 // MARK: - Video
@@ -353,6 +471,23 @@ struct VideoGenSettings: Codable, Equatable {
     /// like the image pane's.
     var customWidth: Int = 704
     var customHeight: Int = 448
+    // The DRAFT (see `MusicGenSettings`): the pane unmounts on navigation, so
+    // what is not here is lost. Files ride as paths, checked on hydrate.
+    var prompt: String = ""
+    var firstFramePath: String? = nil
+    var lastFramePath: String? = nil
+    var audioSource: VideoAudioSource = .none
+    var audioPath: String? = nil
+    var speechText: String = ""
+    var refImagePaths: [String] = []
+    var refVideoPaths: [String] = []
+    var refAudioPaths: [String] = []
+    var refImageSize: RefImageSizing = .match
+    var showMediaInputs: Bool = true
+    var showAdvanced: Bool = false
+    /// Storyboard mode: `prompt` is the story, the shots are what generates.
+    var storyboardMode: Bool = false
+    var storyboard: [StoryboardSegment] = []
 
     private static let storageKey = "videoGenSettings"
 
@@ -440,6 +575,10 @@ extension VideoGenSettings {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .bestQuality) { bestQuality = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .turbo) { turbo = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .diffusionDecoder) { diffusionDecoder = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .stage2Steps) { stage2Steps = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .cfgAudioScale) { cfgAudioScale = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .chainWindows) { chainWindows = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .livePreview) { livePreview = v }
         if let v = try c.decodeIfPresent(Double.self, forKey: .promptHeight) {
             promptHeight = PromptEditorHeight.clamp(v)
@@ -454,13 +593,34 @@ extension VideoGenSettings {
             let ls = try legacy.decodeIfPresent(Double.self, forKey: .loraScale) ?? 1.0
             if !lp.isEmpty { loras = [LoraAdapter(path: lp, scale: ls)] }
         }
+        if let v = try c.decodeIfPresent(String.self, forKey: .prompt) { prompt = v }
+        firstFramePath = try c.decodeIfPresent(String.self, forKey: .firstFramePath)
+        lastFramePath = try c.decodeIfPresent(String.self, forKey: .lastFramePath)
+        if let v = try c.decodeIfPresent(VideoAudioSource.self, forKey: .audioSource) { audioSource = v }
+        audioPath = try c.decodeIfPresent(String.self, forKey: .audioPath)
+        if let v = try c.decodeIfPresent(String.self, forKey: .speechText) { speechText = v }
+        if let v = try c.decodeIfPresent([String].self, forKey: .refImagePaths) { refImagePaths = v }
+        if let v = try c.decodeIfPresent([String].self, forKey: .refVideoPaths) { refVideoPaths = v }
+        if let v = try c.decodeIfPresent([String].self, forKey: .refAudioPaths) { refAudioPaths = v }
+        if let v = try c.decodeIfPresent(RefImageSizing.self, forKey: .refImageSize) { refImageSize = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .showMediaInputs) { showMediaInputs = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .storyboardMode) { storyboardMode = v }
+        if let v = try c.decodeIfPresent([StoryboardSegment].self, forKey: .storyboard) { storyboard = v }
     }
+}
+
+/// Which way into the video pane's clip slot the user took. `.none` → the
+/// model invents a soundtrack from the prompt; `.file`/`.speech` freeze a
+/// real clip. Persisted with the draft, so it lives beside the settings.
+enum VideoAudioSource: String, Codable {
+    case none, file, speech
 }
 
 // MARK: - 3D
 
 struct Model3DGenSettings: Codable, Equatable {
-    var modelId: String = Model3DModelPreset.hunyuan3d21_8bit.id
+    var modelId: String = Model3DModelPreset.recommended.id
     var steps: Int = 30
     var guidance: Double = 5.0
     /// Marching-cubes octree resolution (128 / 256 / 384 — the reference
@@ -471,6 +631,24 @@ struct Model3DGenSettings: Codable, Equatable {
     var turntable: Bool = true
     /// P2 paint stage (full PBR texture). Off until validated end to end.
     var texture: Bool = false
+    /// TRELLIS.2: cascade resolution, faces kept, texture side.
+    var trellisResolution: Int = 1024
+    var decimationTarget: Int = 300_000
+    var textureSize: Int = 2048
+    var finish: Model3DFinish = .model
+    /// Idol: sampler steps, guidance, Gaussians generated, the kind of picture.
+    var splatSteps: Int = 50
+    var splatGuidance: Double = 3.0
+    var splatGaussians: Int = 262_144
+    var splatPhoto: Model3DPhotoKind = .render
+    /// The Gaussian counts the pane offers; a stored value that is none of them snaps to the nearest.
+    static let gaussianOptions = [65_536, 131_072, 262_144, 524_288, 1_048_576]
+    /// The face counts the pane offers; a stored value that is none of them snaps to the nearest.
+    static let faceOptions = [100_000, 300_000, 600_000, 1_000_000, 2_000_000]
+    /// The draft: the pane unmounts on navigation, so the photo and the
+    /// disclosure state live here or are lost on the way to Chat and back.
+    var photoPath: String? = nil
+    var showAdvanced: Bool = false
 
     private static let storageKey = "model3dGenSettings"
 
@@ -494,7 +672,7 @@ extension Model3DGenSettings {
     func resolvedModel(models: [ModelInfo]) -> Model3DModelPreset {
         Model3DModelPreset.all.first { $0.id == modelId }
             ?? CustomMediaModels.meshPreset(for: modelId, from: models)
-            ?? .hunyuan3d21_8bit
+            ?? .recommended
     }
 
     init(from decoder: Decoder) throws {
@@ -508,5 +686,19 @@ extension Model3DGenSettings {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .turntable) { turntable = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .texture) { texture = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .trellisResolution) { trellisResolution = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .decimationTarget) {
+            decimationTarget = Self.faceOptions.min { abs($0 - v) < abs($1 - v) } ?? v
+        }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .textureSize) { textureSize = v }
+        if let v = try c.decodeIfPresent(Model3DFinish.self, forKey: .finish) { finish = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .splatSteps) { splatSteps = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .splatGuidance) { splatGuidance = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .splatGaussians) {
+            splatGaussians = Self.gaussianOptions.min { abs($0 - v) < abs($1 - v) } ?? v
+        }
+        if let v = try c.decodeIfPresent(Model3DPhotoKind.self, forKey: .splatPhoto) { splatPhoto = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .photoPath) { photoPath = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
     }
 }

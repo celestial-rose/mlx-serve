@@ -34,15 +34,13 @@ final class SettingsSectionResetTests: XCTestCase {
         var o = ServerOptions()
         o.host = "127.0.0.1"; o.port = 9999; o.ctxSize = 32768; o.noVision = true
         o.logLevel = .debug; o.requestTimeout = 5; o.enableMetrics = true
-        o.apiKey = "hunter2"; o.toolAutocorrect = false; o.skipMemPreflight = true
+        o.apiKey = "hunter2"; o.apiKeyStrict = true; o.toolAutocorrect = false; o.skipMemPreflight = true
         o.enablePLD = false; o.pldDraftLen = 9; o.pldKeyLen = 9
-        o.drafterPath = "/tmp/drafter"; o.draftBlockSize = 9
         o.enableMTP = false; o.mtpDepth = 6
-        o.maxConcurrent = 8; o.kvQuant = .int4; o.prefixCacheEntries = 99
+        o.maxConcurrent = 8; o.kvQuant = .int4; o.hotPrefixCacheEnabled = false; o.prefixCacheEntries = 99
         o.prefixCacheMem = "9GB"; o.enablePrefixCacheDisk = true; o.prefixCacheDisk = "99GB"
-        o.llamaKvQuant = .q4; o.llamaCacheEntries = 9
-        o.ssdStreaming = true
-        o.tokenizeCacheEntries = 9; o.idleEvictSecs = 900
+        o.llamaKvQuant = .q4; o.llamaCacheEntries = 9; o.llamaMtpDrafts = 0; o.llamaUbatch = 2048
+        o.tokenizeCacheEntries = 9; o.prefillChunk = 16384; o.idleEvictSecs = 900
         o.defaultMaxTokens = 99; o.defaultTemperature = 1.9; o.defaultTopP = 0.1
         o.defaultTopK = 9; o.defaultRepeatPenalty = 1.5; o.defaultPresencePenalty = 0.5
         o.defaultReasoningBudget = 99; o.defaultEnableThinking = true
@@ -52,6 +50,7 @@ final class SettingsSectionResetTests: XCTestCase {
         o.sandbox.enabled = true; o.toolsOnlyWhenAsked = true
         o.voiceClonePath = "/tmp/clip.wav"; o.voiceCloneEnabled = false
         o.voiceCloneLabel = "My clip"; o.wakePhrase = "hey robot"
+        o.transcribeEngine = .nemotron; o.transcriptNotesModel = ServerOptions.notesOff; o.transcriptAutoStopMinutes = 60; o.transcriptAutoStartCamera = true
         return o
     }
 
@@ -108,6 +107,10 @@ final class SettingsSectionResetTests: XCTestCase {
         // Voice fields went back to default…
         XCTAssertEqual(after.wakePhrase, ServerOptions().wakePhrase)
         XCTAssertEqual(after.voiceClonePath, "")
+        XCTAssertEqual(after.transcribeEngine, .combo)
+        XCTAssertEqual(after.transcriptNotesModel, "")
+        XCTAssertEqual(after.transcriptAutoStopMinutes, 10)
+        XCTAssertFalse(after.transcriptAutoStartCamera)
         // …and nothing else moved.
         XCTAssertEqual(after.host, "127.0.0.1")
         XCTAssertEqual(after.kvQuant, .int4)
@@ -136,11 +139,9 @@ final class SettingsSectionResetTests: XCTestCase {
 
     // MARK: - Sections with nothing to reset
 
-    /// Model Folders' custom path lives on `DownloadManager`, not `ServerOptions`,
-    /// and Updates has no settings at all — offering a dead "Reset" button on
-    /// those panes would be a lie.
+    /// Updates has no settings at all — offering a dead "Reset" button there
+    /// would be a lie.
     func testSectionsWithNoFieldsAreNotResettable() {
-        XCTAssertFalse(SettingsReset.isResettable(.modelFolders))
         XCTAssertFalse(SettingsReset.isResettable(.updates))
         XCTAssertTrue(SettingsReset.isResettable(.server))
         XCTAssertTrue(SettingsReset.isResettable(.voice))
@@ -162,7 +163,7 @@ final class SettingsSectionResetTests: XCTestCase {
         XCTAssertFalse(voice.localizedCaseInsensitiveContains("every section"))
 
         XCTAssertEqual(SettingsReset.buttonLabel(.all), "Reset All Settings")
-        XCTAssertEqual(SettingsReset.buttonLabel(.category(.voice)), "Reset Voice")
+        XCTAssertEqual(SettingsReset.buttonLabel(.category(.voice)), "Reset Voice & Transcribe")
         XCTAssertTrue(SettingsReset.confirmTitle(.category(.server)).contains("Server"))
     }
 }

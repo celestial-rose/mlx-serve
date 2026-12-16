@@ -1,36 +1,19 @@
 #!/bin/bash
-# test_format_matrix.sh — cross-model-family format-correctness matrix.
+# test_format_matrix.sh — live format matrix: 7 format-family representatives (Qwen think tags, Gemma 4 channel tags,
+# Qwen MoE raw JSON, Gemma 3 fallback, GGUF/llama.cpp) x 7 checks, one model at a time on port 11297.
 #
-# Live layer of the format test suite (the hermetic layer is
-# src/format_corpus_test.zig — run `zig build test -Dtest-filter="format corpus"`).
-# Boots ~6 format-class representatives one at a time and asserts, per model:
+#   FORMAT_MODELS=qwen36,gemma4-e4b ./tests/test_format_matrix.sh   # csv of logical names; gemma4-e4b ~3 min
 #
-#   1. Thinking OFF baseline: answer in content, no control-tag leak
-#   2. Thinking ON truncated: reasoning_content only, content empty/clean
-#      (pins the Qwen template-opened-thinking leak at the HTTP level)
-#   3. Thinking ON full round: answer in content, reasoning separated,
-#      usage.completion_tokens_details.reasoning_tokens > 0
-#   4. Stream + tools (+thinking where supported): answer arrives as CONTENT
-#      deltas, no leak (pins the answer-misfiled-as-reasoning stream bug)
-#   5. Tool-call fidelity, non-stream: write tool, path byte-exact
-#      (pins the unterminated <|"|> brace-swallow bug live)
-#   6. Tool-call fidelity, stream: same via accumulated delta.tool_calls
-#   7. Omitted max_tokens: long answer must NOT truncate at the old 256 default
-#
-# Servers boot with --log-level debug; on any FAIL the model's raw-output dump
-# lines ("raw generated text before tool parse") are echoed for instant
-# harvesting into src/format_corpus_test.zig.
-#
-# Usage: ./tests/test_format_matrix.sh
-#   FORMAT_MODELS=qwen36,gemma4-e4b  — csv filter of logical names
-#   Missing model paths skip cleanly (exit 0 if nothing ran but nothing failed).
-#
-# Runtime: ~3–6 min/model, ~20–30 min full matrix.
-# FORMAT_MODELS=gemma4-e4b is the ~3 min smoke run.
+# Checks: thinking off/on/truncated split, stream + tools content routing, tool-argument byte fidelity (chat and
+# /v1/messages tool_use, stream and not), omitted max_tokens not cut at the old 256 default. Missing models skip.
+# On a FAIL the server's `raw generated text before tool parse` lines are echoed for harvesting into the hermetic
+# layer, src/host/chat/format_corpus_test.zig (`zig build test -Dtest-filter="format corpus"`).
 
 set -u
+source "$(dirname "$0")/lib/server.sh"
 
 cd "$(dirname "$0")/.."
+source tests/_lib_models.sh
 
 PORT="${PORT:-11297}"
 BASE="http://127.0.0.1:$PORT"
@@ -46,18 +29,16 @@ YELLOW='\033[0;33m'
 BLUE='\033[1;34m'
 NC='\033[0m'
 
-# logical|display|path|engine|has_thinking
+# logical|display|path relative to a model root, comma-separated alternatives (tests/_lib_models.sh)|engine|has_thinking
 MODELS=(
-    "qwen36|Qwen 3.6 27B dense (think tags + raw-JSON tools)|$HOME/.lmstudio/models/mlx-community/Qwen3.6-27B-4bit|mlx|yes"
-    "gemma4-12b|Gemma 4 12B (channel tags + custom string-delim tool args)|$HOME/.mlx-serve/models/mlx-community/gemma-4-12b-it-4bit|mlx|yes"
-    "gemma4-e4b|Gemma 4 E4B (standard gemma4)|$HOME/.lmstudio/models/mlx-community/gemma-4-e4b-it-4bit|mlx|no"
-    "qwen3-coder|Qwen3-Coder 30B-A3B (qwen3_moe flat-brace quirks)|$HOME/.mlx-serve/models/mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit|mlx|no"
-    "gemma3-12b|Gemma 3 12B (fallback chat format)|$HOME/.mlx-serve/models/mlx-community/gemma-3-12b-it-qat-4bit|mlx|no"
-    "e4b-gguf|Gemma 4 E4B GGUF (embedded llama.cpp engine)|$HOME/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|gguf|no"
-    "ds4-flash|DeepSeek-V4-Flash GGUF (embedded ds4 engine)|$HOME/.mlx-serve/models/antirez/deepseek-v4-gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf|gguf|no"
-    "qwen38-27b|Qwen 3.8 27B dense (think tags + XML tools)|$HOME/.mlx-serve/models/ddalcu/Qwen3.8-27B-MLX-Serve-4bit|mlx|yes"
-    "gemma4-26b-gguf|Gemma 4 26B-A4B GGUF (embedded llama.cpp engine)|/Volumes/G Drive SSD/gguf/gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-Q4_K_M.gguf|gguf|no"
-    "flashnext-gguf|Qwen 3.8 Flash Next GGUF (embedded ds4 engine)|/Volumes/G Drive SSD/models-dl/antirez/qwen3.8-flash-next-gguf/Qwen3.8-Flash-Next-Q2.gguf|gguf|yes"
+    "qwen36|Qwen 3.6 27B dense (think tags + raw-JSON tools)|mlx-community/Qwen3.6-27B-4bit|mlx|yes"
+    "gemma4-12b|Gemma 4 12B (channel tags + custom string-delim tool args)|mlx-community/gemma-4-12b-it-4bit|mlx|yes"
+    "gemma4-e4b|Gemma 4 E4B (standard gemma4)|mlx-community/gemma-4-e4b-it-4bit|mlx|no"
+    "qwen3-coder|Qwen3-Coder 30B-A3B (qwen3_moe flat-brace quirks)|mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit|mlx|no"
+    "gemma3-12b|Gemma 3 12B (fallback chat format)|mlx-community/gemma-3-12b-it-qat-4bit,mlx-community/gemma-3-12b-it-4bit|mlx|no"
+    "e4b-gguf|Gemma 4 E4B GGUF (embedded llama.cpp engine)|lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|gguf|no"
+    "qwen38-27b|Qwen 3.8 27B dense (think tags + XML tools)|ddalcu/Qwen3.8-27B-MLX-Serve-4bit,ddalcu/Qwen3.8-27B-MLX-Serve-iQ-MLX-3.8bpw|mlx|yes"
+    "gemma4-26b-gguf|Gemma 4 26B-A4B GGUF (embedded llama.cpp engine)|gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-Q4_K_M.gguf|gguf|no"
 )
 
 # FORMAT_MODELS=csv filter of logical names. Unknown names simply match
@@ -164,35 +145,19 @@ run_model() {
 
     echo -e "${BLUE}=== [$logical] $display ===${NC}"
 
-    # The table's path is one PLACE the checkpoint may live, not the only one:
-    # the same model is equally at home under ~/.mlx-serve/models (the app's
-    # single download root) or ~/.lmstudio/models. A matrix arm that skips
-    # because a model sits in the other root is silently missing coverage —
-    # the gemma4-e4b arm skipped for exactly that reason while the checkpoint
-    # was present (2026-08-04). Try the sibling root before giving up.
-    if [ ! -e "$path" ]; then
-        case "$path" in
-            "$HOME/.lmstudio/models/"*) alt="$HOME/.mlx-serve/models/${path#$HOME/.lmstudio/models/}" ;;
-            "$HOME/.mlx-serve/models/"*) alt="$HOME/.lmstudio/models/${path#$HOME/.mlx-serve/models/}" ;;
-            *) alt="" ;;
-        esac
-        if [ -n "$alt" ] && [ -e "$alt" ]; then
-            echo -e "${DIM:-}  (found under the sibling model root)${NC}"
-            path="$alt"
-        fi
-    fi
-
-    if [ "$engine" = "gguf" ] && [ ! -f "$path" ]; then
-        echo -e "${YELLOW}SKIP${NC}: GGUF not found: $path"
+    local rel="$path" cands
+    IFS=',' read -r -a cands <<< "$rel"
+    if ! path=$(find_model "${cands[@]}"); then
+        echo -e "${YELLOW}SKIP${NC}: $rel not on any model root"
         return 0
     fi
-    if [ "$engine" = "mlx" ] && [ ! -d "$path" ]; then
-        echo -e "${YELLOW}SKIP${NC}: model dir not found: $path"
+    if ! model_fits "$path"; then
+        echo -e "${YELLOW}SKIP${NC}: $(model_gb "$path") GB > $(max_model_gb) GB budget"
         return 0
     fi
 
     local log="/tmp/test_format_matrix_$logical.log"
-    pkill -f "mlx-serve.*--port $PORT" 2>/dev/null
+    srv_preclean "$PORT"
     sleep 1
     "$BINARY" --model "$path" --serve --port "$PORT" --ctx-size 8192 \
         --log-level debug > "$log" 2>&1 &
@@ -200,11 +165,7 @@ run_model() {
 
     # MoE models can take 90+ s on cold weight pages — allow 240 s.
     local up=0
-    for _ in $(seq 1 120); do
-        if curl -sf "$BASE/health" >/dev/null 2>&1; then up=1; break; fi
-        if ! kill -0 "$sp" 2>/dev/null; then break; fi
-        sleep 2
-    done
+    srv_wait_health "$BASE" 120 2 "$sp" && up=1
     if [ "$up" != "1" ]; then
         check "[$logical] server boots" 0
         echo "  server log tail:"; tail -10 "$log" | sed 's/^/    /'
@@ -363,18 +324,18 @@ print(f"{name_ok}|{int(json_ok)}|{path_ok}|{leak}")')
     return 0
 }
 
-trap 'pkill -f "mlx-serve.*--port $PORT" 2>/dev/null' EXIT
+trap 'srv_preclean "$PORT"' EXIT
 
 for entry in "${MODELS[@]}"; do
     IFS='|' read -r logical display path engine has_thinking <<< "$entry"
     run_model "$logical" "$display" "$path" "$engine" "$has_thinking"
-    pkill -f "mlx-serve.*--port $PORT" 2>/dev/null
+    srv_preclean "$PORT"
     sleep 2
 done
 
 echo
 echo "Results: $PASS passed, $FAIL failed ($RAN models ran)"
-if [ "$RAN" -eq 0 ]; then
+if [ "$RAN" -eq 0 ] && [ "$FAIL" -eq 0 ]; then
     echo "SKIP: no matrix models found on this machine"
     exit 0
 fi

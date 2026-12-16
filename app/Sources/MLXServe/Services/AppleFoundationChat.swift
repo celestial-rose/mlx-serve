@@ -47,23 +47,23 @@ enum AppleFoundationChat {
     private static let heldAvailability = HeldValue(hold: 5, read: readAvailability)
 
     private static func readAvailability() -> Availability {
-        if #available(macOS 26.0, *) {
-            switch SystemLanguageModel.default.availability {
-            case .available: return .available
-            case .unavailable(let reason):
-                switch reason {
-                case .appleIntelligenceNotEnabled:
-                    return .unavailable("Apple Intelligence is off — turn it on in System Settings")
-                case .modelNotReady:
-                    return .unavailable("Apple Intelligence is still downloading its model")
-                case .deviceNotEligible:
-                    return .unavailable("This Mac does not support Apple Intelligence")
-                @unknown default:
-                    return .unavailable("Apple Intelligence is unavailable")
-                }
+        guard #available(macOS 26.0, *) else {
+            return .unavailable("Apple Intelligence requires macOS 26 or newer")
+        }
+        switch SystemLanguageModel.default.availability {
+        case .available: return .available
+        case .unavailable(let reason):
+            switch reason {
+            case .appleIntelligenceNotEnabled:
+                return .unavailable("Apple Intelligence is off — turn it on in System Settings")
+            case .modelNotReady:
+                return .unavailable("Apple Intelligence is still downloading its model")
+            case .deviceNotEligible:
+                return .unavailable("This Mac does not support Apple Intelligence")
+            @unknown default:
+                return .unavailable("Apple Intelligence is unavailable")
             }
         }
-        return .unavailable("Apple Intelligence requires macOS 26 or newer")
     }
 
     /// A tool the model asked for. The framework runs tools itself; we take
@@ -131,15 +131,20 @@ enum AppleFoundationChat {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
+                    guard #available(macOS 26.0, *) else {
+                        throw AppleFoundationError.unavailable("Apple Intelligence requires macOS 26 or newer")
+                    }
                     if case .unavailable(let why) = availability {
                         throw AppleFoundationError.unavailable(why)
                     }
                     let plan = AppleFoundationBridge.plan(messages: messages)
                     let recorder = Recorder()
-                    guard #available(macOS 26.0, *) else {
-                        throw AppleFoundationError.unavailable("Apple Intelligence requires macOS 26 or newer")
-                    }
                     let tools = buildTools(toolsJSON, recorder: recorder)
+                    // BOTH halves, always: the transcript carries the tool
+                    // DEFINITIONS (what the model may call) and the session
+                    // carries the IMPLEMENTATIONS (what dispatch finds).
+                    // Definitions alone and the model answers "I can't do
+                    // that" without ever calling anything — measured.
                     let session = LanguageModelSession(
                         tools: tools,
                         transcript: transcript(plan.entries, tools: tools))

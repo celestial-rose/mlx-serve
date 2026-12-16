@@ -22,18 +22,18 @@ enum WelcomeModelPicks {
 
     /// Types the welcome screen offers, in order. Strengths are family-level
     /// (every Gemma is a good all-rounder; every Qwen is a coder), kept to one
-    /// short sentence deliberately. The "largest models" tier is intentionally
-    /// absent — it's a niche that only fits very large Macs and the browser
-    /// covers it.
+    /// short sentence deliberately. Only Macs below 32 GB see these; above,
+    /// the starter pick is the whole list.
+    private static let codingCategory = Category(
+        label: "Coding & agents",
+        strength: "Strong at coding and multi-step agent work like using tools.",
+        catalog: RecommendedModelPick.qwenCatalog)
+
     private static let categories: [Category] = [
         Category(label: "General",
                  strength: "Best all-rounder for everyday chat, writing, and quick questions.",
                  catalog: RecommendedModelPick.gemmaCatalog),
-        // Bonsai is listed in the browser only: first-run surfaces keep the
-        // faster plain-quant picks.
-        Category(label: "Coding & agents",
-                 strength: "Strong at coding and multi-step agent work like using tools.",
-                 catalog: RecommendedModelPick.qwenCatalog.filter { $0 != .bonsai2_27b }),
+        codingCategory,
     ]
 
     /// The best model of each type for this Mac's usable memory, with its
@@ -41,10 +41,21 @@ enum WelcomeModelPicks {
     /// to spare) — a tight fit is exactly what fails to load under real memory
     /// pressure — falling back to the largest that merely fits when nothing is
     /// comfortable. Categories where nothing fits at all are dropped, so the
-    /// list only ever offers models that will actually run.
+    /// list only ever offers models that will actually run. From 32 GB up the
+    /// list is the starter pick alone (Qwen 3.8 27B or Flash-Next), so the
+    /// welcome and the sheet after it name the same model.
     static func forMemory(_ memory: SystemMemoryInfo) -> [WelcomeModelPick] {
         func biggest(_ picks: [RecommendedModelPick]) -> RecommendedModelPick? {
             picks.max { $0.approxRAMNeededGB < $1.approxRAMNeededGB }
+        }
+        let starter = RecommendedModelPick.starterPick(memory: memory)
+        switch starter.family {
+        case .gemma, .liquid, .inkling: break
+        case .qwen:
+            return [WelcomeModelPick(category: codingCategory.label, pick: starter, strength: codingCategory.strength)]
+        case .largest:
+            return [WelcomeModelPick(category: "Frontier", pick: starter,
+                                     strength: "Our smartest model: deep reasoning, coding and agent work.")]
         }
         return categories.compactMap { category in
             let comfortable = category.catalog.filter {
@@ -56,5 +67,12 @@ enum WelcomeModelPicks {
             guard let best = biggest(comfortable) ?? biggest(fits) else { return nil }
             return WelcomeModelPick(category: category.label, pick: best, strength: category.strength)
         }
+    }
+
+    /// The row to mark recommended: the app-wide starter pick when it is
+    /// listed, else the first row.
+    static func recommendedId(in picks: [WelcomeModelPick], memory: SystemMemoryInfo) -> String? {
+        let starter = RecommendedModelPick.starterPick(memory: memory)
+        return picks.first { $0.pick.id == starter.id }?.id ?? picks.first?.id
     }
 }

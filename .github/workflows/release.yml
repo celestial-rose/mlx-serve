@@ -41,18 +41,21 @@ jobs:
     runs-on: macos-26
     permissions:
       contents: write
+      actions: read # the CI-passed check before the Zig tests
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
 
     steps:
       - uses: actions/checkout@v4
         with:
-          submodules: recursive
+          submodules: true
 
       - name: Select Xcode (Swift 6.1+ required by MCP swift-sdk)
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
 
-      # The pinned nightly tarball is ~50 MB off ziglang.org; fetch-zig.sh skips
+      # The pinned Zig tarball is ~50 MB off ziglang.org; fetch-zig.sh skips
       # the download when the restored dir's stamp already matches the pin.
       - name: Cache Zig toolchain
         uses: actions/cache@v4
@@ -81,12 +84,13 @@ jobs:
           echo "mlxc=$(git -C lib/mlxc-src rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
           echo "xcode=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
           echo "submodules=$(git submodule status | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "patches=$(cat scripts/build-mlx-patches.txt $(awk 'NF && $1 !~ /^#/ { print $2 }' scripts/build-mlx-patches.txt) | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
 
       - name: Cache self-built mlx + mlx-c
         uses: actions/cache@v4
         with:
           path: lib/mlx
-          key: mlx-stage-${{ steps.mlxpin.outputs.mlx }}-${{ steps.mlxpin.outputs.mlxc }}-${{ steps.mlxpin.outputs.xcode }}
+          key: mlx-stage-${{ steps.mlxpin.outputs.mlx }}-${{ steps.mlxpin.outputs.mlxc }}-${{ steps.mlxpin.outputs.patches }}-${{ steps.mlxpin.outputs.xcode }}
 
       - name: Build mlx + mlx-c (NAX-enabled)
         run: |
@@ -196,7 +200,7 @@ jobs:
           key: zig-cache-${{ hashFiles('scripts/fetch-zig.sh', 'build.zig', 'build.zig.zon') }}-${{ steps.mlxpin.outputs.submodules }}-${{ steps.mlxpin.outputs.xcode }}
 
       - name: Build mlx-serve (Zig)
-        run: zig build -Doptimize=ReleaseFast -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
+        run: zig build -Doptimize=ReleaseFast -Dstrip -Dversion=${{ steps.version.outputs.version }} -Dgit-sha=${{ github.sha }}
 
       # The Agent Sandbox's guest-side binary (static aarch64-linux ELF). It
       # rides inside the .app at Resources/guest/vz-agent — without it the
@@ -204,6 +208,10 @@ jobs:
       # connect (issue #89: the release bundle shipped without it).
       - name: Build vz-agent guest binary
         run: zig build vz-agent
+
+      # The plugin kit (sdk + abi source, C header, examples, build glue) as a release asset.
+      - name: Build the plugin kit
+        run: zig build kit -Dversion=${{ steps.version.outputs.version }}
 
       - name: Smoke test mlx-serve binary
         run: |
@@ -218,11 +226,28 @@ jobs:
       - name: Verify staged mlx (NAX kernels + minos)
         run: bash tests/test_mlx_staged_nax.sh
 
+      # ci.yml runs the same suite (plus -Dslow-tests) on every push to main; a
+      # release of a commit it already passed skips the second run. A commit CI
+      # has not passed yet (still running, failed, never pushed) runs it here.
+      - name: Check whether CI already passed this commit
+        id: ci_passed
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          n=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${{ github.sha }}&event=push&status=success" --jq '.total_count' || echo 0)
+          echo "CI push runs passed on ${{ github.sha }}: ${n:-0}"
+          if [ "${n:-0}" -gt 0 ]; then echo "passed=1" >> "$GITHUB_OUTPUT"; fi
+
       - name: Run Zig tests
         # PR commits already run the identical suite in ci.yml — don't pay for
-        # it twice; releases keep the belt-and-braces run.
-        if: github.event_name != 'pull_request'
-        run: zig build test --summary all
+        # it twice.
+        if: github.event_name != 'pull_request' && steps.ci_passed.outputs.passed != '1'
+        # 8 shards: the default sizes them by RAM for GPU tests, which this virtual GPU skips.
+        run: zig build test --summary all -Dtest-shards=8
+
+      - name: Plugin kit end to end
+        run: bash tests/test_plugin_kit.sh
 
       # Same cache as ci.yml, own key: this one also holds the release products.
       - name: Cache SwiftPM build
@@ -262,7 +287,7 @@ jobs:
           cp zig-out/bin/mlx-serve "$STAGING/"
 
           # License + third-party attributions. The tarball links Apache-2.0
-          # code (MTPLX/dflash/oMLX kernels, jinja.cpp) whose section 4 wants
+          # code (MTPLX/dflash/oMLX kernels) whose section 4 wants
           # the license text and the NOTICE attributions to reach whoever
           # receives the binary — a NOTICE that only lives in the git repo
           # reaches nobody who downloads a release.
@@ -317,7 +342,8 @@ jobs:
           for lib in "$STAGING/lib/"*.dylib; do
             [ -f "$lib" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$lib"
           done
-          codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$STAGING/mlx-serve"
+          # Outside plugins are compiled on the user's Mac (ad-hoc signed): library validation would refuse them.
+          codesign --force --options runtime --entitlements app/mlx-serve.entitlements --sign "$SIGNING_IDENTITY" "$STAGING/mlx-serve"
 
           codesign --verify --deep --strict --verbose=2 "$STAGING/mlx-serve"
 
@@ -343,6 +369,14 @@ jobs:
           # App resources (tray icon etc.)
           cp -R app/Sources/MLXServe/Resources/* "$CONTENTS/Resources/" 2>/dev/null || true
 
+          # The mlx-serve agent skill (AgentSkills.sourceDir). Mirrors app/build.sh.
+          mkdir -p "$CONTENTS/Resources/agent-skills"
+          cp -R skills/mlx-serve "$CONTENTS/Resources/agent-skills/"
+
+          # The codex current-contract instructions (AgentConfigs.codexInstructionsText). Mirrors app/build.sh.
+          mkdir -p "$CONTENTS/Resources/codex"
+          cp src/assets/codex_model_instructions.md "$CONTENTS/Resources/codex/model-instructions.md"
+
           # This .app is assembled by hand, so SwiftPM's SwaTex font bundle
           # must be embedded explicitly (Xcode normally does this for us).
           SWATEX_RESOURCE_BUNDLE="$SWIFT_BIN_PATH/SwaTex_SwaTexRender.bundle"
@@ -354,7 +388,7 @@ jobs:
 
           # License + third-party attributions inside the bundle (same reason
           # as the CLI tarball above: the .app embeds the same Apache-2.0
-          # kernels and jinja.cpp). Mirrors app/build.sh.
+          # kernels). Mirrors app/build.sh.
           cp LICENSE LICENSE-APACHE-2.0 NOTICE "$CONTENTS/Resources/"
 
           # vz-agent guest binary — required in EVERY build variant or the
@@ -479,7 +513,7 @@ jobs:
           for fw in "$CONTENTS/Frameworks/"*.framework; do
             [ -d "$fw" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$fw"
           done
-          codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$CONTENTS/MacOS/mlx-serve"
+          codesign --force --options runtime --entitlements app/mlx-serve.entitlements --sign "$SIGNING_IDENTITY" "$CONTENTS/MacOS/mlx-serve"
           # MLXCore + the .app need the mic entitlement, or Voice mode is denied
           # microphone access under hardened runtime without ever prompting.
           # Frameworks/dylibs and the headless mlx-serve must NOT carry it.
@@ -564,6 +598,7 @@ jobs:
           files: |
             mlx-serve-bin-macos-arm64.tar.gz
             MLX-Serve.dmg
+            zig-out/kit/mlx-serve-plugin-kit-*.tar.gz
 
       - name: Upload PR / dry-run artifacts
         if: ${{ inputs.dry_run || github.event_name == 'pull_request' }}
@@ -575,4 +610,68 @@ jobs:
           path: |
             mlx-serve-bin-macos-arm64.tar.gz
             MLX-Serve.dmg
+            zig-out/kit/mlx-serve-plugin-kit-*.tar.gz
           retention-days: 7
+
+  # The Linux/CUDA tarballs are the ones linux.yml already built for this commit
+  # (it runs on every push to main): downloaded and attached, never rebuilt.
+  linux-assets:
+    needs: build
+    if: ${{ !inputs.dry_run && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Attach the Linux builds of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          # Waits out a run still building, for up to two hours.
+          for _ in $(seq 120); do
+            runs=$(gh run list --workflow linux.yml --commit "$GITHUB_SHA" --json databaseId,status,conclusion)
+            id=$(jq -r '[.[] | select(.conclusion == "success")][0].databaseId // empty' <<<"$runs")
+            [ -n "$id" ] && break
+            if ! jq -e 'any(.[]; .status != "completed")' <<<"$runs" >/dev/null; then
+              echo "No successful linux.yml run for $GITHUB_SHA. Run 'gh workflow run linux.yml --ref $TAG', then re-run this job." >&2
+              exit 1
+            fi
+            sleep 60
+          done
+          [ -n "$id" ] || { echo "linux.yml is still running for $GITHUB_SHA after two hours; re-run this job when it finishes." >&2; exit 1; }
+          gh run download "$id" --pattern 'mlx-serve-linux-*-cuda13' --dir linux
+          gh release upload "$TAG" linux/*/mlx-serve-linux-*-cuda13.tar.gz --clobber
+
+  # The Windows zip is the one windows.yml already built for this commit (it runs
+  # on every push to main): downloaded and attached, never rebuilt. Unsigned, and
+  # untested on a GPU: the runner has none.
+  windows-assets:
+    needs: build
+    if: ${{ !inputs.dry_run && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Attach the Windows build of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          # Waits out a run still building, for up to two hours.
+          for _ in $(seq 120); do
+            runs=$(gh run list --workflow windows.yml --commit "$GITHUB_SHA" --json databaseId,status,conclusion)
+            id=$(jq -r '[.[] | select(.conclusion == "success")][0].databaseId // empty' <<<"$runs")
+            [ -n "$id" ] && break
+            if ! jq -e 'any(.[]; .status != "completed")' <<<"$runs" >/dev/null; then
+              echo "No successful windows.yml run for $GITHUB_SHA. Run 'gh workflow run windows.yml --ref $TAG', then re-run this job." >&2
+              exit 1
+            fi
+            sleep 60
+          done
+          [ -n "$id" ] || { echo "windows.yml is still running for $GITHUB_SHA after two hours; re-run this job when it finishes." >&2; exit 1; }
+          gh run download "$id" --pattern 'mlx-serve-windows-*-cuda13' --dir windows
+          gh release upload "$TAG" windows/*/mlx-serve-windows-*.zip --clobber

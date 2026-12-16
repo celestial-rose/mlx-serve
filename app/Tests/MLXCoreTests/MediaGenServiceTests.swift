@@ -195,16 +195,47 @@ final class MediaGenServiceTests: XCTestCase {
         XCTAssertTrue(VideoGenService.refFrameTimes(count: 0, fps: 24).isEmpty)
     }
 
-    func testRef2vaPresetIsTheOnlyOneAdvertisingReferences() {
+    func testOnlyTheRef2vaFamilyAdvertisesReferences() {
         // The factory takes the flag as a parameter precisely so the two FL2VA
         // presets cannot drift into claiming a capability their DiT lacks.
-        XCTAssertTrue(VideoModelPreset.minimaxH3Ref2VA.supportsReferences)
-        for p in VideoModelPreset.all where p.id != VideoModelPreset.minimaxH3Ref2VA.id {
-            XCTAssertFalse(p.supportsReferences, "\(p.id) must not advertise references")
+        let ref2va: Set<String> = [VideoModelPreset.minimaxH3Ref2VA.id, VideoModelPreset.fastH3Omni.id]
+        for p in VideoModelPreset.all {
+            XCTAssertEqual(p.supportsReferences, ref2va.contains(p.id), "\(p.id)")
         }
         // REF2VA has no first/last-frame conditioning and FL2VA has no
         // references — two checkpoints, not two modes of one.
         XCTAssertTrue(VideoModelPreset.all.contains { $0.id == VideoModelPreset.minimaxH3Ref2VA.id })
+    }
+
+    func testFastH3OmniRunsItsTrainedEightStepsOnly() {
+        // Bar: the server refuses any other count, Turbo and chaining, so the pane offers none of them.
+        let omni = VideoModelPreset.fastH3Omni
+        XCTAssertTrue(VideoModelPreset.all.contains { $0.id == omni.id })
+        XCTAssertEqual(omni.backend, .minimaxH3)
+        XCTAssertEqual(omni.promptFormat, .h3Reference)
+        XCTAssertEqual(omni.fixedSteps, 8)
+        XCTAssertEqual(omni.stepsRange(turbo: false), 8...8)
+        for q in QualityPreset.allCases { XCTAssertEqual(omni.settings(q).steps, 8, "\(q)") }
+        XCTAssertFalse(omni.supportsTurbo)
+        XCTAssertFalse(omni.supportsChainedWindows)
+        XCTAssertFalse(omni.supportsLastFrame)
+        XCTAssertFalse(omni.supportsFastRecipe)
+        XCTAssertNil(VideoModelPreset.minimaxH3Ref2VA.fixedSteps)
+    }
+
+    func testOmnisEstimateReadsItsOwnStepCost() {
+        // Bar: at the same canvas and step count, Omni's sparse-attention step prices below REF2VA's.
+        let omni = H3TimeEstimate.seconds(model: .fastH3Omni, width: 832, height: 480, frames: 243, steps: 8, fast: false, hardware: .anchor)
+        let base = H3TimeEstimate.seconds(model: .minimaxH3Ref2VA, width: 832, height: 480, frames: 243, steps: 8, fast: false, hardware: .anchor)
+        XCTAssertLessThan(omni, base)
+    }
+
+    func testTurboStepsStayInsideTheDistillationsTrainedRange() {
+        // Bar: Turbo offers 4-8 on every pack that has it; anything else keeps its own range.
+        XCTAssertEqual(VideoModelPreset.minimaxH3.stepsRange(turbo: true), 4...8)
+        XCTAssertEqual(VideoModelPreset.minimaxH3Q4.stepsRange(turbo: true), 4...8)
+        XCTAssertEqual(VideoModelPreset.minimaxH3.stepsRange(turbo: false), VideoModelPreset.minimaxH3.stepsRange)
+        XCTAssertEqual(VideoModelPreset.minimaxH3Ref2VA.stepsRange(turbo: true), VideoModelPreset.minimaxH3Ref2VA.stepsRange)
     }
 
     func testTurboAndChainingAreFl2vaOnlyAndGateTheirFields() {
@@ -366,9 +397,14 @@ final class MediaGenServiceTests: XCTestCase {
     }
 
     func testHintAndTipsLinkAreSelectedPerBackend() {
-        // LTX keeps its own guidance verbatim, including the 15-word floor.
-        XCTAssertEqual(H3PromptExamples.hint(for: .ltx, prompt: "a cat"),
-                       "LTX-Video performs best with detailed 4–8 sentence prompts. Try Examples or Prompt tips above.")
+        // LTX's hint is a 15-word floor. The BAR, not the wording: pinning the
+        // sentence verbatim broke this test on every copy edit.
+        let short = H3PromptExamples.hint(for: .ltx, prompt: "a cat")
+        XCTAssertNotNil(short)
+        XCTAssertTrue(short!.contains("LTX"), "names the engine the advice is for")
+        let fourteen = Array(repeating: "word", count: 14).joined(separator: " ")
+        XCTAssertNotNil(H3PromptExamples.hint(for: .ltx, prompt: fourteen))
+        XCTAssertNil(H3PromptExamples.hint(for: .ltx, prompt: fourteen + " more"), "fifteen words is enough")
         XCTAssertNil(H3PromptExamples.hint(for: .ltx, prompt: H3PromptExamples.ltx[0].body))
         XCTAssertNil(H3PromptExamples.hint(for: .ltx, prompt: ""), "an empty field shows the placeholder, not a warning")
 
@@ -716,11 +752,10 @@ final class MediaGenServiceTests: XCTestCase {
         let tmp = FileManager.default.temporaryDirectory
         let stem = UUID().uuidString
 
-        // A real clip WITH a soundtrack: 2 s so the ladder has room (5 frames
-        // needs ~0.21 s, the next rung 22 needs ~0.92 s).
-        let fps = 24, w = 32, h = 32, nf = 48
+        // A real clip WITH a soundtrack: 0.5 s so the 17k+5 ladder hits the 5-frame rung.
+        let fps = 24, w = 32, h = 32, nf = 12
         let rgb = Data(repeating: 90, count: nf * w * h * 3)
-        let sr = 16000, ch = 2, aFrames = sr * 2
+        let sr = 16000, ch = 2, aFrames = sr / 2
         var pcm = Data(count: aFrames * ch * 2)
         pcm.withUnsafeMutableBytes { raw in
             let p = raw.bindMemory(to: Int16.self)
@@ -983,6 +1018,32 @@ final class MediaGenServiceTests: XCTestCase {
         XCTAssertEqual(ServerManager.resolveModelDir(repo: "mlx-community/flux2-klein-9b-4bit", modelsRoot: root), dir)
     }
 
+    /// A media pack whose config.json is present but whose completeness
+    /// marker is not (the server's `requiredMediaMarker`) must not resolve:
+    /// a half-pulled copy in the first root shadowed the complete copy in a
+    /// later one and every load 400'd as an incomplete media pack.
+    func testResolveModelDirSkipsAnIncompleteMediaPack() throws {
+        let fm = FileManager.default
+        let base = NSTemporaryDirectory() + "resolvedir-partial-\(UUID().uuidString)"
+        defer { try? fm.removeItem(atPath: base) }
+        let repo = "ddalcu/ACE-Step-1.5-XL-Turbo-MLX-Serve-8bit"
+        let cfg = Data("{\"model_type\":\"acestep\"}".utf8)
+
+        let partialRoot = base + "/dl", fullRoot = base + "/models"
+        let partial = (partialRoot as NSString).appendingPathComponent(repo)
+        let full = (fullRoot as NSString).appendingPathComponent(repo)
+        try fm.createDirectory(atPath: partial, withIntermediateDirectories: true)
+        try fm.createDirectory(atPath: full + "/text_encoder", withIntermediateDirectories: true)
+        for dir in [partial, full] {
+            fm.createFile(atPath: dir + "/config.json", contents: cfg)
+            fm.createFile(atPath: dir + "/model.safetensors", contents: Data([0, 1]))
+        }
+        fm.createFile(atPath: full + "/text_encoder/model.safetensors", contents: Data([0, 1]))
+
+        XCTAssertNil(ServerManager.resolveModelDir(repo: repo, roots: [partialRoot]))
+        XCTAssertEqual(ServerManager.resolveModelDir(repo: repo, roots: [partialRoot, fullRoot]), full)
+    }
+
     // MARK: - Residency default
 
     func testKeepResidentDefaultsOff() {
@@ -1030,9 +1091,11 @@ final class MediaGenServiceTests: XCTestCase {
     func testQwenImagePresetsOfferOnlyWhatTheBackendHonors() {
         for p in [ImageModelPreset.qwenImage21_8bit, .qwenImage21_4bit] {
             XCTAssertTrue(p.supportsImg2Img, "\(p.id): VAE encoder loads on first use")
+            XCTAssertTrue(p.supportsLoRA, "\(p.id): block linears take stacked adapters")
             XCTAssertTrue(p.supportsGuidance, "\(p.id): undistilled, real CFG")
-            XCTAssertFalse(p.supportsLoRA, "\(p.id): 0 matched modules -> 400")
-            XCTAssertFalse(p.supportsReferenceEdit)
+            XCTAssertTrue(p.supportsReferenceEdit, "\(p.id): unified t2i + edit checkpoint")
+            XCTAssertEqual(p.maxReferenceImages, 9, "gen.editRefCap: 10 total beside the source")
+            XCTAssertEqual(p.capabilityLabel, "Best for creating images")
             XCTAssertEqual(p.condWeightCount, 0)
             XCTAssertFalse(p.stepsAreFixed)
             XCTAssertEqual(p.settings(.quality).steps, 40, "\(p.id): the checkpoint's own default")
@@ -1043,6 +1106,31 @@ final class MediaGenServiceTests: XCTestCase {
             }
             XCTAssertTrue(ImageModelPreset.all.contains(p))
             XCTAssertTrue(p.bundle.components[0].readyMarkers.contains("processor"))
+        }
+        XCTAssertTrue(ImageModelPreset.qwenImage21Turbo_8bit.supportsReferenceEdit)
+        XCTAssertEqual(ImageModelPreset.flux2Klein4B_Q4.maxReferenceImages, 3)
+        XCTAssertEqual(ImageModelPreset.mageFlowEditTurbo.maxReferenceImages, 3)
+    }
+
+    /// Turbo ships its own 8-sigma grid and the server runs it whatever `steps`
+    /// says, so the pane must offer no step count at all.
+    func testQwenImageTurboPresetsRunTheCheckpointsOwnSchedule() {
+        for p in [ImageModelPreset.qwenImage21Turbo_8bit, .qwenImage21Turbo_4bit] {
+            XCTAssertTrue(p.stepsAreFixed, "\(p.id): distilled 8-step grid")
+            XCTAssertTrue(p.stepsSetByCheckpoint, "\(p.id): the server ignores steps")
+            XCTAssertEqual(p.fixedSteps, 8)
+            for q in QualityPreset.allCases { XCTAssertEqual(p.settings(q).steps, 8) }
+            XCTAssertTrue(p.supportsImg2Img)
+            XCTAssertTrue(p.supportsLoRA, "\(p.id): Turbo shares the base DiT's linears")
+            XCTAssertEqual(p.condWeightCount, 0)
+            XCTAssertEqual(p.resolutionGrid.alignment, 16)
+            XCTAssertEqual(p.configName, "qwen_image21")
+            XCTAssertTrue(p.repo.hasPrefix("ddalcu/Qwen-Image-2.1-Turbo-"))
+            XCTAssertTrue(ImageModelPreset.all.contains(p))
+            XCTAssertTrue(p.bundle.components[0].readyMarkers.contains("processor"))
+        }
+        for p in [ImageModelPreset.qwenImage21_8bit, .qwenImage21_4bit, .mageFlowTurbo] {
+            XCTAssertFalse(p.stepsSetByCheckpoint, "\(p.id): steps reach the server")
         }
     }
 
@@ -1069,7 +1157,7 @@ final class MediaGenServiceTests: XCTestCase {
             XCTAssertTrue(q8.repo.hasPrefix("ddalcu/"), "\(q8.id): our mirror, not microsoft's")
         }
         // The engine gates EDIT capability on the directory name containing
-        // "mage-flow-edit" (dirIsEdit in src/mage_flow.zig), and the download
+        // "mage-flow-edit" (dirIsEdit in src/plugins/mage_flow/mage_flow.zig), and the download
         // dir is the repo id — so the edit mirror's name is load-bearing.
         let editDir = ImageModelPreset.mageFlowEditTurbo8bit.repo
             .split(separator: "/").last.map(String.init) ?? ""
@@ -1166,8 +1254,53 @@ final class MediaGenServiceTests: XCTestCase {
             "Extract the main foreground subject from the image and isolate it on a clean pure white background. Preserve its shape, identity, texture, and fine boundary details.")
     }
 
+    /// Qwen-Image lays out dense text (verified live on both packs), so its
+    /// text-to-image menu adds infographic layouts; the other models were never
+    /// verified on dense text and do not get them.
+    func testQwenImageOffersInfographicTemplates() {
+        for p in [ImageModelPreset.qwenImage21_8bit, .qwenImage21_4bit, .qwenImage21Turbo_8bit, .qwenImage21Turbo_4bit] {
+            XCTAssertTrue(p.rendersDenseText, "\(p.id)")
+            XCTAssertEqual(p.promptExamples(editing: false),
+                           ImagePromptExamples.textToImage + [ImagePromptExamples.infographics], "\(p.id)")
+        }
+        for p in [ImageModelPreset.flux2Klein4B_Q4, .krea2Turbo, .mageFlowTurbo, .mageFlowEditTurbo] {
+            XCTAssertFalse(p.rendersDenseText, "\(p.id)")
+        }
+    }
+
+    /// The format Qwen's own prompt enhancer writes, which Enhance teaches from
+    /// these bodies: every string quoted, nothing left for the model to invent.
+    func testEveryInfographicTemplateQuotesItsTextAndClosesTheLayout() {
+        for e in ImagePromptExamples.infographics.examples {
+            let quotes = e.body.filter { $0 == "\"" }.count
+            XCTAssertGreaterThanOrEqual(quotes, 6, "\(e.title): at least three quoted strings")
+            XCTAssertEqual(quotes % 2, 0, "\(e.title): unbalanced quote")
+            XCTAssertTrue(e.body.contains("There is no other text in the image."), e.title)
+        }
+    }
+
+    /// Qwen's card recommends about 4 MP and the server caps a side at 2048, so
+    /// the 1 MP shapes come again at that cap. The default stays 1 MP: a 2048
+    /// run takes several times as long.
+    func testQwenImageOffersTwoKSizesOnItsGrid() {
+        for p in [ImageModelPreset.qwenImage21_8bit, .qwenImage21_4bit, .qwenImage21Turbo_8bit, .qwenImage21Turbo_4bit] {
+            let sizes = p.resolutions.map { [$0.width, $0.height] }
+            for want in [[2048, 2048], [1360, 2048], [2048, 1360], [1152, 2048], [2048, 1152]] {
+                XCTAssertTrue(sizes.contains(want), "\(p.id): \(want)")
+            }
+            for r in p.resolutions {
+                let verdict = p.resolutionGrid.resolve(width: r.width, height: r.height)
+                XCTAssertTrue(verdict.isValid, "\(p.id): \(r.label)")
+                XCTAssertEqual(verdict.size?.width, r.width, "\(p.id): \(r.label)")
+                XCTAssertEqual(verdict.size?.height, r.height, "\(p.id): \(r.label)")
+            }
+            XCTAssertEqual(p.defaultResolution.width * p.defaultResolution.height, 1024 * 1024, "\(p.id)")
+        }
+    }
+
     func testEveryExampleGroupIsUsableInAMenu() {
-        for lib in [ImagePromptExamples.textToImage, ImagePromptExamples.mageFlowEdit, ImagePromptExamples.genericEdit] {
+        for lib in [ImagePromptExamples.textToImage, ImagePromptExamples.mageFlowEdit, ImagePromptExamples.genericEdit,
+                    [ImagePromptExamples.infographics]] {
             var seenGroups = Set<String>()
             for g in lib {
                 XCTAssertFalse(g.examples.isEmpty, "\(g.name): an empty submenu is a dead end")
@@ -1264,6 +1397,17 @@ final class MediaGenServiceTests: XCTestCase {
         let json = ImageGenService.requestJson(for: req, modelName: "m", seed: 1)
         XCTAssertEqual(json["lora_paths"] as? [String], ["/tmp/ok.safetensors"])
         XCTAssertEqual(json["lora_scales"] as? [Double], [0.9])
+    }
+
+    func testNegativeAndLargeLoraScalesReachTheServerUnchanged() {
+        var req = ImageGenRequest(model: .krea2Turbo, prompt: "x", width: 1024, height: 1024, steps: 8)
+        req.loras = [
+            LoraAdapter(path: "/tmp/slider.safetensors", scale: -0.75),
+            LoraAdapter(path: "/tmp/pornmaster.safetensors", scale: 20),
+            LoraAdapter(path: "/tmp/other.safetensors", scale: -20),
+        ]
+        let json = ImageGenService.requestJson(for: req, modelName: "m", seed: 1)
+        XCTAssertEqual(json["lora_scales"] as? [Double], [-0.75, 20, -20])
     }
 
     func testImageRequestJsonOmitsGuidanceFieldsAtDefaults() {
@@ -1392,6 +1536,43 @@ final class MediaGenServiceTests: XCTestCase {
         // Editing is a trained FLUX.2 capability; Krea doesn't have it.
         XCTAssertTrue(ImageModelPreset.flux2Klein4B_Q4.supportsReferenceEdit)
         XCTAssertFalse(ImageModelPreset.krea2Turbo.supportsReferenceEdit)
+    }
+
+    func testImageLivePreviewIsOptInGatedByPresetAndDecodesProgressJpeg() {
+        XCTAssertFalse(ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4).livePreview)
+        XCTAssertFalse(ImageGenSettings().livePreview)
+        XCTAssertTrue(ImageModelPreset.flux2Klein4B_Q4.supportsLivePreview)
+        XCTAssertTrue(ImageModelPreset.krea2Turbo.supportsLivePreview)
+        XCTAssertFalse(ImageModelPreset.mageFlowTurbo.supportsLivePreview)
+        XCTAssertFalse(ImageModelPreset.mageFlowEditTurbo.supportsLivePreview)
+
+        var offReq = ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4)
+        offReq.livePreview = false
+        let offJson = ImageGenService.requestJson(for: offReq, modelName: "m", seed: 1)
+        XCTAssertNil(offJson["preview"])
+        XCTAssertNil(offJson["preview_max_side"])
+
+        var onReq = ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "p", width: 1024, height: 1024, steps: 4)
+        onReq.livePreview = true
+        let onJson = ImageGenService.requestJson(for: onReq, modelName: "m", seed: 1)
+        XCTAssertEqual(onJson["preview"] as? Bool, true)
+        XCTAssertEqual(onJson["preview_max_side"] as? Int, 256)
+
+        var unsupportedReq = ImageGenRequest(model: .mageFlowTurbo, prompt: "p", width: 1024, height: 1024, steps: 4)
+        unsupportedReq.livePreview = true
+        let unsupportedJson = ImageGenService.requestJson(for: unsupportedReq, modelName: "m", seed: 1)
+        XCTAssertNil(unsupportedJson["preview"])
+        XCTAssertNil(unsupportedJson["preview_max_side"])
+
+        let bmp = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let jpg = bmp.representation(using: .jpeg, properties: [:])!
+        let ev: [String: Any] = ["type": "progress", "step": 1, "total": 4,
+                                 "preview": jpg.base64EncodedString(), "mime": "image/jpeg", "w": 4, "h": 4]
+        let decoded = MediaSSE.previewImage(ev)
+        XCTAssertNotNil(decoded)
+        XCTAssertNil(MediaSSE.previewImage(["type": "progress", "step": 1]))
     }
 }
 

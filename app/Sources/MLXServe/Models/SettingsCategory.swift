@@ -10,8 +10,9 @@ import Foundation
 /// Case order IS render order — the sidebar lists them top to bottom exactly as
 /// the form lays them out.
 enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
-    case modelFolders
     case server
+    /// Every engine memory knob; the MLX-only rows inside it hide on GGUF/DSV4.
+    case memory
     case lanSharing
     case providers
     case specDecode
@@ -25,8 +26,8 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     /// Always listed — the media rows apply to generation models, which are
     /// not the text `engine` the other gates key on.
     case neuralEngine
-    case ggufPerformance
-    case ds4
+    /// Every embedded engine's launch flags: mlx-serve-gguf, llama.cpp.
+    case engines
     case requestDefaults
     case interface
     case voice
@@ -44,22 +45,21 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     /// engine a knob applies to.
     var title: String {
         switch self {
-        case .modelFolders:      return "Model Folders"
         case .server:            return "Server"
-        case .lanSharing:        return "LAN Sharing"
+        case .lanSharing:        return "Cluster"
         case .providers:         return "Providers"
+        case .memory:            return "Memory"
         case .performance:       return "Performance"
         case .neuralEngine:      return "Neural Engine"
         case .specDecode:        return "Speculative Decoding (MLX only)"
-        case .ggufPerformance:   return "GGUF Performance (llama.cpp)"
-        case .ds4:               return "DeepSeek-V4 (ds4 engine)"
-        case .requestDefaults:   return "Per-Request Defaults"
+        case .engines:           return "Engines"
+        case .requestDefaults:   return "Generation Defaults"
         case .interface:         return "Interface"
-        case .voice:             return "Voice"
+        case .voice:             return "Voice & Transcribe"
         case .sandbox:           return "Agent Sandbox"
         case .messaging:         return "Messaging — Telegram bot"
         case .updates:           return "Updates"
-        case .about:             return "About mlx-serve"
+        case .about:             return "About MLX-Serve"
         }
     }
 
@@ -68,8 +68,6 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     var sidebarLabel: String {
         switch self {
         case .specDecode:        return "Speculative Decoding"
-        case .ggufPerformance:   return "GGUF Performance"
-        case .ds4:               return "DeepSeek-V4"
         case .messaging:         return "Messaging"
         default:                 return title
         }
@@ -78,15 +76,14 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     /// SF Symbol for the sidebar row (free with the OS — no assets).
     var icon: String {
         switch self {
-        case .modelFolders:      return "folder"
         case .server:            return "server.rack"
-        case .lanSharing:        return "antenna.radiowaves.left.and.right"
+        case .lanSharing:        return "point.3.connected.trianglepath.dotted"
         case .providers:         return "cloud"
+        case .memory:            return "memorychip"
         case .performance:       return "speedometer"
         case .neuralEngine:      return "cpu"
         case .specDecode:        return "hare"
-        case .ggufPerformance:   return "shippingbox"
-        case .ds4:               return "cube"
+        case .engines:           return "engine.combustion"
         case .requestDefaults:   return "slider.horizontal.3"
         case .interface:         return "paintbrush"
         case .voice:             return "waveform"
@@ -107,9 +104,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable, Hashable {
     static func visible(engine: ServerEngine?, selfUpdate: Bool) -> [SettingsCategory] {
         allCases.filter { category in
             switch category {
-            case .specDecode:      return engine == nil || engine == .mlx
-            case .ggufPerformance: return engine == nil || engine == .llama
-            case .ds4:             return engine == nil || engine == .dsv4
+            case .specDecode:      return engine?.isMlxPath ?? true
             case .updates:         return selfUpdate
             // `.performance` is always listed: its universal rows apply to every
             // engine. Only the MLX-only rows INSIDE it come and go.

@@ -3,16 +3,48 @@ import XCTest
 
 final class CLISetupInstructionsTests: XCTestCase {
 
-    private let budget = AgentBudget.Budget(context: 90112, output: 16384)
+    private let budget = AgentBudget.Budget(context: 90112, output: 16384, compactionReserve: 20000)
     private var tabs: [CLISetupInstructions.Tab] {
         CLISetupInstructions.tabs(baseURL: "http://localhost:11234",
                                   servedModelId: "gemma-4-e4b-it-4bit",
                                   budget: budget)
     }
 
+    func testZCodeConfigForceIncludesTheServedModelWithItsBudget() throws {
+        let served = "served/model\"with-quote"
+        let other = AgentModelEntry(id: "other", budget: AgentBudget.Budget(context: 8192, output: 4096, compactionReserve: 2048), vision: true)
+        let json = AgentConfigs.zcodeProviderJSON(baseURL: "http://localhost:11234", model: served,
+                                                 budget: budget, entries: [other])
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let config = try XCTUnwrap(root["config"] as? [String: Any])
+        let selection = try XCTUnwrap(config["defaultModelSelection"] as? [String: Any])
+        XCTAssertEqual(selection["modelId"] as? String, served)
+        let providerRules = try XCTUnwrap((config["providerConfigRules"] as? [String: Any])?["providerRules"] as? [[String: Any]])
+        let provider = try XCTUnwrap(providerRules.first)
+        XCTAssertEqual(provider["providerName"] as? String, "mlx-serve")
+        let providerConfig = try XCTUnwrap(provider["config"] as? [String: Any])
+        XCTAssertEqual(providerConfig["personalModelIds"] as? [String], [served, "other"])
+        XCTAssertEqual((providerConfig["api"] as? [String: Any])?["baseUrl"] as? String, "http://localhost:11234/v1")
+        let rules = try XCTUnwrap((config["modelConfigRules"] as? [String: Any])?["providerModelRules"] as? [[String: Any]])
+        let first = try XCTUnwrap(rules.first?["config"] as? [String: Any])
+        XCTAssertEqual(rules.first?["modelId"] as? String, served)
+        XCTAssertEqual((first["properties"] as? [String: Any])?["contextWindow"] as? Int, budget.context)
+    }
+
+    func testZCodeGuardsAMissingBinaryOnlyInTheLauncherScript() throws {
+        let script = LauncherCLI.zcode.scriptBody("http://localhost:11234", "m", "cd '/tmp'", budget, [])
+        XCTAssertTrue(script.contains("exit 127"), script)
+        XCTAssertTrue(script.contains("zcode \"$@\""), script)
+        let tab = try XCTUnwrap(tabs.first { $0.id == "zcode" })
+        // Pasted into the user's own interactive shell: an `exit` closes it.
+        XCTAssertFalse(tab.command.contains("exit"), tab.command)
+        XCTAssertTrue(tab.command.contains("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"), tab.command)
+        XCTAssertTrue(tab.command.contains("cat > ~/.mlx-serve/zcode/provider_config.json <<'EOF'"), tab.command)
+    }
+
     func testTabsHaveStableIdsInLauncherOrder() {
         XCTAssertEqual(tabs.map(\.id),
-                       ["claude", "pi", "omp", "opencode", "opencode2", "codex", "hermes", "aider"],
+                       ["claude", "pi", "omp", "opencode", "codex", "hermes", "aider", "fx", "grok", "zcode"],
                        "same CLIs, same order as the DMG launcher dropdown")
         for tab in tabs {
             XCTAssertFalse(tab.command.isEmpty, tab.id)
@@ -45,7 +77,7 @@ final class CLISetupInstructionsTests: XCTestCase {
     }
 
     func testEveryOtherLauncherStillRequiresTheServer() {
-        for cli in [LauncherCLI.claudeCode, .pi, .omp, .opencode, .opencode2, .codex, .hermes, .aider] {
+        for cli in [LauncherCLI.claudeCode, .pi, .omp, .opencode, .codex, .hermes, .aider, .fx, .grok, .zcode] {
             XCTAssertTrue(cli.requiresServer, cli.id)
         }
     }
@@ -98,67 +130,16 @@ final class CLISetupInstructionsTests: XCTestCase {
         let json = AgentConfigs.opencodeJSON(
             baseURL: "http://localhost:11234", model: "gemma-4-e4b-it-4bit", budget: budget)
         XCTAssertTrue(tab.command.contains("export OPENCODE_CONFIG_CONTENT='\(json)'"))
-        XCTAssertTrue(tab.command.contains("opencode --model mlx/gemma-4-e4b-it-4bit"))
+        // No root --model flag: the model is pinned in the config.
+        XCTAssertTrue(tab.command.contains("\nopencode --standalone"), tab.command)
+        XCTAssertFalse(tab.command.contains("--model mlx/"), tab.command)
+        XCTAssertTrue(json.contains(#""model": "mlx/gemma-4-e4b-it-4bit""#), json)
         // No file mechanism left — nothing to create, nothing to clobber.
         XCTAssertFalse(tab.command.contains("cat >"), tab.command)
         XCTAssertFalse(tab.command.contains("opencode.json"), tab.command)
         // The inline export is single-quoted; a quote INSIDE the JSON would
         // truncate it silently in the user's shell.
         XCTAssertFalse(json.contains("'"), "opencodeJSON must stay single-quote-free")
-    }
-
-    func testOpencode2TabUsesDedicatedXdgConfigAndRegistersThePlugin() throws {
-        let tab = try XCTUnwrap(tabs.first { $0.id == "opencode2" })
-        XCTAssertTrue(tab.command.contains(#"export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2""#))
-        XCTAssertTrue(tab.command.contains("opencode2 --standalone"))
-        XCTAssertFalse(tab.command.contains("opencode2 --model"))
-        XCTAssertTrue(tab.command.contains(#""model": "mlx/gemma-4-e4b-it-4bit""#))
-        XCTAssertTrue(tab.command.contains("npm install -g @opencode/cli"))
-        XCTAssertTrue(tab.command.contains("./plugins/mlx-serve"))
-        XCTAssertTrue(tab.command.contains("http://localhost:11234/metrics.json"))
-        XCTAssertFalse(tab.command.contains("~/.config/opencode"), "must never write the user's real opencode config")
-        let json = AgentConfigs.opencodeJSON(
-            baseURL: "http://localhost:11234", defaultModel: "gemma-4-e4b-it-4bit",
-            entries: [AgentModelEntry(id: "gemma-4-e4b-it-4bit", budget: budget, vision: false)],
-            pinModel: true, compaction: true)
-        XCTAssertTrue(tab.command.contains("export OPENCODE_CONFIG_CONTENT='\(json)'"))
-    }
-
-    func testDMGLauncherOpencode2MatchesTheTab() {
-        XCTAssertNotNil(LauncherCLI.opencode2.prepareConfig)
-        let script = LauncherCLI.opencode2.scriptBody("http://localhost:11234",
-                                                     "gemma-4-e4b-it-4bit", "cd '/tmp'", budget, [])
-        XCTAssertTrue(script.contains(#"export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2""#), script)
-        XCTAssertTrue(script.contains("opencode2 --standalone"), script)
-        XCTAssertFalse(script.contains("opencode2 --model"), script)
-        XCTAssertTrue(script.contains(#""model": "mlx/gemma-4-e4b-it-4bit""#), script)
-        XCTAssertTrue(script.contains("npm install -g @opencode/cli"), script)
-        XCTAssertTrue(script.contains("exit 127"), script)
-    }
-
-    func testOpencode2CliJsonMergeKeepsThemeAndReplacesMlxServe() throws {
-        let existing = """
-        {"theme":"nord","plugins":[{"package":"other-plugin","options":{"a":1}},{"package":"./plugins/mlx-serve","options":{"metricsUrl":"http://old:1/metrics.json"}}]}
-        """
-        let json = AgentConfigs.opencode2CliJSON(existing: existing, baseURL: "http://127.0.0.1:11234")
-        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
-        XCTAssertEqual(obj["theme"] as? String, "nord")
-        let plugins = try XCTUnwrap(obj["plugins"] as? [Any]).compactMap { $0 as? [String: Any] }
-        XCTAssertEqual(plugins.count, 2)
-        let other = plugins.first { ($0["package"] as? String) == "other-plugin" }
-        XCTAssertNotNil(other)
-        XCTAssertEqual((other?["options"] as? [String: Any])?["a"] as? Int, 1)
-        let mlx = plugins.filter { ($0["package"] as? String) == "./plugins/mlx-serve" }
-        XCTAssertEqual(mlx.count, 1)
-        let opts = try XCTUnwrap(mlx[0]["options"] as? [String: Any])
-        XCTAssertEqual(opts["metricsUrl"] as? String, "http://127.0.0.1:11234/metrics.json")
-        XCTAssertNil(opts["metricsToken"])
-
-        let remote = AgentConfigs.opencode2CliJSON(existing: "{}", baseURL: "http://10.0.0.2:11234")
-        let remoteObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(remote.utf8)) as? [String: Any])
-        let remotePlugins = try XCTUnwrap(remoteObj["plugins"] as? [Any]).compactMap { $0 as? [String: Any] }
-        let remoteOpts = try XCTUnwrap(remotePlugins[0]["options"] as? [String: Any])
-        XCTAssertEqual(remoteOpts["metricsToken"] as? String, "mlx-serve")
     }
 
     /// The DMG one-click launcher makes the same move: inline env var in the
@@ -171,7 +152,14 @@ final class CLISetupInstructionsTests: XCTestCase {
         let json = AgentConfigs.opencodeJSON(
             baseURL: "http://localhost:11234", model: "gemma-4-e4b-it-4bit", budget: budget)
         XCTAssertTrue(script.contains("export OPENCODE_CONFIG_CONTENT='\(json)'"), script)
-        XCTAssertTrue(script.contains("opencode --model mlx/gemma-4-e4b-it-4bit"))
+        XCTAssertTrue(script.contains("\nopencode --standalone \"$@\""), script)
+        XCTAssertFalse(script.contains("--version"), "nothing probes the installed OpenCode")
+    }
+
+    /// A terminal row saved under the retired `opencode2` id still starts OpenCode.
+    func testASavedOpencode2RowStartsOpenCode() {
+        XCTAssertEqual(CLILauncher.cli(id: "opencode2")?.id, "opencode")
+        XCTAssertNil(CLILauncher.cli(id: "nonesuch"))
     }
 
     /// omp (oh-my-pi) is a pi fork with its own config tree: models.yml (YAML,
@@ -205,8 +193,8 @@ final class CLISetupInstructionsTests: XCTestCase {
     /// carries its own budget.
     func testOmpConfigBakesTheChatEntriesStatically() {
         let entries = [
-            AgentModelEntry(id: "m1", budget: .init(context: 4096, output: 1024), vision: false),
-            AgentModelEntry(id: "m2", budget: .init(context: 262144, output: 65536), vision: true),
+            AgentModelEntry(id: "m1", budget: .init(context: 4096, output: 1024, compactionReserve: 1024), vision: false),
+            AgentModelEntry(id: "m2", budget: .init(context: 262144, output: 65536, compactionReserve: 20000), vision: true),
         ]
         let yml = AgentConfigs.ompModelsYML(
             baseURL: "http://localhost:11234", defaultModel: "m1", entries: entries)
@@ -217,20 +205,44 @@ final class CLISetupInstructionsTests: XCTestCase {
         XCTAssertTrue(yml.contains("contextWindow: 262144"), yml)
         XCTAssertTrue(yml.contains("maxTokens: 65536"), yml)
         XCTAssertTrue(yml.contains("input: [text, image]"), yml)
-        XCTAssertTrue(yml.contains("thinkingFormat: qwen"), yml)
+        XCTAssertTrue(yml.contains("thinkingFormat: openai"), yml)
+        XCTAssertTrue(yml.contains("reasoningDisableMode: none-effort"), yml)
+        XCTAssertTrue(yml.contains("efforts: [minimal, low, medium, high, xhigh]"), yml)
     }
 
-    /// codex only speaks the Responses wire API (WireApi has one variant) and
-    /// honors CODEX_HOME for its whole config tree — dedicated dir, keyless
-    /// provider (no env_key: the loopback server ignores keys).
-    func testCodexTabWritesAnIsolatedCodexHome() throws {
+    /// Tab and launcher share the overrides and the instructions gate; neither writes into ~/.codex.
+    func testCodexTabAndLauncherShareTheOverridesAndGate() throws {
         let tab = try XCTUnwrap(tabs.first { $0.id == "codex" })
-        XCTAssertTrue(tab.command.contains("mkdir -p ~/.mlx-serve/codex"))
-        XCTAssertTrue(tab.command.contains("cat > ~/.mlx-serve/codex/config.toml <<'EOF'"))
-        XCTAssertTrue(tab.command.contains(#"export CODEX_HOME="$HOME/.mlx-serve/codex""#))
-        XCTAssertTrue(tab.command.contains(AgentConfigs.codexConfigTOML(
-            baseURL: "http://localhost:11234", model: "gemma-4-e4b-it-4bit", budget: budget)))
-        XCTAssertFalse(tab.command.contains("~/.codex"), "must never touch the user's real codex config")
+        let args = AgentConfigs.codexConfigArgs(baseURL: "http://localhost:11234",
+                                                model: "gemma-4-e4b-it-4bit", budget: budget)
+        let script = LauncherCLI.codex.scriptBody("http://localhost:11234",
+                                                  "gemma-4-e4b-it-4bit", "", budget, [])
+        for surface in [tab.command, script] {
+            XCTAssertTrue(surface.contains(AgentConfigs.codexLaunchGate(args: args)), surface)
+            XCTAssertTrue(surface.contains("codex_launch"), surface)
+            XCTAssertFalse(surface.contains("export CODEX_HOME"), surface)
+            XCTAssertFalse(surface.contains("> ~/.codex"), "nothing writes into the user's Codex home")
+            XCTAssertFalse(surface.contains("mkdir -p ~/.codex"), surface)
+        }
+    }
+
+    func testCodexConfigArgsOmitsTheContextWhenUnknown() {
+        let zero = AgentConfigs.codexConfigArgs(baseURL: "http://x:1", model: "m1",
+                                                budget: AgentBudget.Budget(context: 0, output: 0, compactionReserve: 1024))
+        XCTAssertFalse(zero.contains("model_context_window"), zero)
+        XCTAssertTrue(zero.contains(#"-c 'model_providers.mlx.base_url="http://x:1/v1"'"#), zero)
+    }
+
+    /// Byte-identical to launch.zig's "codex overrides escape a model id" test.
+    func testCodexConfigArgsEscapeForTOMLThenShell() {
+        let args = AgentConfigs.codexConfigArgs(baseURL: "http://x:1", model: #"o'ne"il\m"#,
+                                                budget: AgentBudget.Budget(context: 0, output: 0, compactionReserve: 1024))
+        XCTAssertTrue(args.hasPrefix(#"-c 'model="o'\''ne\"il\\m"' -c 'model_provider="mlx"'"#), args)
+    }
+
+    func testModelArgsAreQuotedOnlyWhenNeeded() {
+        XCTAssertEqual(AgentConfigs.shellArg("mlx/ok-m1"), "mlx/ok-m1")
+        XCTAssertEqual(AgentConfigs.shellArg("a b'c"), #"'a b'\''c'"#)
     }
 
     /// The ChatGPT desktop app (codex's rebranded app; bundle id
@@ -261,20 +273,20 @@ final class CLISetupInstructionsTests: XCTestCase {
         XCTAssertEqual(LauncherCLI.codex.fallbackPaths.count, 4)
         XCTAssertTrue(LauncherCLI.codex.fallbackPaths.contains(
             "/Applications/ChatGPT.app/Contents/Resources/codex"))
-        for cli in [LauncherCLI.claudeCode, .pi, .omp, .opencode, .opencode2, .hermes, .aider] {
+        for cli in [LauncherCLI.claudeCode, .pi, .omp, .opencode, .hermes, .aider, .fx, .grok, .zcode] {
             XCTAssertTrue(cli.fallbackPaths.isEmpty, cli.id)
         }
     }
 
     func testCodexConfigTargetsOurResponsesAPIAndCarriesTheContext() {
-        let toml = AgentConfigs.codexConfigTOML(
+        let args = AgentConfigs.codexConfigArgs(
             baseURL: "http://localhost:11234", model: "m1", budget: budget)
-        XCTAssertTrue(toml.contains(#"wire_api = "responses""#), toml)
-        XCTAssertTrue(toml.contains(#"base_url = "http://localhost:11234/v1""#), toml)
-        XCTAssertTrue(toml.contains("model_context_window = \(budget.context)"), toml)
-        XCTAssertTrue(toml.contains(#"model = "m1""#), toml)
-        XCTAssertTrue(toml.contains(#"model_provider = "mlx""#), toml)
-        XCTAssertFalse(toml.contains("env_key"), "keyless — loopback is exempt from --api-key")
+        XCTAssertTrue(args.contains(#"-c 'model_providers.mlx.wire_api="responses"'"#), args)
+        XCTAssertTrue(args.contains(#"-c 'model_providers.mlx.base_url="http://localhost:11234/v1"'"#), args)
+        XCTAssertTrue(args.contains("-c model_context_window=\(budget.context)"), args)
+        XCTAssertTrue(args.contains(#"-c 'model="m1"'"#), args)
+        XCTAssertTrue(args.contains(#"-c 'model_provider="mlx"'"#), args)
+        XCTAssertFalse(args.contains("env_key"), "keyless — loopback is exempt from --api-key")
     }
 
     /// hermes reads its whole tree from HERMES_HOME (hermes_constants.py) —
@@ -311,11 +323,11 @@ final class CLISetupInstructionsTests: XCTestCase {
 
     func testAiderMetadataDeclaresEveryChatEntryWithItsOwnBudget() throws {
         let entries = [
-            AgentModelEntry(id: "m1", budget: .init(context: 4096, output: 1024), vision: false),
-            AgentModelEntry(id: "m2", budget: .init(context: 262144, output: 65536), vision: true),
+            AgentModelEntry(id: "m1", budget: .init(context: 4096, output: 1024, compactionReserve: 1024), vision: false),
+            AgentModelEntry(id: "m2", budget: .init(context: 262144, output: 65536, compactionReserve: 20000), vision: true),
         ]
         let json = AgentConfigs.aiderModelMetadataJSON(
-            model: "m1", budget: .init(context: 4096, output: 1024), entries: entries)
+            model: "m1", budget: .init(context: 4096, output: 1024, compactionReserve: 1024), entries: entries)
         let obj = try XCTUnwrap(JSONSerialization.jsonObject(
             with: Data(json.utf8)) as? [String: [String: Any]])
         XCTAssertEqual(obj["openai/m1"]?["max_input_tokens"] as? Int, 4096)
@@ -324,10 +336,95 @@ final class CLISetupInstructionsTests: XCTestCase {
         XCTAssertEqual(obj["openai/m1"]?["litellm_provider"] as? String, "openai")
     }
 
+    /// fx reads custom providers only from `~/.fx/settings.json`: we own the
+    /// `providers.mlx-serve` key there and leave everything else as found.
+    func testFxSettingsMergeOwnsOnlyOurProvider() throws {
+        let existing = #"{"provider":"gateway","models":{"gateway":"x/y"},"providers":{"other":{"base_url":"https://o/v1"},"mlx-serve":{"base_url":"stale"}}}"#
+        let entries = [
+            AgentModelEntry(id: "org/m1", budget: .init(context: 32768, output: 16384, compactionReserve: 8192), vision: false),
+            AgentModelEntry(id: "org/m2", budget: .init(context: 262144, output: 65536, compactionReserve: 20000), vision: true),
+        ]
+        let json = try XCTUnwrap(AgentConfigs.fxSettingsJSON(
+            existing: existing, baseURL: "http://127.0.0.1:11234", entries: entries))
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        XCTAssertEqual(obj["provider"] as? String, "gateway")
+        XCTAssertEqual((obj["models"] as? [String: String])?["gateway"], "x/y")
+        let providers = try XCTUnwrap(obj["providers"] as? [String: Any])
+        XCTAssertEqual((providers["other"] as? [String: Any])?["base_url"] as? String, "https://o/v1")
+        let ours = try XCTUnwrap(providers["mlx-serve"] as? [String: Any])
+        XCTAssertEqual(ours["protocol"] as? String, "openai-chat-completions")
+        XCTAssertEqual(ours["base_url"] as? String, "http://127.0.0.1:11234/v1")
+        XCTAssertEqual((ours["auth"] as? [String: String])?["type"], "none")
+        let m2 = try XCTUnwrap((ours["model_metadata"] as? [String: [String: Any]])?["org/m2"])
+        XCTAssertEqual(m2["context_window"] as? Int, 262144)
+        XCTAssertEqual(m2["max_output_tokens"] as? Int, 65536)
+        XCTAssertEqual(m2["supports_tool_use"] as? Bool, true)
+        XCTAssertEqual(m2["supports_vision"] as? Bool, true)
+        XCTAssertFalse(json.contains(#"\/"#), "slashes in model ids stay unescaped")
+    }
+
+    func testFxSettingsMergeNeverReplacesAFileItCannotRead() {
+        let entries = [AgentModelEntry(id: "m1", budget: budget, vision: false)]
+        XCTAssertNotNil(AgentConfigs.fxSettingsJSON(existing: " \n", baseURL: "http://x:1", entries: entries))
+        XCTAssertNil(AgentConfigs.fxSettingsJSON(existing: #"{"provider": "#, baseURL: "http://x:1", entries: entries))
+        XCTAssertNil(AgentConfigs.fxSettingsJSON(existing: "[]", baseURL: "http://x:1", entries: entries))
+    }
+
+    /// Selection rides env, so the user's own default provider never moves.
+    func testFxLauncherSelectsOurProviderByEnv() {
+        let script = LauncherCLI.fx.scriptBody("http://localhost:11234", "org/m1", "cd '/tmp'", budget, [])
+        XCTAssertTrue(script.contains("export FX_PROVIDER=mlx-serve\nexport FX_MODEL=org/m1\ncd '/tmp'\nfx \"$@\""), script)
+        XCTAssertEqual(LauncherCLI.fx.resumeArgs, "--continue")
+    }
+
+    /// The panel writes a fresh settings file, never over an existing one.
+    func testFxTabNeverOverwritesExistingSettings() throws {
+        let tab = try XCTUnwrap(tabs.first { $0.id == "fx" })
+        XCTAssertTrue(tab.command.contains("if [ -s ~/.fx/settings.json ]; then"), tab.command)
+        XCTAssertTrue(tab.command.contains("FX_PROVIDER=mlx-serve FX_MODEL=gemma-4-e4b-it-4bit fx"), tab.command)
+        XCTAssertTrue(tab.command.contains(#""context_window" : 90112"#), tab.command)
+    }
+
+    /// A dummy XAI_API_KEY fails grok's probe against xAI, so each model carries
+    /// its own key; xAI-named helper models are pinned to the launched one.
+    func testGrokConfigDeclaresEveryModelAndPinsTheHelpers() {
+        let entries = [
+            AgentModelEntry(id: "org/m1", budget: .init(context: 32768, output: 16384, compactionReserve: 8192), vision: false),
+            AgentModelEntry(id: "org/m2", budget: .init(context: 262144, output: 65536, compactionReserve: 20000), vision: true),
+        ]
+        let toml = AgentConfigs.grokConfigTOML(baseURL: "http://127.0.0.1:11234", model: "org/m2", budget: budget, entries: entries)
+        for key in ["default", "session_summary", "image_description", "prompt_suggestion"] {
+            XCTAssertTrue(toml.contains("\(key) = \"org/m2\"\n"), key)
+        }
+        XCTAssertTrue(toml.contains("""
+            [model."org/m1"]
+            model = "org/m1"
+            base_url = "http://127.0.0.1:11234/v1"
+            name = "org/m1 (mlx-serve)"
+            api_key = "mlx-serve"
+            context_window = 32768
+            max_completion_tokens = 16384
+            supports_reasoning_effort = true
+            """), toml)
+        XCTAssertTrue(toml.contains("context_window = 262144\nmax_completion_tokens = 65536\n"), toml)
+    }
+
+    func testGrokLauncherAndTabUseTheSameIsolatedHome() throws {
+        let script = LauncherCLI.grok.scriptBody("http://localhost:11234", "m1", "cd '/tmp'", budget, [])
+        XCTAssertTrue(script.contains(#"export GROK_HOME="$HOME/.mlx-serve/grok""#), script)
+        XCTAssertTrue(script.contains(#"grok "$@""#), script)
+        XCTAssertEqual(LauncherCLI.grok.resumeArgs, "--continue")
+        XCTAssertEqual(AgentSkills.linkPath(agentId: "grok"), "grok/skills/mlx-serve")
+        let tab = try XCTUnwrap(tabs.first { $0.id == "grok" })
+        XCTAssertTrue(tab.command.contains("cat > ~/.mlx-serve/grok/config.toml <<'EOF'"), tab.command)
+        XCTAssertTrue(tab.command.contains(#"export GROK_HOME="$HOME/.mlx-serve/grok""#), tab.command)
+        XCTAssertFalse(tab.command.contains("~/.grok"), "must never touch the user's real grok home")
+    }
+
     /// A heredoc body containing its own delimiter line would truncate the
     /// config silently — assert the builders never emit one.
     func testHeredocBodiesNeverContainTheDelimiterLine() {
-        for tab in tabs where tab.command.contains("<<'EOF'") {
+        for tab in tabs where tab.command.contains("<<'EOF'\n") {
             let body = tab.command
                 .components(separatedBy: "<<'EOF'\n")[1]
                 .components(separatedBy: "\nEOF")[0]
@@ -340,5 +437,121 @@ final class CLISetupInstructionsTests: XCTestCase {
     func testInstructionsPanelReplacesTheLauncherExactlyWhereLaunchingIsGone() {
         XCTAssertTrue(CLISetupInstructions.replacesLauncher(features: .mas))
         XCTAssertFalse(CLISetupInstructions.replacesLauncher(features: .developerID))
+    }
+
+    func testLaunchedAgentsCarryTheServersKeyOnlyWhenOneIsSet() {
+        defer { APIClient.localKey = "" }
+        let url = "http://localhost:11234"
+        APIClient.localKey = ""
+        XCTAssertTrue(LauncherCLI.claudeCode.scriptBody(url, "m", "", budget, []).contains("ANTHROPIC_AUTH_TOKEN=mlx-serve"))
+        XCTAssertFalse(LauncherCLI.codex.scriptBody(url, "m", "", budget, []).contains("env_key"))
+        XCTAssertFalse(LauncherCLI.opencode.scriptBody(url, "m", "", budget, []).contains("apiKey"))
+        XCTAssertFalse(CLILauncher.fullScript(baseURL: url, body: "x", key: "").contains(AgentConfigs.keyEnv))
+
+        APIClient.localKey = "k"
+        XCTAssertTrue(LauncherCLI.claudeCode.scriptBody(url, "m", "", budget, []).contains("ANTHROPIC_AUTH_TOKEN=k"))
+        XCTAssertTrue(LauncherCLI.aider.scriptBody(url, "m", "", budget, []).contains("OPENAI_API_KEY=k"))
+        let codex = LauncherCLI.codex.scriptBody(url, "m", "", budget, [])
+        XCTAssertTrue(codex.contains("model_providers.mlx.env_key=\"MLX_SERVE_API_KEY\""), codex)
+        XCTAssertFalse(codex.contains("=k"), "the key rides the env, never the command line")
+        XCTAssertTrue(LauncherCLI.opencode.scriptBody(url, "m", "", budget, []).contains("\"apiKey\": \"k\""))
+        XCTAssertTrue(claudeCodeScript(baseURL: url, workingDirectory: nil, budget: budget, apiKey: APIClient.agentKey)
+            .contains("ANTHROPIC_AUTH_TOKEN=k"), "the Tools menu launch must match the launcher row")
+    }
+
+    /// A key with every character the formats treat specially.
+    private let nastyKey = #"!a'b"c\d$HOME e#f"#
+
+    private func shell(_ script: String) throws -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", script]
+        p.environment = ["PATH": "/usr/bin:/bin"]
+        let out = Pipe()
+        p.standardOutput = out
+        try p.run()
+        p.waitUntilExit()
+        return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+
+    func testEveryShellPlacementCarriesTheKeyVerbatim() throws {
+        let export = AgentConfigs.keyExport(nastyKey)
+        XCTAssertEqual(try shell(export + "printf %s \"$MLX_SERVE_API_KEY\""), nastyKey)
+        let claude = AgentConfigs.claudeCodeExports(baseURL: "http://h:1", model: "m", budget: budget, apiKey: nastyKey)
+        XCTAssertEqual(try shell(claude + "\nprintf %s \"$ANTHROPIC_AUTH_TOKEN\""), nastyKey)
+        defer { APIClient.localKey = "" }
+        APIClient.localKey = nastyKey
+        let body = CLILauncher.opencodeBody(baseURL: "http://h:1", model: "m", cdLine: "", budget: budget, entries: [])
+        let line = try XCTUnwrap(body.components(separatedBy: "\nopencode --standalone").first)
+        let json = try shell(line + "\nprintf %s \"$OPENCODE_CONFIG_CONTENT\"")
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let options = ((obj["provider"] as? [String: Any])?["mlx"] as? [String: Any])?["options"] as? [String: Any]
+        XCTAssertEqual(options?["apiKey"] as? String, nastyKey)
+    }
+
+    func testConfigFilesCarryTheKeyInTheirOwnSyntax() throws {
+        // pi reads `!cmd` and `$VAR` in a key; its escapes keep the key literal.
+        XCTAssertEqual(AgentConfigs.piLiteral("!x$y"), "$!x$$y")
+        XCTAssertEqual(AgentConfigs.piLiteral("mlx-serve"), "mlx-serve")
+        let pi = AgentConfigs.piModelsJSON(baseURL: "http://h:1", model: "m", budget: budget, apiKey: nastyKey)
+        let piObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(pi.utf8)) as? [String: Any])
+        let mlx = (piObj["providers"] as? [String: Any])?["mlx"] as? [String: Any]
+        XCTAssertEqual(mlx?["apiKey"] as? String, AgentConfigs.piLiteral(nastyKey))
+        let ext = AgentConfigs.piModelsExtensionJS(baseURL: "http://h:1", apiKey: nastyKey)
+        XCTAssertTrue(ext.contains("const API_KEY = \(AgentConfigs.quoted(nastyKey));"), "the fetch header sends the raw key")
+        XCTAssertTrue(ext.contains("apiKey: \(AgentConfigs.quoted(AgentConfigs.piLiteral(nastyKey))),"))
+        // omp resolves an env var by name and runs `!cmd`, so a keyed launch names ours.
+        XCTAssertTrue(AgentConfigs.ompModelsYML(baseURL: "http://h:1", defaultModel: "m", entries: [], keyed: true)
+            .contains("apiKey: MLX_SERVE_API_KEY"))
+        XCTAssertTrue(AgentConfigs.ompModelsYML(baseURL: "http://h:1", defaultModel: "m", entries: [])
+            .contains("apiKey: mlx-serve"))
+        XCTAssertTrue(AgentConfigs.grokConfigTOML(baseURL: "http://h:1", model: "m", budget: budget, entries: [], apiKey: nastyKey)
+            .contains("api_key = \(AgentConfigs.quoted(nastyKey))"))
+        let zcode = AgentConfigs.zcodeProviderJSON(baseURL: "http://h:1", model: "m", budget: budget, entries: [], apiKey: nastyKey)
+        let zObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(zcode.utf8)) as? [String: Any])
+        let rules = ((zObj["config"] as? [String: Any])?["providerConfigRules"] as? [String: Any])?["providerRules"] as? [[String: Any]]
+        let access = (rules?.first?["config"] as? [String: Any])?["access"] as? [String: Any]
+        XCTAssertEqual(access?["apiKey"] as? String, nastyKey)
+        XCTAssertTrue(AgentConfigs.hermesConfigYAML(baseURL: "http://h:1", apiKey: nastyKey, model: "m", budget: budget, entries: [])
+            .contains("api_key: \(AgentConfigs.quoted(nastyKey))"))
+        // python-dotenv expands `${VAR}` outside single quotes.
+        XCTAssertEqual(AgentConfigs.dotenvValue("mlx-serve"), "mlx-serve")
+        XCTAssertEqual(AgentConfigs.dotenvValue("a b$c"), "'a b$c'")
+        XCTAssertEqual(AgentConfigs.dotenvValue("a'b"), AgentConfigs.quoted("a'b"))
+    }
+
+    func testInstructionsCarryTheKeyWhenTheServerHasOne() throws {
+        let keyed = CLISetupInstructions.tabs(baseURL: "http://localhost:11234", servedModelId: "m",
+                                              budget: budget, apiKey: "k")
+        func cmd(_ id: String) throws -> String { try XCTUnwrap(keyed.first { $0.id == id }).command }
+        XCTAssertTrue(try cmd("codex").hasPrefix("export MLX_SERVE_API_KEY=k\n"))
+        XCTAssertTrue(try cmd("codex").contains("env_key"))
+        XCTAssertTrue(try cmd("omp").hasPrefix("export MLX_SERVE_API_KEY=k\n"))
+        XCTAssertTrue(try cmd("claude").contains("ANTHROPIC_AUTH_TOKEN=k"))
+        XCTAssertTrue(try cmd("aider").contains("OPENAI_API_KEY=k"))
+        XCTAssertTrue(try cmd("opencode").contains("\"apiKey\": \"k\""))
+        XCTAssertTrue(try cmd("hermes").contains("OPENAI_API_KEY=k"))
+        XCTAssertFalse(tabs.contains { $0.command.contains(AgentConfigs.keyEnv) }, "no key, no export")
+    }
+
+    func testOnlyFxIsRefusedAndOnlyByAStrictRunningServer() {
+        var strict = ServerOptions()
+        strict.apiKey = "k"; strict.apiKeyStrict = true
+        XCTAssertNotNil(TerminalSessionStore.keylessRefusal(.fx, launched: strict))
+        XCTAssertNil(TerminalSessionStore.keylessRefusal(.fx, launched: nil), "a stopped server refuses nothing")
+        var keyless = strict
+        keyless.apiKey = " "
+        XCTAssertNil(TerminalSessionStore.keylessRefusal(.fx, launched: keyless))
+        XCTAssertNil(TerminalSessionStore.keylessRefusal(.claudeCode, launched: strict))
+    }
+
+    func testAgentConfigDirsAreOwnerOnly() throws {
+        let dir = NSTemporaryDirectory() + "mlx-private-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o755])
+        XCTAssertEqual(CLILauncher.privateConfigDir(dir), dir)
+        let mode = try FileManager.default.attributesOfItem(atPath: dir)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o700)
     }
 }

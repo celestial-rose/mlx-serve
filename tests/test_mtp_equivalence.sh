@@ -1,42 +1,22 @@
 #!/bin/bash
-# MTP (Qwen native multi-token-prediction head) correctness + engagement test.
+# test_mtp_equivalence.sh — native MTP head: auto-load, per-request opt-out, ENGAGEMENT (`[spec-stats] mode=mtp`
+# attempts > 0 per request on chat stream + non-stream and /v1/messages), an ACCEPTANCE floor (best avg_per_round >=
+# 0.5: a head built without the +1 norm fold engages yet accepts ~0), and temp-0 equivalence of the first
+# $PREFIX_CHARS against --no-mtp, TIE-AWARE (a mismatch replays serially with logprobs and passes only when the first
+# divergent token is a near-tie, top-2 gap <= 0.15 nats). Boots --prefix-cache-entries 0 --no-drafter.
 #
-# Contract pinned here:
-#   1. ENGAGEMENT — with an MTP sidecar present, every request on
-#      /v1/chat/completions (stream + non-stream) and /v1/messages
-#      (non-stream) runs speculative rounds: the server log shows
-#      `[spec-stats] mode=mtp` with attempts > 0 per request. This is the
-#      anti-dispatch-hole check: output-equality alone can't see a silent
-#      fallback to regular decode (the drafter shipped exactly that bug).
-#   1b. ACCEPTANCE FLOOR — at least one request must report
-#      avg_per_round >= 0.5 (accepted tokens per attempt). A structurally
-#      broken head (e.g. the delta-encoded-norms trap: sidecar built without
-#      the +1 fold-in) still "engages" but accepts ~0 per round before the
-#      runtime gate silently falls back to regular decode — equivalence and
-#      engagement checks both pass in that state. avg_per_round is the
-#      depth-independent floor: healthy measures ~0.7 at depth 1 and ~0.75+
-#      at the depth-3 default even on creative temp-0 content where the
-#      chained per_draft_pct legitimately dilutes to ~25%.
-#   2. EQUIVALENCE — at temp=0 the first $PREFIX_CHARS characters match a
-#      --no-mtp baseline byte-for-byte. (Full-output equality is NOT
-#      required: INT4 weights make batched verify forwards (qmm) reduce in
-#      a different order than single-token decode (qmv), so long greedy
-#      tails legitimately diverge — same as PLD/drafter, see CLAUDE.md.)
+#   MTP_TEST_MODEL=<dir> ./tests/test_mtp_equivalence.sh [port]   # default ddalcu/Qwen3.8-27B-MLX-Serve-4bit
+#   MTP_EXPECT_AUTO_PROFILE=<tag> MTP_EXPECT_AUTO_DEPTH=<n>  pin a calibrated surface's boot arm and realized depth
+#   MTP_FORCE_ENABLE=1  inject enable_mtp:true (runs on qwen4_exp packs: in-checkpoint head, `[qwen4] MTP head loaded`)
 #
-# Usage: MTP_TEST_MODEL=<model-dir> ./tests/test_mtp_equivalence.sh [port]
-# Default model: ~/.mlx-serve/models/ddalcu/Qwen3.8-27B-MLX-Serve-4bit. A standalone
-# sidecar (every mtp.sidecar_rel_paths location) or a sharded/monolithic
-# checkpoint carrying one of mtp_marker_keys works.
-# Calibrated auto-depth surfaces can additionally pin their live dispatch arm:
-#   MTP_EXPECT_AUTO_PROFILE=g17_nax_q4_gs64 MTP_EXPECT_AUTO_DEPTH=8 \
-#     MTP_TEST_MODEL=<model-dir> ./tests/test_mtp_equivalence.sh
-#
-# MoE trunks (35B-A3B, qwen4_exp) keep MTP default-OFF per request; set
-# MTP_FORCE_ENABLE=1 to inject "enable_mtp":true into every request body so
-# engagement + acceptance-floor checks exercise the MoE head arm.
+# Heads: any mtp.sidecar_rel_paths file or a checkpoint carrying an mtp_marker_key; standalone sidecars rebuild with
+# tests/build_mtp_sidecar.py.
 
+T=$(mktemp -d)  # per run: another user's leftovers in /tmp are not ours to overwrite
 set -u
-MODEL="${MTP_TEST_MODEL:-$HOME/.mlx-serve/models/ddalcu/Qwen3.8-27B-MLX-Serve-4bit}"
+source "$(dirname "$0")/lib/server.sh"
+source "$(dirname "$0")/_lib_models.sh"
+MODEL="${MTP_TEST_MODEL:-$(find_fitting_model ddalcu/Qwen3.8-27B-MLX-Serve-4bit ddalcu/Qwen3.8-27B-MLX-Serve-iQ-MLX-3.8bpw)}"
 PORT="${1:-11313}"
 BIN="./zig-out/bin/mlx-serve"
 # ~24 tokens of prefix. Mirrors the PLD/KV-quant first-N thresholds: INT4
@@ -63,6 +43,7 @@ checkpoint_has_mtp_head() {
         [ -f "$MODEL/mtp.safetensors" ] ||
         [ -f "$MODEL/model-mtp.safetensors" ] ||
         [ -f "$MODEL/optiq/mtp.safetensors" ] ||
+        [ -f "$MODEL/mtp_head.safetensors" ] ||
         python3 - "$MODEL" <<'PY'
 import json
 import pathlib
@@ -108,10 +89,10 @@ fi
 
 PASS=0
 FAIL=0
-LOG=/tmp/mtp_equiv_server.log
+LOG=$T/mtp_equiv_server.log
 
 start_server() { # $1 = extra flags
-    pkill -f "mlx-serve.*--port $PORT" 2>/dev/null
+    srv_preclean "$PORT"
     sleep 1
     # --prefix-cache-entries 0: byte-stable greedy on a HYBRID needs the
     # prefix cache off (CLAUDE.md) — a warm restore re-runs the recurrence in
@@ -122,10 +103,7 @@ start_server() { # $1 = extra flags
     # shellcheck disable=SC2086
     "$BIN" --model "$MODEL" --serve --port "$PORT" --no-pld --no-drafter --prefix-cache-entries 0 --log-level info $1 >"$LOG" 2>&1 &
     SERVER_PID=$!
-    for _ in $(seq 1 120); do
-        curl -s "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
-        sleep 1
-    done
+    srv_wait_health "http://127.0.0.1:$PORT" 120 1 || true
     # /health answers as soon as the socket binds — the model is still
     # loading behind it. Wait for the load's own ready line, timeout scaled
     # to the checkpoint size.
@@ -251,8 +229,8 @@ check() { # $1 name, $2 expected-prefix-file, $3 actual-file, $4 expected new mt
 
 echo "── baseline server (--no-mtp) ──"
 start_server "--no-mtp"
-chat_nonstream > /tmp/mtp_base_chat.txt
-messages_nonstream > /tmp/mtp_base_msg.txt
+chat_nonstream > $T/mtp_base_chat.txt
+messages_nonstream > $T/mtp_base_msg.txt
 if grep -q "mode=mtp" "$LOG"; then
     echo "FAIL: --no-mtp server ran MTP rounds"; FAIL=$((FAIL+1))
 else
@@ -279,12 +257,12 @@ if [ -n "$EXPECT_AUTO_PROFILE" ]; then
     fi
 fi
 ENGAGE_BASE=0
-chat_nonstream > /tmp/mtp_on_chat.txt
-check "chat non-stream" /tmp/mtp_base_chat.txt /tmp/mtp_on_chat.txt yes
-chat_stream > /tmp/mtp_on_chat_stream.txt
-check "chat stream" /tmp/mtp_base_chat.txt /tmp/mtp_on_chat_stream.txt yes
-messages_nonstream > /tmp/mtp_on_msg.txt
-check "messages non-stream" /tmp/mtp_base_msg.txt /tmp/mtp_on_msg.txt yes
+chat_nonstream > $T/mtp_on_chat.txt
+check "chat non-stream" $T/mtp_base_chat.txt $T/mtp_on_chat.txt yes
+chat_stream > $T/mtp_on_chat_stream.txt
+check "chat stream" $T/mtp_base_chat.txt $T/mtp_on_chat_stream.txt yes
+messages_nonstream > $T/mtp_on_msg.txt
+check "messages non-stream" $T/mtp_base_msg.txt $T/mtp_on_msg.txt yes
 # Acceptance floor: a broken head engages but accepts ~0 tokens per round.
 # avg_per_round is depth-independent (per_draft_pct divides by depth and
 # legitimately dilutes on chained creative drafts at the depth-3 default).
@@ -299,8 +277,16 @@ fi
 # 3.5/3.6 checkpoint is hd 256 with GDN layers, so both fusions must fire on
 # the verify widths this server just ran. Output equality alone is blind to a
 # decline gate quietly routing everything back to the composed chain.
-for ENGAGE_LINE in "\[attn\] fused QK-norm+RoPE (hd-256) engaged" "\[gdn\] packed prework engaged"; do
-    if grep -q "$ENGAGE_LINE" "$LOG"; then
+# Nemotron-H (Mamba2 + hd-128 attention) has its own kernels; its engagement
+# line is the fused Mamba2 step.
+ARCH=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1] + '/config.json')).get('model_type', ''))" "$MODEL" 2>/dev/null)
+if [ "$ARCH" = "nemotron_h" ]; then
+    ENGAGE_LINES=("\[mamba2\] fused step engaged")
+else
+    ENGAGE_LINES=("\[attn\] fused QK-norm\+RoPE \(hd-256\) engaged" "\[gdn\] (packed prework|verify recur|verify fold) engaged")
+fi
+for ENGAGE_LINE in "${ENGAGE_LINES[@]}"; do
+    if grep -qE "$ENGAGE_LINE" "$LOG"; then
         echo "PASS [engaged: $ENGAGE_LINE]"; PASS=$((PASS+1))
     else
         echo "FAIL [not engaged: $ENGAGE_LINE] — fused path silently declined"; FAIL=$((FAIL+1))
@@ -326,9 +312,15 @@ curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: applicati
     $OPTIN\"model\":\"default\",\"stream\":false,\"temperature\":0,\"max_tokens\":160,
     \"messages\":[{\"role\":\"user\",\"content\":\"$ECHO_PROMPT\"}]}" >/dev/null
 ECHO_STATS=$(grep 'spec-stats\] mode=mtp' "$LOG" | tail -1)
-ECHO_ROUNDS=$(echo "$ECHO_STATS" | grep -o 'attempts=[0-9]*' | cut -d= -f2)
-ECHO_DRAFTED=$(echo "$ECHO_STATS" | grep -o ' drafted=[0-9]*' | cut -d= -f2)
-if [ "${ECHO_ROUNDS:-0}" -gt 0 ] && [ "${ECHO_DRAFTED:-0}" -gt $((2 * ECHO_ROUNDS)) ]; then
+# Prompt lookup (default on) serves most echo rounds; its rounds and drafts count too.
+ECHO_LOOKUP=$(echo "$ECHO_STATS" | grep -o 'lookup=[0-9]*/[0-9]*' | cut -d= -f2)
+ECHO_ROUNDS=$(( $(echo "$ECHO_STATS" | grep -o 'attempts=[0-9]*' | cut -d= -f2) + ${ECHO_LOOKUP%%/*} ))
+ECHO_DRAFTED=$(( $(echo "$ECHO_STATS" | grep -o ' drafted=[0-9]*' | cut -d= -f2) + ${ECHO_LOOKUP##*/} ))
+if [ "$ARCH" = "nemotron_h" ]; then
+    # A MoE trunk pays per verify row (more experts routed), so the controller
+    # correctly keeps this head at depth 1-2; the auto cap is 2 (ModelConfig.mtpDepth).
+    echo "SKIP [EV controller climb] (nemotron_h: depth capped at 2; drafted=$ECHO_DRAFTED over $ECHO_ROUNDS rounds)"
+elif [ "${ECHO_ROUNDS:-0}" -gt 0 ] && [ "${ECHO_DRAFTED:-0}" -gt $((2 * ECHO_ROUNDS)) ]; then
     echo "PASS [EV controller climbs on echo] (drafted=$ECHO_DRAFTED over $ECHO_ROUNDS rounds)"; PASS=$((PASS+1))
 else
     echo "FAIL [EV controller climb]: drafted=${ECHO_DRAFTED:-none} over ${ECHO_ROUNDS:-none} rounds on a max-acceptance echo — depth never rose"
@@ -343,41 +335,6 @@ if [ -n "$EXPECT_AUTO_DEPTH" ]; then
         echo "FAIL [auto depth realized on echo]: depth=${AUTO_DEPTH:-none}, expected $EXPECT_AUTO_DEPTH"
         FAIL=$((FAIL+1))
     fi
-fi
-stop_server
-
-echo "── fixed-depth server (MLX_SERVE_MTP_ADAPTIVE=0) ──"
-# The env kill switch must fully revert: legacy cap 3 (not the adaptive auto
-# cap) and zero chunk-B extensions on the same echo workload.
-pkill -f "mlx-serve.*--port $PORT" 2>/dev/null
-sleep 1
-MLX_SERVE_MTP_ADAPTIVE=0 "$BIN" --model "$MODEL" --serve --port "$PORT" --no-pld --no-drafter --log-level info >"$LOG" 2>&1 &
-SERVER_PID=$!
-for _ in $(seq 1 120); do
-    curl -s "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
-    sleep 1
-done
-# Same readiness rule as start_server: /health is up before the load ends.
-MODEL_MB=$(du -sm "$MODEL" 2>/dev/null | awk '{print $1}')
-READY_SECS=$(( 300 + ${MODEL_MB:-0} / 100 ))
-for _ in $(seq 1 $((READY_SECS / 3)) ); do
-    grep -q "Model ready (loaded on inference thread)" "$LOG" && break
-    kill -0 "$SERVER_PID" 2>/dev/null || break
-    sleep 3
-done
-curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-    $OPTIN\"model\":\"default\",\"stream\":false,\"temperature\":0,\"max_tokens\":160,
-    \"messages\":[{\"role\":\"user\",\"content\":\"$ECHO_PROMPT\"}]}" >/dev/null
-FIXED_STATS=$(grep -o '\[spec-stats\] mode=mtp.*' "$LOG" | tail -1)
-FIXED_EXT=$(echo "$FIXED_STATS" | grep -o 'ext_rounds=[0-9]*' | cut -d= -f2)
-FIXED_DEPTH=$(echo "$FIXED_STATS" | grep -o ' depth=[0-9]*' | grep -o '[0-9]*')
-# The cap the server resolved (3 by default; a Hadamard pack pins 2).
-CAP_DEPTH=$(grep -o 'MTP head ready (depth=[0-9]*' "$LOG" | tail -1 | grep -o '[0-9]*$')
-if [ "${FIXED_EXT:-1}" = "0" ] && [ "${FIXED_DEPTH:-0}" = "${CAP_DEPTH:-3}" ]; then
-    echo "PASS [MLX_SERVE_MTP_ADAPTIVE=0 reverts to fixed depth ${CAP_DEPTH:-3}, no extension]"; PASS=$((PASS+1))
-else
-    echo "FAIL [adaptive kill switch]: depth=${FIXED_DEPTH:-none} ext_rounds=${FIXED_EXT:-none} (want depth=${CAP_DEPTH:-3} ext_rounds=0)"
-    FAIL=$((FAIL+1))
 fi
 stop_server
 

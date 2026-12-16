@@ -140,12 +140,12 @@ enum H3RefLimits {
         max(0, min(perType - current, total - totalAttached))
     }
 
-    /// Shown only once the combined cap actually binds — before that it is
-    /// noise, and after it an empty list with no Add button is unexplained.
-    static func totalNote(attached: Int) -> String? {
-        guard attached >= total else { return nil }
-        return "\(total) of \(total) reference files — the model takes at most \(total) across images, clips and audio."
-    }
+    /// Why a slot can vanish while its own type is not full. Read on hover
+    /// from the counter beside the References heading, so it is there before
+    /// the cap binds and not only after an empty list has lost its way in.
+    static let combinedCapNote =
+        "The model takes up to \(images) image, \(videos) video and \(audios) audio references. "
+        + "The total, however, cannot exceed \(total)."
 }
 
 // MARK: - Hardware
@@ -285,7 +285,7 @@ enum H3TimeEstimate {
                         steps: Int, fast: Bool, hardware: H3Hardware = .current,
                         promptTokens: Int = 250) -> Double {
         let r = H3Plan.rows(width: width, height: height, frames: frames, promptTokens: promptTokens)
-        let perStep = denseStepSeconds(rows: r) * (fast ? fastFactor(steps: steps) : 1.0)
+        let perStep = denseStepSeconds(rows: r) * model.stepCostScale * (fast ? fastFactor(steps: steps) : 1.0)
         let vae = vaeAnchorSeconds * (Double(width) * Double(height) * Double(frames)) / vaeAnchorPixels
         let anchorSeconds = perStep * Double(steps) + fixedSeconds + vae
         let cores = hardware.gpuCores > 0 ? Double(hardware.gpuCores) : Double(H3Hardware.anchor.gpuCores)
@@ -330,7 +330,7 @@ enum H3TimeEstimate {
                             steps: Int, fast: Bool,
                             history: H3RunHistory = .load()) -> (perStep: Double, tail: Double) {
         let r = H3Plan.rows(width: width, height: height, frames: frames, promptTokens: 250)
-        let perStep = denseStepSeconds(rows: r) * (fast ? fastFactor(steps: steps) : 1.0)
+        let perStep = denseStepSeconds(rows: r) * model.stepCostScale * (fast ? fastFactor(steps: steps) : 1.0)
         let vae = vaeAnchorSeconds * (Double(width) * Double(height) * Double(frames)) / vaeAnchorPixels
         let tail = fixedSeconds + vae
         if history.speedFactor != nil {
@@ -342,29 +342,54 @@ enum H3TimeEstimate {
         return (perStep * scale, tail * scale)
     }
 
+    /// Seconds per anchor second on a machine, and whether it was measured: its
+    /// own history, else (this Mac) the hardware model, else (a peer that never
+    /// rendered) this Mac's figure.
+    static func speedFactor(peer: String?) -> (factor: Double, measured: Bool) {
+        if let f = H3RunHistory.load(peer: peer).speedFactor { return (f, true) }
+        if peer != nil { return (speedFactor(peer: nil).factor, false) }
+        let hw = H3Hardware.current
+        let cores = hw.gpuCores > 0 ? Double(hw.gpuCores) : Double(H3Hardware.anchor.gpuCores)
+        return (Double(H3Hardware.anchor.gpuCores) / cores, false)
+    }
+
     /// "about 50 min" / "about 3 h 20 min", with where the number came from.
     /// Prefers this Mac's own history when it has any.
     static func describeBest(model: VideoModelPreset, width: Int, height: Int, frames: Int,
                              steps: Int, fast: Bool,
                              history: H3RunHistory = .load()) -> String {
-        let anchorSeconds = seconds(model: model, width: width, height: height, frames: frames,
-                                    steps: steps, fast: fast, hardware: .anchor)
+        describeBest(model: model, width: width, height: height, shotFrames: [frames],
+                     steps: steps, fast: fast, history: history)
+    }
+
+    /// A storyboard is one run per shot, so its time is their sum.
+    static func describeBest(model: VideoModelPreset, width: Int, height: Int, shotFrames: [Int],
+                             steps: Int, fast: Bool,
+                             history: H3RunHistory = .load()) -> String {
+        func total(_ hardware: H3Hardware) -> Double {
+            shotFrames.reduce(0) {
+                $0 + seconds(model: model, width: width, height: height, frames: $1,
+                             steps: steps, fast: fast, hardware: hardware)
+            }
+        }
         if history.speedFactor != nil {
-            return describe(seconds: history.apply(toAnchorSeconds: anchorSeconds),
+            return describe(seconds: history.apply(toAnchorSeconds: total(.anchor)),
                             source: .ownHistory(runs: history.runs))
         }
-        return describe(seconds: seconds(model: model, width: width, height: height, frames: frames,
-                                         steps: steps, fast: fast),
-                        source: .hardwareModel(.current))
+        return describe(seconds: total(.current), source: .hardwareModel(.current))
     }
 
     static func describe(seconds: Double, source: H3EstimateSource) -> String {
         let provenance: String
         switch source {
         case .hardwareModel(let hw):
-            provenance = hw.label.isEmpty ? "estimated" : "estimated for \(hw.label)"
+            provenance = hw.label.isEmpty
+                ? L10n.text("estimated")
+                : L10n.format("estimated for %@", hw.label)
         case .ownHistory(let runs):
-            provenance = runs == 1 ? "based on your last run" : "based on your last \(runs) runs"
+            provenance = runs == 1
+                ? L10n.text("based on your last run")
+                : L10n.format("based on your last %lld runs", Int64(runs))
         }
         return "\(duration(seconds)) — \(provenance)"
     }
@@ -374,13 +399,30 @@ enum H3TimeEstimate {
     /// one second — there is work left to do or we would not be printing a
     /// number, and "about 0 sec" beside a moving bar reads as a stuck job.
     static func duration(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds > 0 else { return "unknown" }
-        if seconds < 90 { return "about \(max(1, Int(seconds.rounded()))) sec" }
+        formatDuration(seconds, approximate: true)
+    }
+
+    static func span(_ seconds: Double) -> String {
+        formatDuration(seconds, approximate: false)
+    }
+
+    private static func formatDuration(_ seconds: Double, approximate: Bool) -> String {
+        guard seconds.isFinite, seconds > 0 else { return L10n.text("unknown") }
+        if seconds < 90 {
+            let s = Int64(max(1, Int(seconds.rounded())))
+            return approximate ? L10n.format("about %lld sec", s) : L10n.format("%lld sec", s)
+        }
         let minutes = Int((seconds / 60).rounded())
-        if minutes < 60 { return "about \(minutes) min" }
-        let h = minutes / 60
-        let m = minutes % 60
-        return m == 0 ? "about \(h) h" : "about \(h) h \(m) min"
+        if minutes < 60 {
+            let m = Int64(minutes)
+            return approximate ? L10n.format("about %lld min", m) : L10n.format("%lld min", m)
+        }
+        let h = Int64(minutes / 60)
+        let m = Int64(minutes % 60)
+        if m == 0 {
+            return approximate ? L10n.format("about %lld h", h) : L10n.format("%lld h", h)
+        }
+        return approximate ? L10n.format("about %lld h %lld min", h, m) : L10n.format("%lld h %lld min", h, m)
     }
 }
 
@@ -454,25 +496,28 @@ struct H3RunHistory: Codable {
 
     // MARK: Persistence
 
-    static func load(defaults: UserDefaults = .standard) -> H3RunHistory {
-        guard let raw = defaults.array(forKey: defaultsKey) as? [Double] else { return H3RunHistory(records: []) }
+    /// `peer` = a LAN machine that rendered the run (its own record); nil = this Mac.
+    private static func key(_ peer: String?) -> String { peer.map { "\(defaultsKey)@\($0)" } ?? defaultsKey }
+
+    static func load(peer: String? = nil, defaults: UserDefaults = .standard) -> H3RunHistory {
+        guard let raw = defaults.array(forKey: key(peer)) as? [Double] else { return H3RunHistory(records: []) }
         return H3RunHistory(records: raw)
     }
 
-    func save(defaults: UserDefaults = .standard) {
-        defaults.set(records, forKey: Self.defaultsKey)
+    func save(peer: String? = nil, defaults: UserDefaults = .standard) {
+        defaults.set(records, forKey: Self.key(peer))
     }
 
     /// Record one finished run against what the anchor model predicted for it.
     static func remember(model: VideoModelPreset, width: Int, height: Int, frames: Int,
-                         steps: Int, fast: Bool, measuredSeconds: Double,
+                         steps: Int, fast: Bool, measuredSeconds: Double, peer: String? = nil,
                          defaults: UserDefaults = .standard) {
         guard model.backend == .minimaxH3 else { return }
         let predicted = H3TimeEstimate.seconds(model: model, width: width, height: height, frames: frames,
                                                steps: steps, fast: fast, hardware: .anchor)
-        var h = load(defaults: defaults)
+        var h = load(peer: peer, defaults: defaults)
         h.record(predictedOnAnchor: predicted, measured: measuredSeconds)
-        h.save(defaults: defaults)
+        h.save(peer: peer, defaults: defaults)
     }
 }
 

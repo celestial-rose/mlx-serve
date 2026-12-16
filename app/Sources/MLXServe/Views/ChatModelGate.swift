@@ -13,8 +13,8 @@ import SwiftUI
 /// a message. And it clears itself — `AppState.localModels` is `@Published`
 /// and the card refreshes it when the transfer lands.
 ///
-/// Cancel CLOSES the window. Dismissing to the dead composer underneath is the
-/// state this sheet exists to replace.
+/// Cancel ends the sheet and keeps the window open, so the app can be explored
+/// before any download; the sheet returns when the window next opens.
 struct ChatModelGateSheet: View {
     let pick: RecommendedModelPick
     let onCancel: () -> Void
@@ -38,9 +38,9 @@ struct ChatModelGateSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(L10n.text(headline))
-                    .font(.title3.weight(.semibold))
+                    .font(.app(.title3).weight(.semibold))
                 Text(L10n.text(subhead))
-                    .font(.callout)
+                    .font(.app(.callout))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -49,7 +49,8 @@ struct ChatModelGateSheet: View {
 
             HStack {
                 Spacer()
-                Button("Cancel", action: onCancel)
+                Button(action: onCancel, label: { Text(L10n.text(state.dismissLabel))
+                    .font(.app(.body)) })
                     .keyboardShortcut(.cancelAction)
             }
         }

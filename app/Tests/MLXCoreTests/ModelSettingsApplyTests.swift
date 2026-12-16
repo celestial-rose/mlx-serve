@@ -5,6 +5,41 @@ import XCTest
 /// `--max-resident-mem` and 503s); other resident models hot-reload; nothing
 /// resident = save only.
 final class ModelSettingsApplyTests: XCTestCase {
+    func testQwen4PrefillDiscovery() {
+        let text = ["hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 256, "num_experts_per_tok": 8,
+                    "full_attention_interval": 4, "num_key_value_heads": 2, "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512]
+        var config: [String: Any] = ["model_type": "qwen4_moe", "text_config": text, "quantization": ["mode": "affine", "bits": 4]]
+        XCTAssertTrue(Qwen4Prefill.supports(config))
+        config["quantization"] = ["mode": "mxfp4"]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config["quantization"] = ["bits": 8]
+        XCTAssertTrue(Qwen4Prefill.supports(config))
+        config["quantization_config"] = ["quant_method": "modelopt"]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config.removeValue(forKey: "quantization_config")
+        config["expert_quant"] = ["format": "external"]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config.removeValue(forKey: "expert_quant")
+        config["text_config"] = text.merging(["linear_num_value_heads": 16]) { _, new in new }
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config["text_config"] = ["num_experts": 256, "hidden_size": 2560]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+    }
+
+    func testQwen4PrefillModes() {
+        let memory = SystemMemoryInfo(totalBytes: 96 << 30, usableBytes: 80 << 30)
+        XCTAssertTrue(Qwen4Prefill.linears.fits(modelBytes: 35 << 30, memory: memory, capGB: 45))
+        XCTAssertFalse(Qwen4Prefill.experts.fits(modelBytes: 35 << 30, memory: memory, capGB: 45))
+        XCTAssertTrue(Qwen4Prefill.experts.fits(modelBytes: 35 << 30, memory: memory, capGB: 0))
+        XCTAssertFalse(Qwen4Prefill.experts.fits(modelBytes: 60 << 30, memory: memory, capGB: 0))
+        XCTAssertTrue(Qwen4Prefill.off.fits(modelBytes: 60 << 30, memory: memory, capGB: 45))
+        let live = APIClient.parseModelInfo(["id": "a", "loaded": true, "meta": ["qwen4_w8a8": "off"]])
+        XCTAssertEqual(live.qwen4Prefill, .off)
+        XCTAssertNil(APIClient.parseModelInfo(["id": "a"]).qwen4Prefill)
+        XCTAssertTrue(Qwen4Prefill.off.status(requested: .experts).contains("Exact"))
+    }
+
     func testStartupModelRestarts() {
         XCTAssertEqual(ModelSettingsApply.plan(serverRunning: true, loaded: true, isStartupModel: true), .restart)
     }
@@ -30,6 +65,35 @@ final class ModelSettingsMtpRowsTests: XCTestCase {
         let r = ModelSettingsApply.mtpRows(available: nil, mtp: nil)
         XCTAssertTrue(r.mtp); XCTAssertTrue(r.acceptance)
     }
+    /// The server forces exact MTP acceptance while a DFlash drafter is bound.
+    func testADflashSocketHidesAcceptance() {
+        XCTAssertFalse(ModelSettingsApply.mtpRows(available: true, mtp: nil, dflash: true).acceptance)
+        let dflash2 = DrafterGem(kind: .dflash2, repo: "z-lab/x", subfolder: nil, sizeGB: 1)
+        let mtp = DrafterGem(kind: .mtp, repo: "", subfolder: nil, sizeGB: 0)
+        XCTAssertTrue(DrafterSocket.gem(dflash2).bindsDflash(localDrafter: false))
+        XCTAssertFalse(DrafterSocket.gem(mtp).bindsDflash(localDrafter: true))
+        XCTAssertTrue(DrafterSocket.automatic.bindsDflash(localDrafter: true), "auto loads the pack's drafter/")
+        XCTAssertFalse(DrafterSocket.automatic.bindsDflash(localDrafter: false))
+        XCTAssertFalse(DrafterSocket.empty.bindsDflash(localDrafter: true))
+    }
+}
+
+/// The engine picker offers what the server's row lists (`engines`), never a list of its own.
+final class ModelSettingsEngineRowTests: XCTestCase {
+    func testThePickerOffersAutomaticAndTheRowsEngines() {
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "ane"], stored: nil), ["", "mlx", "ane"])
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: nil), [], "one engine is no choice")
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: [], stored: nil), [], "an older server lists none")
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: "ane"), ["", "mlx", "ane"],
+                       "a stored choice the server no longer lists stays visible, so it can be reset")
+    }
+
+    func testTheRowOfAModelIsTheOneItsPathEndsIn() {
+        let rows = [ModelInfo(name: "org/a", quantBits: 4, layers: 1, hiddenSize: 1, vocabSize: 1,
+                              contextLength: 1, modelMaxTokens: 1, engines: ["mlx", "ane"])]
+        XCTAssertEqual(ModelSettingsApply.row(for: "/models/org/a", in: rows)?.engines, ["mlx", "ane"])
+        XCTAssertNil(ModelSettingsApply.row(for: "/models/org/b", in: rows))
+    }
 }
 
 /// Mirrors the server's `mtp.dirAdvertisesMtp`: sidecar file, index marker, or qwen4's own head.
@@ -53,7 +117,7 @@ final class LocalMtpHeadProbeTests: XCTestCase {
         XCTAssertTrue(DownloadManager.dirHasMtpHead(atDir: d))
     }
     func testIndexMarkers() throws {
-        for key in ["language_model.mtp.fc.weight", "mtp.eh_proj.weight", "language_model.mtp.fc_hidden.weight"] {
+        for key in ["language_model.mtp.fc.weight", "mtp.eh_proj.weight", "language_model.mtp.fc_hidden.weight", "mtp.fc_hidden.weight"] {
             let d = try dir("idx")
             try #"{"weight_map":{"\#(key)":"a.safetensors"}}"#
                 .write(toFile: d + "/model.safetensors.index.json", atomically: true, encoding: .utf8)

@@ -1,25 +1,27 @@
 #!/bin/bash
 # Integration tests for the opt-in observability layer (--metrics):
 #   * GET /metrics       — Prometheus text exposition (headless scraping)
-#   * GET /metrics.json  — open JSON feed (drives the index-page panel)
-#   * GET /              — index page hosts a live metrics panel when --metrics
+#   * GET /metrics.json  — open JSON feed (drives the console's Monitoring pane)
 #
 # There is NO admin dashboard, NO auth, and NO admin mutations — the panel is
-# open and read-only. (The old tests/test_admin_api.sh is retired.)
+# open and read-only.
 #
 # Tests:
-#  1. Without --metrics: /metrics + /metrics.json → 503; index page has no panel.
-#  2. With    --metrics: /metrics → 200 Prometheus text; /metrics.json → 200 JSON;
-#                        index page embeds the panel + polls /metrics.json.
+#  1. Without --metrics: /metrics + /metrics.json → 503.
+#  2. With    --metrics: /metrics → 200 Prometheus text; /metrics.json → 200 JSON.
 #  3. After one chat request: counters/histograms increment; live-gauge holds
 #                             (live > 0 after a request, live == total at rest).
+#  6. An embedding request counts in its model's usage row, a refused one nowhere (EMBED_TEST_MODEL, default bge-small).
+#  7. An image job counts in its row and mlx_serve:media_job_seconds (IMAGE_TEST_MODEL, else SKIP).
 #
 # Usage: ./tests/test_metrics.sh [model_dir] [port]
 #   Starts its own servers. Default model: Gemma 4 E4B 8-bit.
+source "$(dirname "$0")/_lib_models.sh"
 
 set -u
+source "$(dirname "$0")/lib/server.sh"
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
+MODEL="${1:-$(find_model mlx-community/gemma-4-e4b-it-8bit || echo "$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit")}"
 PORT="${2:-11291}"
 BASE="http://127.0.0.1:$PORT"
 BINARY="${BINARY:-./zig-out/bin/mlx-serve}"
@@ -45,38 +47,17 @@ if [ ! -d "$MODEL" ]; then
     exit 0
 fi
 
-pkill -f "mlx-serve.*--port $PORT" 2>/dev/null || true
+srv_preclean "$PORT"
 sleep 1
 
 wait_health() {
-    for _ in $(seq 1 90); do
-        curl -sf "$BASE/health" >/dev/null 2>&1 && return 0
-        sleep 1
-    done
+    srv_wait_health "$BASE" 90 1 && return 0
     echo "FAIL: server never became healthy on port $PORT"
     return 1
 }
 
 # ════════════════════════════════════════════════════════════════════════════
-# Phase 0: index-panel rate math (pure, no server, no GPU)
-# ════════════════════════════════════════════════════════════════════════════
-echo ""
-echo "── Phase 0: panel rate math (src/html/metrics.js) ──"
-NODE_BIN="$(command -v node || true)"
-if [ -z "$NODE_BIN" ]; then
-    echo "  SKIP: node not on PATH"
-else
-    if "$NODE_BIN" "$(dirname "$0")/metrics_panel_test.mjs" > /tmp/metrics_panel.out 2>&1; then
-        sed 's/^/  /' /tmp/metrics_panel.out | grep -E "PASS|ALL PASS"
-        check "panel rate math (no carry-forward; prefill 0 while decoding)" 1
-    else
-        sed 's/^/  /' /tmp/metrics_panel.out
-        check "panel rate math (no carry-forward; prefill 0 while decoding)" 0
-    fi
-fi
-
-# ════════════════════════════════════════════════════════════════════════════
-# Phase 1: Without --metrics, /metrics* return 503 and the index page has no panel
+# Phase 1: Without --metrics, /metrics* return 503
 # ════════════════════════════════════════════════════════════════════════════
 echo ""
 echo "── Phase 1: without --metrics ──"
@@ -95,23 +76,17 @@ check "503 body mentions 'not enabled'" "$(echo "$BODY" | grep -q "not enabled" 
 STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/metrics.json")
 check "GET /metrics.json without --metrics → 503" "$([ "$STATUS" = "503" ] && echo 1 || echo 0)"
 
-INDEX=$(curl -s "$BASE/")
-check "index page renders (200-ish, console markup present)" \
-    "$(echo "$INDEX" | grep -q 'data-tab="chat"' && echo 1 || echo 0)"
-check "index page has NO metrics panel when --metrics off" \
-    "$(echo "$INDEX" | grep -q 'id=m-status' && echo 0 || echo 1)"
-
 kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null || true
-pkill -f "mlx-serve.*--port $PORT" 2>/dev/null || true; sleep 1
+srv_preclean "$PORT"
 
 # ════════════════════════════════════════════════════════════════════════════
-# Phase 2: With --metrics, endpoints + index panel are present
+# Phase 2: With --metrics, the endpoints answer
 # ════════════════════════════════════════════════════════════════════════════
 echo ""
 echo "── Phase 2: with --metrics (idle — no requests yet) ──"
 
 # --log-level info so the "Prometheus metrics: ENABLED" startup line is visible.
-"$BINARY" --model "$MODEL" --serve --port "$PORT" --metrics --no-pld --log-level info > "$LOG" 2>&1 &
+"$BINARY" --model "$MODEL" --serve --port "$PORT" --metrics --no-pld --ctx-size 32768 --log-level info > "$LOG" 2>&1 &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null || true' EXIT
 wait_health
@@ -162,17 +137,6 @@ check "/metrics.json has 'histograms' key" "$(echo "$JBODY" | grep -q '"histogra
 check "/metrics.json has 'generation_tokens_live'" \
     "$(echo "$JBODY" | grep -q '"generation_tokens_live"' && echo 1 || echo 0)"
 check "/metrics.json has 'bucket_counts'"  "$(echo "$JBODY" | grep -q '"bucket_counts"' && echo 1 || echo 0)"
-
-# Index page hosts the live panel when --metrics is on
-INDEX=$(curl -s "$BASE/")
-check "index page HAS the metrics panel when --metrics on" \
-    "$(echo "$INDEX" | grep -q 'id=m-status' && echo 1 || echo 0)"
-check "index panel polls /metrics.json" \
-    "$(echo "$INDEX" | grep -q "/metrics.json" && echo 1 || echo 0)"
-check "index panel has decode + prefill tok/s tiles" \
-    "$(echo "$INDEX" | grep -q 'm-decode-tps' && echo "$INDEX" | grep -q 'm-prefill-tps' && echo 1 || echo 0)"
-check "index panel has decode + prefill sparklines" \
-    "$(echo "$INDEX" | grep -q 'm-spark-decode' && echo "$INDEX" | grep -q 'm-spark-prefill' && echo 1 || echo 0)"
 
 # ════════════════════════════════════════════════════════════════════════════
 # Phase 3: After one chat request, counters are non-zero
@@ -322,6 +286,70 @@ check "forwarded + restored == billed ($F2 + $C2 == $P2)" \
 # The panel divides by this counter; it must never exceed the billed total.
 check "prefill_tokens_total <= prompt_tokens_total" \
     "$([ "$F2" -le "$P2" ] 2>/dev/null && echo 1 || echo 0)"
+
+# ── Phase 6: an embedding request counts in its model's usage row ──
+#
+# An embedding that answered carries its request, tokens and forward time on its row's embedding fields, and nothing
+# in the generation counters; one refused after its forward (an oversized `dimensions`) counts nowhere. Each pack is
+# loaded first: a `--model <path>` server registers nothing else, and the row is keyed by the id the load returns.
+load_id() { # load_id <model path>: the registry id POST /v1/load-model gives it, empty on failure
+    curl -s -m 600 -X POST "$BASE/v1/load-model" -H 'Content-Type: application/json' -d "{\"model\":\"$1\"}" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["model"]["id"])' 2>/dev/null
+}
+usage_field() { # usage_field <model id> <field>; -1 when the model has no row
+    curl -s "$BASE/metrics.json" | python3 -c '
+import json, sys
+for r in json.load(sys.stdin)["usage"]:
+    if r["model"] == sys.argv[1]:
+        print(r[sys.argv[2]]); break
+else:
+    print(-1)' "$1" "$2"
+}
+
+EMBED_MODEL="${EMBED_TEST_MODEL:-$(find_model mlx-community/bge-small-en-v1.5-8bit || true)}"
+echo ""
+if [ -d "$EMBED_MODEL" ]; then
+    echo "── Phase 6: embeddings in the per-model usage ──"
+    EID=$(load_id "$EMBED_MODEL")
+    check "embedding model loads ($EID)" "$([ -n "$EID" ] && echo 1 || echo 0)"
+    P6=$(read_counter "vllm:prompt_tokens_total"); S6=$(read_counter "vllm:request_success_total")
+    E_TOKENS=$(curl -s -m 120 "$BASE/v1/embeddings" -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$EID\",\"input\":[\"one fox\",\"two quick brown foxes jump\"]}" |
+        python3 -c 'import json, sys; print(json.load(sys.stdin)["usage"]["prompt_tokens"])' 2>/dev/null)
+    check "embedding answered with usage tokens ($E_TOKENS)" "$([ -n "$E_TOKENS" ] && [ "$E_TOKENS" -gt 0 ] 2>/dev/null && echo 1 || echo 0)"
+    check "its row counts one embedding request" "$([ "$(usage_field "$EID" embedding_requests)" = "1" ] && echo 1 || echo 0)"
+    check "its row counts the request's tokens ($E_TOKENS)" "$([ "$(usage_field "$EID" embedding_tokens)" = "$E_TOKENS" ] && echo 1 || echo 0)"
+    check "its row carries the forward time" "$([ "$(usage_field "$EID" embedding_ns)" -gt 0 ] 2>/dev/null && echo 1 || echo 0)"
+    check "mlx_serve:embedding_seconds_count == 1" "$([ "$(read_counter "mlx_serve:embedding_seconds_count")" = "1" ] && echo 1 || echo 0)"
+    check "the generation counters did not move (prompt $P6, success $S6)" \
+        "$([ "$(read_counter "vllm:prompt_tokens_total")" = "$P6" ] && [ "$(read_counter "vllm:request_success_total")" = "$S6" ] && echo 1 || echo 0)"
+    CODE=$(curl -s -m 120 -o /dev/null -w "%{http_code}" "$BASE/v1/embeddings" -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$EID\",\"input\":\"one fox\",\"dimensions\":100000}")
+    check "an oversized dimensions → 400 ($CODE), counted nowhere" \
+        "$([ "$CODE" = "400" ] && [ "$(usage_field "$EID" embedding_requests)" = "1" ] && echo 1 || echo 0)"
+else
+    echo "── Phase 6: SKIP (no embedding model; set EMBED_TEST_MODEL) ──"
+fi
+
+# ── Phase 7: an image job counts in its model's usage row and the media histogram ──
+IMAGE_MODEL="${IMAGE_TEST_MODEL:-}"
+echo ""
+if [ -d "$IMAGE_MODEL" ]; then
+    echo "── Phase 7: an image job in the per-model usage ──"
+    IID=$(load_id "$IMAGE_MODEL")
+    check "image model loads ($IID)" "$([ -n "$IID" ] && echo 1 || echo 0)"
+    M0=$(read_counter "mlx_serve:media_job_seconds_count")
+    CODE=$(curl -s -m 900 -o /dev/null -w "%{http_code}" "$BASE/v1/images/generations" -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$IID\",\"prompt\":\"a red apple on a wooden table\",\"size\":\"256x256\",\"steps\":2}")
+    check "image request → 200 ($CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+    M1=$(read_counter "mlx_serve:media_job_seconds_count")
+    check "mlx_serve:media_job_seconds_count +1 ($M0 -> $M1)" "$([ $((M1 - M0)) -eq 1 ] 2>/dev/null && echo 1 || echo 0)"
+    check "its row counts one media job" "$([ "$(usage_field "$IID" media_requests)" = "1" ] && echo 1 || echo 0)"
+    check "its row carries the job's time" "$([ "$(usage_field "$IID" media_ns)" -gt 0 ] 2>/dev/null && echo 1 || echo 0)"
+    check "its row counts no token request" "$([ "$(usage_field "$IID" requests)" = "0" ] && echo 1 || echo 0)"
+else
+    echo "── Phase 7: SKIP (set IMAGE_TEST_MODEL to an image pack) ──"
+fi
 
 # ── Summary ─────────────────────────────────────────────────────────────────
 echo ""

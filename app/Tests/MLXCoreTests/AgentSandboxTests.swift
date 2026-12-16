@@ -200,16 +200,174 @@ final class AgentSandboxTests: XCTestCase {
         sandbox._testInstallGuest(VzGuest())
         XCTAssertTrue(sandbox._testHasGuest)
 
+        let shutdownStarted = DispatchSemaphore(value: 0)
+        let allowShutdownFinish = DispatchSemaphore(value: 0)
         let shutdownRan = expectation(description: "blocking shutdown ran off-thread")
         let start = Date()
         sandbox.teardown(shutdownBlocking: { _ in
-            Thread.sleep(forTimeInterval: 2) // simulate the VZ stop wait
+            shutdownStarted.signal()
+            _ = allowShutdownFinish.wait(timeout: .now() + 5)
             shutdownRan.fulfill()
         })
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertLessThan(elapsed, 1.0, "teardown blocked the caller for \(elapsed)s")
         XCTAssertFalse(sandbox._testHasGuest, "guest must be detached synchronously so a fresh boot is safe")
+        XCTAssertEqual(shutdownStarted.wait(timeout: .now() + 2), .success, "shutdown must run on background queue")
+        allowShutdownFinish.signal()
         wait(for: [shutdownRan], timeout: 5)
+    }
+
+    func testTeardownIfUnpinnedSkipsWhilePinnedAndShutsDownWhenEmpty() {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        sandbox.pinCliSession(label: "pi")
+        defer {
+            sandbox.unpinCliSession(label: "pi")
+            sandbox.teardown()
+        }
+
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down the guest while a CLI session pin is held")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        sandbox.unpinCliSession(label: "pi")
+        let shutdownRan = expectation(description: "teardown ran once unpinned")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownRan.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        wait(for: [shutdownRan], timeout: 5)
+    }
+
+    func testTeardownIfUnpinnedSkipsWhileGuestUseOrMCPBridgeIsLive() async throws {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        defer { sandbox.teardown() }
+
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(socketpair(AF_UNIX, SOCK_STREAM, 0, &fds), 0)
+        defer { Darwin.close(fds[1]) }
+
+        sandbox.pinGuestUse()
+        let bridge = try GuestMCPBridge(stream: FileDescriptorStream(fd: fds[0]),
+                                        onClose: { sandbox.unpinGuestUse() })
+
+        let registry = await MainActor.run { ProcessRegistry(sandbox: sandbox) }
+        let bgHandle = await MainActor.run {
+            registry.registerSandboxed(command: "npm run dev", guestPID: 4242,
+                                       logPath: "/tmp/dev.log", sessionId: nil).handle
+        }
+
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down the guest while an MCP bridge is live")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        bridge.terminate()
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down the guest while a sandboxed background process is live")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        await MainActor.run { registry.kill(handle: bgHandle) }
+        let shutdownRan = expectation(description: "teardown ran after bridge and background process ended")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownRan.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        await fulfillment(of: [shutdownRan], timeout: 5)
+    }
+
+    func testTeardownIfUnpinnedIgnoresHostBackgroundProcesses() async {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        defer { sandbox.teardown() }
+
+        let registry = await MainActor.run { ProcessRegistry(sandbox: sandbox) }
+        let hostHandle = await MainActor.run {
+            registry.start(command: "sleep 30", workingDirectory: nil, sessionId: nil).handle
+        }
+        defer { Task { @MainActor in registry.kill(handle: hostHandle) } }
+
+        let hostAlive = await MainActor.run { registry.isAlive(handle: hostHandle) }
+        XCTAssertTrue(hostAlive, "host background process must be running before teardown check")
+
+        let shutdownWhileAlive = expectation(description: "teardown ran with live host process")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownWhileAlive.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        await fulfillment(of: [shutdownWhileAlive], timeout: 5)
+
+        sandbox._testInstallGuest(VzGuest())
+        await MainActor.run { registry.kill(handle: hostHandle) }
+
+        let shutdownAfterKill = expectation(description: "teardown ran after host process killed")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownAfterKill.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        await fulfillment(of: [shutdownAfterKill], timeout: 5)
+    }
+
+    func testTeardownIfUnpinnedReapsSelfExitedSandboxedProcess() async {
+        let sandbox = AgentSandbox.shared
+        sandbox._testInstallGuest(VzGuest())
+        defer { sandbox.teardown() }
+
+        let registry = await MainActor.run { ProcessRegistry(sandbox: sandbox) }
+        let bgHandle = await MainActor.run {
+            registry.registerSandboxed(command: "npm install", guestPID: 5150,
+                                       logPath: "/tmp/install.log", sessionId: nil).handle
+        }
+
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down while sandboxed process is still tracked alive")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        await MainActor.run {
+            XCTAssertTrue(registry.isAlive(handle: bgHandle))
+        }
+        // Guest process exited on its own without `kill`; meanwhile a new
+        // sandboxed process registers while the probe is in flight and must
+        // NOT be reaped by the stale probe result.
+        let probeStarted = DispatchSemaphore(value: 0)
+        let allowProbeFinish = DispatchSemaphore(value: 0)
+        let reapTask = Task {
+            await registry.reapExitedSandboxed(probe: { _ in
+                probeStarted.signal()
+                _ = allowProbeFinish.wait(timeout: .now() + 5)
+                return []
+            })
+        }
+        XCTAssertEqual(probeStarted.wait(timeout: .now() + 5), .success)
+        let midProbeHandle = await MainActor.run {
+            registry.registerSandboxed(command: "npm run dev", guestPID: 6160,
+                                       logPath: "/tmp/dev2.log", sessionId: nil).handle
+        }
+        allowProbeFinish.signal()
+        await reapTask.value
+
+        let (firstAlive, secondAlive) = await MainActor.run {
+            (registry.isAlive(handle: bgHandle), registry.isAlive(handle: midProbeHandle))
+        }
+        XCTAssertFalse(firstAlive, "self-exited handle must be reaped")
+        XCTAssertTrue(secondAlive, "handle registered mid-probe must stay alive")
+
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            XCTFail("must not tear down while mid-probe sandboxed process is still alive")
+        })
+        XCTAssertTrue(sandbox._testHasGuest)
+
+        await MainActor.run { registry.kill(handle: midProbeHandle) }
+        let shutdownRan = expectation(description: "teardown ran after self-exited and mid-probe processes ended")
+        sandbox.teardownIfUnpinned(shutdownBlocking: { _ in
+            shutdownRan.fulfill()
+        })
+        XCTAssertFalse(sandbox._testHasGuest)
+        await fulfillment(of: [shutdownRan], timeout: 5)
     }
 
     // MARK: re-pull must not delete the rootfs under a still-stopping VM
@@ -231,11 +389,11 @@ final class AgentSandboxTests: XCTestCase {
         DispatchQueue.global().async {
             sandbox.repullBaseImage(
                 shutdownBlocking: { _ in
-                    Thread.sleep(forTimeInterval: 0.3) // simulate the VZ stop wait
+                    Thread.sleep(forTimeInterval: 0.03) // simulate the VZ stop wait
                     lock.lock(); events.append("stopped"); lock.unlock()
                     stopped.fulfill()
                 },
-                deleteImageDir: { _ in
+                deleteImage: { _ in
                     lock.lock(); events.append("deleted"); lock.unlock()
                 })
             returned.fulfill()

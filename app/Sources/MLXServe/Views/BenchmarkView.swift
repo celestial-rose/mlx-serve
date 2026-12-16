@@ -91,12 +91,12 @@ struct BenchmarkView: View {
             ToolbarItem(placement: .principal) {
                 Picker("View", selection: $pane) {
                     ForEach(Pane.allCases) { pane in
-                        Text(pane.rawValue).tag(pane)
+                        Text(L10n.text(pane.rawValue)).tag(pane)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .fixedSize()
+                .fixedSize().font(.app(.body))
             }
         }
         .onAppear {
@@ -121,6 +121,7 @@ struct BenchmarkView: View {
             ModelSettingsSheet(request: $0)
                 .environmentObject(appState)
                 .environmentObject(server)
+                .environmentObject(appState.downloads)
         }
         .sheet(item: $sheetSource) { item in
             BenchmarkSessionSheet(source: item.source)
@@ -194,13 +195,13 @@ struct BenchmarkView: View {
     private var resultPlaceholder: some View {
         VStack(spacing: 10) {
             Image(systemName: "chart.xyaxis.line")
-                .font(.system(size: 32, weight: .light))
+                .font(.app(.largeTitle, weight: .light))
                 .foregroundStyle(.tertiary)
             Text("No result yet")
-                .font(.callout.weight(.medium))
+                .font(.app(.callout).weight(.medium))
                 .foregroundStyle(.secondary)
             Text("Run the ladder to see decode and prefill speed at each context size.")
-                .font(.caption)
+                .font(.app(.caption))
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 240)
@@ -219,32 +220,33 @@ struct BenchmarkView: View {
             VStack(spacing: 0) {
                 BenchRow("Model", detail: pickedIsResident || loadingModel ? nil : "Loaded when the run starts.") {
                     if pickableModels.isEmpty {
-                        Text("No chat model on this Mac").foregroundStyle(.secondary)
+                        Text("No chat model on this Mac").font(.app(.callout)).foregroundStyle(.secondary)
                     } else {
                         HStack(spacing: 6) {
                             if loadingModel { ProgressView().controlSize(.small) }
                             Picker("Model", selection: $pickedModelPath) {
                                 ForEach(pickableModels) { model in
-                                    Text(model.name).tag(model.path)
+                                    Text(model.name).font(.app(.body)).tag(model.path)
                                 }
                             }
                             .labelsHidden()
                             .frame(maxWidth: 220)
-                            .disabled(loadingModel || isRunning)
+                            .disabled(loadingModel || isRunning).font(.app(.body))
                         }
                     }
                 }
                 Divider().padding(.vertical, 9)
                 BenchRow("Context") {
-                    Text(pickedIsResident ? (contextLength.map { ContextSizeDisplay.formatTokens($0) } ?? "—") : "—")
+                    Text(pickedIsResident ? (contextLength.map { ContextSizeDisplay.formatTokens($0) } ?? "—") : "—").font(.app(.body))
                 }
                 Divider().padding(.vertical, 9)
                 BenchRow("This Mac") {
-                    Text(hardware.displayName)
+                    Text(hardware.displayName).font(.app(.body))
                 }
                 Divider().padding(.vertical, 9)
                 BenchRow("Note", detail: "Anything you want on the row: your name, a nickname, what else was running.") {
                     TextField("Optional", text: $note)
+                        .font(.app(.body))
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 170)
                         .onChange(of: note) { _, new in
@@ -266,19 +268,21 @@ struct BenchmarkView: View {
                          : server.status != .running ? "Server not running"
                          : server.residentChatModel == nil ? "No model loaded — settings are read from the loaded model."
                          : "Reading settings…")
-                        .font(.callout)
+                        .font(.app(.callout))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
                     BenchmarkSettingsChips(settings: liveSettings)
                 }
                 HStack {
-                    Button("Change in Settings…") { appState.showSettings() }
+                    Button { appState.showSettings() } label: { Text("Change in Settings…")
+                        .font(.app(.body)) }
                         .controlSize(.small)
-                    Button("Model Settings…") {
+                    Button {
                         guard let pick = pickedModel else { return }
                         modelSettings = ModelSettingsRequest(path: pick.path, title: ModelDisplayName.pretty(pick.displayLabel))
-                    }
+                    } label: { Text("Model Settings…")
+                        .font(.app(.body)) }
                     .controlSize(.small)
                     .disabled(pickedModel == nil || loadingModel || isRunning)
                     Button {
@@ -299,10 +303,11 @@ struct BenchmarkView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Label("This model is serving \(ContextSizeDisplay.formatTokens(have)) of context; the ladder needs \(ContextSizeDisplay.formatTokens(need)). Raise it in Settings ▸ Context.",
                           systemImage: "exclamationmark.triangle.fill")
-                        .font(.callout)
+                        .font(.app(.callout))
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("Change in Settings…") { appState.showSettings() }
+                    Button { appState.showSettings() } label: { Text("Change in Settings…")
+                        .font(.app(.body)) }
                         .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -313,13 +318,13 @@ struct BenchmarkView: View {
                     ProgressView(value: runner.progress.fraction)
                         .progressViewStyle(.linear)
                     HStack {
-                        Text(phaseDescription)
-                            .font(.callout)
+                        Text(runner.phase.localizedText)
+                            .font(.app(.callout))
                             .foregroundStyle(.secondary)
                         Spacer()
                         if runner.discardedRuns > 0 {
                             Label("\(runner.discardedRuns) discarded", systemImage: "exclamationmark.triangle.fill")
-                                .font(.caption)
+                                .font(.app(.caption))
                                 .foregroundStyle(.orange)
                         }
                         // Stops after the request in flight: a 16k prefill
@@ -327,7 +332,7 @@ struct BenchmarkView: View {
                         Button(role: .destructive) {
                             runner.cancel()
                         } label: {
-                            Label("Stop", systemImage: "stop.fill")
+                            Label("Stop", systemImage: "stop.fill").font(.app(.body))
                         }
                         .tint(.red)
                         .buttonStyle(.borderedProminent)
@@ -339,7 +344,7 @@ struct BenchmarkView: View {
 
             if let runError {
                 Label(runError, systemImage: "exclamationmark.octagon.fill")
-                    .font(.callout)
+                    .font(.app(.callout))
                     .foregroundStyle(.red)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -348,7 +353,7 @@ struct BenchmarkView: View {
                 Task { await runBenchmark() }
             } label: {
                 Label(isRunning ? "Running…" : "Run Benchmark", systemImage: "play.fill")
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 8).font(.app(.body))
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -356,12 +361,12 @@ struct BenchmarkView: View {
 
             if pickedModel == nil {
                 Text("Download a chat model from the menu bar to run a benchmark.")
-                    .font(.caption)
+                    .font(.app(.caption))
                     .foregroundStyle(.secondary)
             } else if !pickedIsResident {
                 Text(server.status == .running ? "The model is loaded when the run starts."
                      : "The server is started with this model when the run starts.")
-                    .font(.caption)
+                    .font(.app(.caption))
                     .foregroundStyle(.secondary)
             }
         }
@@ -398,15 +403,16 @@ struct BenchmarkView: View {
                             // Retry sends only the rows that did not land.
                             VStack(alignment: .leading, spacing: 4) {
                                 Label(message, systemImage: "exclamationmark.octagon.fill")
-                                    .font(.caption)
+                                    .font(.app(.caption))
                                     .foregroundStyle(.red)
-                                Button("Try Again") { Task { await submit() } }
+                                Button { Task { await submit() } } label: { Text("Try Again")
+                                    .font(.app(.body)) }
                                     .controlSize(.small)
                             }
                         }
                         Spacer(minLength: 0)
                         Text("Sends these numbers plus the server settings, your chip, GPU cores, memory and macOS version. No account, nothing identifying.")
-                            .font(.caption2)
+                            .font(.app(.caption2))
                             .foregroundStyle(.tertiary)
                             .multilineTextAlignment(.trailing)
                             .frame(maxWidth: 260)
@@ -420,10 +426,10 @@ struct BenchmarkView: View {
         BenchCard("Result", icon: "chart.xyaxis.line") {
             VStack(alignment: .leading, spacing: 6) {
                 Label("No usable runs", systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout.weight(.medium))
+                    .font(.app(.callout).weight(.medium))
                     .foregroundStyle(.orange)
                 Text("Every coding run was served from the KV cache, so nothing was actually measured. Restarting the server clears it.")
-                    .font(.caption)
+                    .font(.app(.caption))
                     .foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -438,11 +444,12 @@ struct BenchmarkView: View {
         Group {
             if history.isEmpty {
                 ContentUnavailableView {
-                    Label("No Runs Yet", systemImage: "clock")
+                    Label("No Runs Yet", systemImage: "clock").font(.app(.body))
                 } description: {
-                    Text("Benchmarks you run are kept here, on this Mac. Double-click a row for the full detail.")
+                    Text("Benchmarks you run are kept here, on this Mac. Double-click a row for the full detail.").font(.app(.body))
                 } actions: {
-                    Button("Run a Benchmark") { pane = .run }
+                    Button { pane = .run } label: { Text("Run a Benchmark")
+                        .font(.app(.body)) }
                         .buttonStyle(.borderedProminent)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -451,12 +458,12 @@ struct BenchmarkView: View {
                     Table(historySessions, selection: $historySelection) {
                         TableColumn("Date") { session in
                             Text(session.date, format: .dateTime.month(.abbreviated).day().hour().minute())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(.secondary).font(.app(.body))
                         }
                         .width(min: 100, ideal: 120)
 
                         TableColumn("Model") { session in
-                            Text(session.modelId).lineLimit(1).truncationMode(.middle)
+                            Text(session.modelId).lineLimit(1).truncationMode(.middle).font(.app(.body))
                         }
                         .width(min: 140, ideal: 220)
 
@@ -466,7 +473,7 @@ struct BenchmarkView: View {
                         .width(min: 160, ideal: 220)
 
                         TableColumn("Note") { session in
-                            Text(session.note ?? "").lineLimit(1).foregroundStyle(.secondary)
+                            Text(session.note ?? "").lineLimit(1).foregroundStyle(.secondary).font(.app(.body))
                         }
                         .width(min: 60, ideal: 120)
 
@@ -480,7 +487,8 @@ struct BenchmarkView: View {
                     .tableStyle(.inset(alternatesRowBackgrounds: true))
                     .contextMenu(forSelectionType: String.self) { ids in
                         if let id = ids.first, let session = historySessions.first(where: { $0.id == id }) {
-                            Button("Show Details") { sheetSource = SheetSource(id: id, source: .session(session)) }
+                            Button { sheetSource = SheetSource(id: id, source: .session(session)) } label: { Text("Show Details")
+                                .font(.app(.body)) }
                         }
                     } primaryAction: { ids in
                         if let id = ids.first, let session = historySessions.first(where: { $0.id == id }) {
@@ -489,22 +497,23 @@ struct BenchmarkView: View {
                     }
 
                     footerBar {
-                        Text("\(historySessions.count) session\(historySessions.count == 1 ? "" : "s") · decode tok/s per rung · double-click for detail")
+                        Text("\(historySessions.count) session\(historySessions.count == 1 ? "" : "s") · decode tok/s per rung · double-click for detail").font(.app(.body))
                         Spacer()
                         Button(role: .destructive) {
                             confirmingClear = true
                         } label: {
-                            Label("Clear", systemImage: "trash")
+                            Label("Clear", systemImage: "trash").font(.app(.body))
                         }
                         .controlSize(.small)
                         .confirmationDialog("Delete every benchmark run kept on this Mac?",
                                             isPresented: $confirmingClear, titleVisibility: .visible) {
-                            Button("Delete History", role: .destructive) {
+                            Button(role: .destructive) {
                                 BenchmarkStore.saveLocal([])
                                 history = []
-                            }
+                            } label: { Text("Delete History")
+                                .font(.app(.body)) }
                         } message: {
-                            Text("Results already shared to the community stay on the board.")
+                            Text("Results already shared to the community stay on the board.").font(.app(.body))
                         }
                     }
                 }
@@ -515,6 +524,7 @@ struct BenchmarkView: View {
 
     private func rateCell(_ value: Double?) -> some View {
         Text(BenchmarkFormat.rate(value ?? 0, decimals: 1))
+            .font(.app(.callout))
             .monospacedDigit()
             .fontWeight(value == nil ? .regular : .medium)
             .foregroundStyle(value == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.primary))
@@ -526,20 +536,20 @@ struct BenchmarkView: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Picker("Machine", selection: $machineFilter) {
-                    Text("All machines").tag("")
-                    ForEach(communityMachines, id: \.self) { Text($0).tag($0) }
+                    Text("All machines").font(.app(.body)).tag("")
+                    ForEach(communityMachines, id: \.self) { Text($0).font(.app(.body)).tag($0) }
                 }
                 .frame(maxWidth: 260)
                 Picker("Model", selection: $modelFilter) {
-                    Text("All models").tag("")
-                    ForEach(communityModels, id: \.self) { Text($0).tag($0) }
+                    Text("All models").font(.app(.body)).tag("")
+                    ForEach(communityModels, id: \.self) { Text($0).font(.app(.body)).tag($0) }
                 }
                 .frame(maxWidth: 320)
                 Spacer()
                 Button {
                     Task { await loadCommunity() }
                 } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
+                    Label("Refresh", systemImage: "arrow.clockwise").font(.app(.body))
                 }
                 .controlSize(.small)
                 .disabled(communityLoading)
@@ -556,23 +566,25 @@ struct BenchmarkView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let communityError {
                 ContentUnavailableView {
-                    Label("Couldn't Load Results", systemImage: "wifi.exclamationmark")
+                    Label("Couldn't Load Results", systemImage: "wifi.exclamationmark").font(.app(.body))
                 } description: {
                     Text(communityError)
                 } actions: {
-                    Button("Try Again") { Task { await loadCommunity() } }
+                    Button { Task { await loadCommunity() } } label: { Text("Try Again")
+                        .font(.app(.body)) }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if visibleFamilies.isEmpty {
                 ContentUnavailableView {
-                    Label("Nothing Here Yet", systemImage: "person.2")
+                    Label("Nothing Here Yet", systemImage: "person.2").font(.app(.body))
                 } description: {
                     Text(machineFilter.isEmpty && modelFilter.isEmpty
                          ? "Be the first to share a result."
                          : "Nothing matches those filters yet.")
                 } actions: {
                     if !machineFilter.isEmpty || !modelFilter.isEmpty {
-                        Button("Show Everything") { machineFilter = ""; modelFilter = "" }
+                        Button { machineFilter = ""; modelFilter = "" } label: { Text("Show Everything")
+                            .font(.app(.body)) }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -580,17 +592,17 @@ struct BenchmarkView: View {
                 Table(visibleFamilies, selection: $communitySelection, sortOrder: $communitySort) {
                     TableColumn("Latest", sortUsing: BenchmarkFamilySort(.date)) { family in
                         Text(family.latestDate, format: .dateTime.month(.abbreviated).day().hour().minute())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(.secondary).font(.app(.body))
                     }
                     .width(min: 100, ideal: 120)
 
                     TableColumn("Machine", sortUsing: BenchmarkFamilySort(.machine)) { family in
-                        Text(family.hardware.displayName).lineLimit(1)
+                        Text(family.hardware.displayName).lineLimit(1).font(.app(.body))
                     }
                     .width(min: 150, ideal: 200)
 
                     TableColumn("Model", sortUsing: BenchmarkFamilySort(.model)) { family in
-                        Text(family.modelId).lineLimit(1).truncationMode(.middle)
+                        Text(family.modelId).lineLimit(1).truncationMode(.middle).font(.app(.body))
                     }
                     .width(min: 140, ideal: 200)
 
@@ -610,6 +622,7 @@ struct BenchmarkView: View {
                     // data point, not a benchmark.
                     TableColumn("n", sortUsing: BenchmarkFamilySort(.sessions)) { family in
                         Text("\(family.sessionCount)")
+                            .font(.app(.callout))
                             .monospacedDigit()
                             .foregroundStyle(family.sessionCount == 1 ? .orange : .secondary)
                     }
@@ -618,7 +631,8 @@ struct BenchmarkView: View {
                 .tableStyle(.inset(alternatesRowBackgrounds: true))
                 .contextMenu(forSelectionType: String.self) { ids in
                     if let id = ids.first, let family = visibleFamilies.first(where: { $0.id == id }) {
-                        Button("Show Details") { sheetSource = SheetSource(id: id, source: .family(family)) }
+                        Button { sheetSource = SheetSource(id: id, source: .family(family)) } label: { Text("Show Details")
+                            .font(.app(.body)) }
                     }
                 } primaryAction: { ids in
                     if let id = ids.first, let family = visibleFamilies.first(where: { $0.id == id }) {
@@ -627,7 +641,7 @@ struct BenchmarkView: View {
                 }
 
                 footerBar {
-                    Text("Median decode tok/s per rung, per machine + model + settings. n = sessions behind each row. Double-click for detail.")
+                    Text("Median decode tok/s per rung, per machine + model + settings. n = sessions behind each row. Double-click for detail.").font(.app(.body))
                     Spacer()
                 }
             }
@@ -657,7 +671,7 @@ struct BenchmarkView: View {
         HStack(spacing: 8) {
             content()
         }
-        .font(.caption)
+        .font(.app(.caption))
         .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
@@ -667,20 +681,6 @@ struct BenchmarkView: View {
     }
 
     // MARK: - Actions
-
-    private var phaseDescription: String {
-        switch runner.phase {
-        case .idle: return "Ready"
-        case .calibrating: return "Calibrating the token fit"
-        case .warmup(let rung): return "Warming up — \(rung)"
-        case .running(let rung, let run, let total): return "\(rung) context — run \(run) of \(total)"
-        case .drift(let run, let total): return "Drift check — run \(run) of \(total)"
-        case .stopping: return "Stopping after the current request…"
-        case .cancelled: return "Stopped"
-        case .done: return "Done"
-        case .failed(let message): return message
-        }
-    }
 
     private func refreshSettings() async {
         guard server.status == .running, let model = server.residentChatModel?.name else {
@@ -713,7 +713,7 @@ struct BenchmarkView: View {
         runError = nil
         defer { loadingModel = false }
         if await loadPickedModel() == nil {
-            runError = "The model could not be loaded. Check the server log."
+            runError = L10n.text("The model could not be loaded. Check the server log.")
         }
         await refreshSettings()
     }
@@ -728,11 +728,12 @@ struct BenchmarkView: View {
         defer { isRunning = false }
 
         guard let resident = await loadPickedModel() else {
-            runError = "The model could not be loaded. Check the server log."
+            runError = L10n.text("The model could not be loaded. Check the server log.")
             return
         }
         if case .contextTooSmall(let have, let need) = LadderPreflight.decide(contextLength: resident.contextLength, ladder: ladder) {
-            runError = "This model is serving \(ContextSizeDisplay.formatTokens(have)) of context; the ladder needs \(ContextSizeDisplay.formatTokens(need)). Raise it in Settings ▸ Context."
+            runError = L10n.format("This model is serving %@ of context; the ladder needs %@. Raise it in Settings ▸ Context.",
+                                   ContextSizeDisplay.formatTokens(have), ContextSizeDisplay.formatTokens(need))
             return
         }
         let model = resident.name
@@ -742,7 +743,8 @@ struct BenchmarkView: View {
                                        note: BenchmarkResult.cleanNote(note), hardware: hardware)
         if case .failed(let message) = runner.phase { runError = message }
         if case .cancelled = runner.phase, !results.isEmpty {
-            runError = "Stopped after \(results.count) rung\(results.count == 1 ? "" : "s"); the drift check was skipped."
+            runError = L10n.format("Stopped after %lld rung%@; the drift check was skipped.",
+                                   Int64(results.count), results.count == 1 ? "" : "s")
         }
         lastResults = results
         if !results.isEmpty { history = BenchmarkStore.appendLocal(results) }

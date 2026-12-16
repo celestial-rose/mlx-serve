@@ -135,6 +135,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// while non-empty, a workspace switch that needs a remount is DECLINED
     /// instead of silently rebooting the VM out from under the session.
     private var cliPins: [String] = []
+    /// Non-terminal guest users: in-flight tool/preflight commands and live MCP bridges.
+    private var activeGuestUses: Int = 0
     /// Per-chat project folders currently hot-mounted in the live guest at
     /// `/projects/<slug>` (slug → host path). `/workspace` stays the Settings
     /// default (pi/hermes + chats on the default); a chat whose folder differs
@@ -227,12 +229,26 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async { shutdownBlocking(g) }
     }
 
+    /// Free the guest VM when no terminal CLI session holds a pin (`cliPins`).
+    func teardownIfUnpinned() {
+        teardownIfUnpinned(shutdownBlocking: { $0.shutdown() })
+    }
+
+    func teardownIfUnpinned(shutdownBlocking: @escaping (VzGuest) -> Void) {
+        guard let g = detachGuest(onlyIfUnpinned: true) else { return }
+        DispatchQueue.global(qos: .utility).async { shutdownBlocking(g) }
+    }
+
     /// Detach the live guest + forwarders SYNCHRONOUSLY (UI state and a fresh
     /// `ensureBooted` are correct at once) and return the detached guest —
     /// the caller decides how its blocking stop runs (fire-and-forget for
     /// teardown; strictly BEFORE any rootfs delete for re-pull/reset).
-    private func detachGuest() -> VzGuest? {
+    private func detachGuest(onlyIfUnpinned: Bool = false) -> VzGuest? {
         bootLock.lock()
+        if onlyIfUnpinned && (!cliPins.isEmpty || activeGuestUses > 0) {
+            bootLock.unlock()
+            return nil
+        }
         let g = guest
         let fwd = forwarder
         let sfwd = sshForwarder
@@ -290,6 +306,16 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             return (rel.isEmpty ? "/workspace" : "/workspace/" + rel, true)
         }
         return ("/workspace", false)
+    }
+
+    /// Host paths in server args (the Filesystem root) don't exist in the guest: the mounted share and
+    /// folders inside it become `/workspace/...`; any other path passes through unchanged.
+    static func guestArgs(_ args: [String], sharedRoot: String) -> [String] {
+        args.map { arg in
+            guard arg.hasPrefix("/") || arg.hasPrefix("~/") else { return arg }
+            let mapped = guestPath(hostPath: NSString(string: arg).expandingTildeInPath, sharedRoot: sharedRoot)
+            return mapped.mapped ? mapped.path : arg
+        }
     }
 
     /// A filesystem-safe `/projects` subdirectory name for a host folder: the
@@ -556,6 +582,18 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         bootLock.unlock()
     }
 
+    func pinGuestUse() {
+        bootLock.lock()
+        activeGuestUses += 1
+        bootLock.unlock()
+    }
+
+    func unpinGuestUse() {
+        bootLock.lock()
+        if activeGuestUses > 0 { activeGuestUses -= 1 }
+        bootLock.unlock()
+    }
+
     /// Preflight verdict for a cached rootfs that predates the ssh-enabled
     /// image (no dropbear baked in). Surfaced with a re-pull action — never a
     /// silent boot into a guest the terminal can't reach.
@@ -571,8 +609,11 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// The stale-image fix: drop the cached rootfs for the current base image
     /// and tear down any live guest — the next boot re-pulls fresh.
     func repullBaseImage() {
-        repullBaseImage(shutdownBlocking: { $0.shutdown() },
-                        deleteImageDir: { try? FileManager.default.removeItem(at: $0) })
+        repullBaseImage(shutdownBlocking: { $0.shutdown() }, deleteImage: { image in
+            // The old place first, or `imageDir` would move it onto the volume only to delete it.
+            try? FileManager.default.removeItem(at: self.legacyImageDir(image))
+            try? FileManager.default.removeItem(at: self.imageDir(image))
+        })
     }
 
     /// Seam for tests (same pattern as `teardown(shutdownBlocking:)`), and the
@@ -584,11 +625,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// FIRST; call off-main (the alert site uses Task.detached — the stop
     /// blocks up to ~10 s).
     func repullBaseImage(shutdownBlocking: (VzGuest) -> Void,
-                         deleteImageDir: (URL) -> Void) {
+                         deleteImage: (String) -> Void) {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         if let g = detachGuest() { shutdownBlocking(g) }
-        let dir = cacheDir.appendingPathComponent("images/\(Self.imageDirName(image))", isDirectory: true)
-        deleteImageDir(dir)
+        deleteImage(image)
     }
 
     // MARK: Factory reset (Settings → Reset Sandbox)
@@ -615,8 +655,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         terminalCwd = "/workspace"
         bootLock.unlock()
         let dir = dataDirectory
+        let volume = rootfsVolume
         DispatchQueue.global(qos: .userInitiated).async {
             g?.shutdown() // blocking, bounded — files closed before the delete
+            CaseSensitiveVolume.detach(volume) // its bundle is deleted with the rest
             try? FileManager.default.removeItem(at: dir)
             DispatchQueue.main.async {
                 self.transcriptStore.reset()
@@ -702,14 +744,14 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     static func transportFallbackReason(kernelData: Data?, agentBinary: String?) -> String? {
         var missing: [String] = []
         if agentBinary == nil {
-            missing.append("the vz-agent guest binary is missing from the app bundle (reinstall or rebuild the app)")
+            missing.append(L10n.text("the vz-agent guest binary is missing from the app bundle (reinstall or rebuild the app)"))
         }
         if let kernelData {
             if !kernelHasVsockSupport(kernelData) {
-                missing.append("the guest kernel predates \(kernelTag) (no vsock support — delete ~/.mlx-serve/sandbox to re-fetch)")
+                missing.append(L10n.format("the guest kernel predates %@ (no vsock support — delete ~/.mlx-serve/sandbox to re-fetch)", kernelTag))
             }
         } else {
-            missing.append("the guest kernel could not be read")
+            missing.append(L10n.text("the guest kernel could not be read"))
         }
         return missing.isEmpty ? nil : missing.joined(separator: "; ")
     }
@@ -735,6 +777,22 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// path is shell-quoted for the same reason `wrap` quotes the cwd.
     static func guestReadLogCommand(logPath: String, maxBytes: Int = 65_536) -> String {
         "tail -c \(maxBytes) \(VzGuest.shellQuote(logPath)) 2>/dev/null"
+    }
+
+    /// Subset of `pids` still alive inside the ALREADY-BOOTED guest (never boots
+    /// one). Returns `[]` when no guest is running, or `nil` on a transient exec
+    /// failure/timeout so callers do not falsely reap running processes.
+    func liveGuestPids(_ pids: [Int32]) -> Set<Int32>? {
+        let valid = pids.filter { $0 > 0 }
+        guard !valid.isEmpty else { return [] }
+        let g: VzGuest? = { bootLock.lock(); defer { bootLock.unlock() }; return guest }()
+        guard let g, !g.isFinished else { return [] }
+        let list = valid.map(String.init).joined(separator: " ")
+        let cmd = "for p in \(list); do kill -0 \"$p\" 2>/dev/null && echo \"$p\"; done"
+        guard let r = try? g.exec(cmd, timeout: 5), !r.timedOut else { return nil }
+        return Set(r.output.split(whereSeparator: \.isNewline).compactMap {
+            Int32($0.trimmingCharacters(in: .whitespaces))
+        })
     }
 
     /// Stop a sandbox background process by its GUEST pid, inside the
@@ -781,6 +839,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
 
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
+                defer { self.unpinGuestUse() }
                 do {
                     let (g, root) = try self.ensureBooted(image: image, workingDirectory: workingDirectory)
                     // Map the chat's folder to /workspace (the default) or hot-mount
@@ -914,6 +974,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         }()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
+                defer { self.unpinGuestUse() }
                 do {
                     let (g, _) = try self.ensureBooted(image: image, workingDirectory: root)
 
@@ -951,6 +1013,8 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
+                defer { self.unpinGuestUse() }
                 do {
                     let (g, _) = try self.ensureBooted(image: image, workingDirectory: nil)
                     let r = try g.exec(command, timeout: 20)
@@ -968,30 +1032,36 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// This is the fix for the confinement hole: previously the server ran on
     /// the host with the user's full permissions even while the Agent Sandbox
     /// was on. `cwd` was set, but a cwd is not a permission boundary.
-    func openMCPBridge(command: String, hostCwd: String, env: [String: String]) async throws -> GuestMCPBridge {
+    func openMCPBridge(command: String, args: [String], hostCwd: String, env: [String: String]) async throws -> GuestMCPBridge {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
+                self.pinGuestUse()
                 do {
                     let (g, root) = try self.ensureBooted(image: image, workingDirectory: hostCwd)
                     guard self.transport == .vsock else {
-                        let why = self.transportFallback ?? "the guest booted the legacy console shell"
-                        throw SandboxError(message:
-                            "MCP servers need the vsock guest transport: \(why)")
+                        let why = self.transportFallback
+                            ?? L10n.text("the guest booted the legacy console shell")
+                        throw SandboxError(message: L10n.format(
+                            "MCP servers need the vsock guest transport: %@", why))
                     }
                     // Only the shared folder exists in the guest; anything else
                     // maps to /workspace rather than silently landing elsewhere.
                     let guestCwd = Self.guestPath(hostPath: hostCwd, sharedRoot: root).path
+                    // Args map against the same mounted root as the cwd: the share follows the chat's folder.
+                    let line = MCPCommandLine.shellEscape(command: command,
+                                                          args: Self.guestArgs(args, sharedRoot: root))
 
                     let stream = try g.openStream()
                     let request = GuestProtocol.Request(
-                        command: command,
+                        command: line,
                         cwd: guestCwd,
                         env: env.sorted { $0.key < $1.key }.map { (key: $0.key, value: $0.value) })
                     try stream.write(GuestProtocol.frame(.request, request.encode()))
 
-                    cont.resume(returning: try GuestMCPBridge(stream: stream))
+                    cont.resume(returning: try GuestMCPBridge(stream: stream, onClose: { self.unpinGuestUse() }))
                 } catch {
+                    self.unpinGuestUse()
                     cont.resume(throwing: error)
                 }
             }
@@ -1025,7 +1095,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     func startCliSession(agent: SandboxAgentSpec?, model: String?, serverPort: UInt16,
                          budget: AgentBudget.Budget, apiKey: String?,
                          entries: [AgentModelEntry] = [],
-                         workingDirectory: String? = nil) async throws -> CliSession {
+                         workingDirectory: String? = nil, resume: Bool = false) async throws -> CliSession {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         return try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
@@ -1051,12 +1121,12 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                     let remoteCommand: String
                     if let agent {
                         guard let model, !model.isEmpty else {
-                            throw SandboxError(message: "no model is loaded — start the server before opening a \(agent.displayName) session")
+                            throw SandboxError(message: L10n.format("no model is loaded — start the server before opening a %@ session", agent.displayName))
                         }
                         let bootstrap = try SandboxAgentRegistry.materialize(
                             spec: agent, model: model, serverPort: serverPort,
                             budget: budget, apiKey: apiKey, entries: entries,
-                            rootfsDir: rootfsDir, cwd: cwd)
+                            rootfsDir: rootfsDir, cwd: cwd, resume: resume)
                         remoteCommand = "sh \(bootstrap)"
                     } else {
                         // The image's shell is bash (agent-shell-mlxserve Dockerfile).
@@ -1070,7 +1140,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                         Thread.sleep(forTimeInterval: 0.1)
                     }
                     guard self.sshMirrorActive(port: sshPort) else {
-                        throw SandboxError(message: "the guest network never came up — no ssh mirror on localhost:\(sshPort)")
+                        throw SandboxError(message: L10n.format("the guest network never came up — no ssh mirror on localhost:%lld", Int(sshPort)))
                     }
 
                     let label = agent?.displayName ?? "shell"
@@ -1186,7 +1256,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         // something is wrong with the bundle. Fail loudly rather than boot a VM
         // whose MCP servers can never connect.
         if BuildFeatures.current.isMAS && cfg.transport == .legacyConsole {
-            throw SandboxError(message: "the bundled guest is missing vsock support or the vz-agent binary — the app bundle is incomplete")
+            throw SandboxError(message: L10n.text("the bundled guest is missing vsock support or the vz-agent binary — the app bundle is incomplete"))
         }
         let net = { lock.lock(); defer { lock.unlock() }; return networkEnabled }()
         cfg.network = net
@@ -1280,7 +1350,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             forwarder?.stop(); forwarder = nil
             sshForwarder?.stop(); sshForwarder = nil
             NSLog("[sandbox] boot failed: \(error)\n--- guest console tail ---\n\(tail)\n--- end ---")
-            throw SandboxError(message: "sandbox failed to start: \(error). Turn off the Agent Sandbox in Settings to run on the host, or check the base image. (guest console tail written to the server log)")
+            throw SandboxError(message: L10n.format("sandbox failed to start: %@. Turn off the Agent Sandbox in Settings to run on the host, or check the base image. (guest console tail written to the server log)", String(describing: error)))
         }
         guest = g; sharedRoot = root
         currentSshPort = bootSshPort; rootfsPath = rootfs
@@ -1368,11 +1438,11 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         }
         let (gz, resp) = try OCIClient.httpGet(Self.kernelURL)
         guard resp.statusCode == 200 else {
-            throw SandboxError(message: "could not download the sandbox kernel (HTTP \(resp.statusCode))")
+            throw SandboxError(message: L10n.format("could not download the sandbox kernel (HTTP %lld)", resp.statusCode))
         }
         let kernel = try OCIClient.gunzip(gz)
         guard Self.kernelHasVirtiofsSupport(kernel) else {
-            throw SandboxError(message: "downloaded sandbox kernel lacks virtiofs support — release asset mismatch")
+            throw SandboxError(message: L10n.text("downloaded sandbox kernel lacks virtiofs support — release asset mismatch"))
         }
         try kernel.write(to: dest, options: .atomic)
         return dest.path
@@ -1386,7 +1456,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             return override
         }
         let fm = FileManager.default
-        let dir = cacheDir.appendingPathComponent("images/\(Self.imageDirName(image))", isDirectory: true)
+        let dir = imageDir(image)
         let marker = dir.appendingPathComponent(Self.archMarkerName())
         let shPath = dir.appendingPathComponent("bin/sh").path
         let sidecar = dir.appendingPathComponent(OCIClient.configSidecarName).path
@@ -1404,10 +1474,55 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                 NSLog("[sandbox] \(msg)")
             }
         } catch {
-            throw SandboxError(message: "could not pull the sandbox base image \"\(image)\" (\(Self.guestArch)): \(error.localizedDescription)")
+            throw SandboxError(message: L10n.format("could not pull the sandbox base image \"%@\" (%@): %@", image, Self.guestArch, error.localizedDescription))
         }
         fm.createFile(atPath: marker.path, contents: Data())
         return dir.path
+    }
+
+    /// Where an image's rootfs lived before the case-sensitive volume.
+    private func legacyImageDir(_ image: String) -> URL {
+        cacheDir.appendingPathComponent("images/\(Self.imageDirName(image))", isDirectory: true)
+    }
+
+    /// Where the case-sensitive sandbox volume (`CaseSensitiveVolume`) mounts.
+    private var rootfsVolume: URL { cacheDir.appendingPathComponent("rootfs", isDirectory: true) }
+
+    /// An image's rootfs dir, on the case-sensitive volume; a guest pulled before the volume existed moves
+    /// onto it once, keeping what was installed in it. A volume that cannot mount leaves the old place.
+    private func imageDir(_ image: String) -> URL {
+        let old = legacyImageDir(image)
+        #if MAS_BUILD
+        return old // the App Sandbox cannot run hdiutil
+        #else
+        let name = "images/\(Self.imageDirName(image))"
+        let volume: URL
+        do {
+            volume = try CaseSensitiveVolume.ensureMounted(
+                bundle: cacheDir.appendingPathComponent("rootfs.sparsebundle"), mountPoint: rootfsVolume)
+        } catch {
+            NSLog("[sandbox] case-sensitive volume unavailable, guest stays case-insensitive: \(error.localizedDescription)")
+            return old
+        }
+        let dir = volume.appendingPathComponent(name, isDirectory: true)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: old.path), !fm.fileExists(atPath: dir.path) {
+            // Copy under a temporary name, then rename: a copy cut short never reads as a cached rootfs.
+            let staging = volume.appendingPathComponent("\(name).moving", isDirectory: true)
+            try? fm.removeItem(at: staging)
+            do {
+                try fm.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: old, to: staging)
+                try fm.moveItem(at: staging, to: dir)
+                try? fm.removeItem(at: old)
+            } catch {
+                try? fm.removeItem(at: staging)
+                NSLog("[sandbox] could not move the guest onto the case-sensitive volume: \(error.localizedDescription)")
+                return old
+            }
+        }
+        return dir
+        #endif
     }
 }
 

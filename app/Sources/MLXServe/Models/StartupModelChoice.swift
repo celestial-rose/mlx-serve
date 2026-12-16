@@ -74,7 +74,6 @@ enum StartupModelChoice {
     // MARK: - The launch gate
 
     enum Launch: Equatable {
-        case doNothing
         /// Server up, nothing resident; models load on demand.
         case headless
         /// Server up with `--model <path>`.
@@ -97,13 +96,20 @@ enum StartupModelChoice {
         plan.modelPath ?? ""
     }
 
-    static func launch(autoStart: Bool,
-                       loadModelAtStart: Bool,
+    /// The chat pick a launch that LOADS a model sets: that model, so the chat
+    /// talks to what the server just loaded instead of a remembered older pick
+    /// that would load a second model on the first message. nil = keep the pick:
+    /// a headless start, or a chat answered elsewhere (LAN, provider, on-device).
+    static func chatPickAfterLaunch(plan: Launch, lanChatModelId: String?, apple: Bool) -> String? {
+        guard let path = plan.modelPath, lanChatModelId == nil, !apple else { return nil }
+        return path
+    }
+
+    static func launch(loadModelAtStart: Bool,
                        mode: Mode,
                        pinnedPath: String?,
                        lastUsed: String?,
                        installedPaths: [String]) -> Launch {
-        guard autoStart else { return .doNothing }
         guard loadModelAtStart else { return .headless }
         guard let path = resolved(mode: mode,
                                   pinnedPath: pinnedPath,

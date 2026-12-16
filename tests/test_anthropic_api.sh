@@ -1,8 +1,8 @@
 #!/bin/bash
-# Integration tests for the Anthropic Messages API (/v1/messages).
-# Tests both non-streaming and streaming, tool calling, thinking, and error handling.
-# Usage: ./tests/test_anthropic_api.sh [port]
-# Requires a running mlx-serve server with a loaded model.
+# test_anthropic_api.sh — Anthropic Messages API (/v1/messages): non-streaming and streaming, tool calling, thinking,
+# error handling. Needs a RUNNING mlx-serve with a loaded model on the port.
+#
+#   ./tests/test_anthropic_api.sh [port]
 
 PORT=${1:-8080}
 BASE="http://127.0.0.1:$PORT"
@@ -140,7 +140,7 @@ echo ""
 echo "--- Test 2b: system role inside messages ---"
 sys_tokens() {
   curl -sf "$BASE/v1/messages" -H "Content-Type: application/json" -d "$1" \
-    | python3 -c "import sys,json; print(json.load(sys.stdin)['usage']['input_tokens'])" 2>/dev/null
+    | jq -r '.usage | .input_tokens + (.cache_creation_input_tokens // 0) + (.cache_read_input_tokens // 0)'
 }
 SYS_TEXT="You are a pirate. Every response must include the word arrr."
 BASE_TOKENS=$(sys_tokens '{"model":"mlx-serve","max_tokens":1,"messages":[{"role":"user","content":"Greet me."}]}')
@@ -277,6 +277,7 @@ RESULT=$(curl -sf "$BASE/v1/messages" \
   -d '{
     "model": "mlx-serve",
     "max_tokens": 128,
+    "temperature": 0,
     "messages": [
       {"role": "user", "content": "What day is it?"},
       {"role": "assistant", "content": [
@@ -461,32 +462,63 @@ echo ""
 echo "=== Cache usage reporting ==="
 CACHE_PROMPT="You are a careful assistant. Here is a long preamble we will reuse verbatim across requests so the server prefix cache gets a long match. The quick brown fox jumps over the lazy dog, again and again, sentence after sentence, to pad this prefix out to a few hundred tokens. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. Question: what is 1+1? Reply with just the number."
 CACHE_BODY="{\"model\":\"mlx-serve\",\"max_tokens\":8,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"$CACHE_PROMPT\"}]}"
-# warm the cache
-curl -s -m 60 -X POST "$BASE/v1/messages" -H "Content-Type: application/json" -d "$CACHE_BODY" > /dev/null
-RESP=$(curl -s -m 60 -X POST "$BASE/v1/messages" -H "Content-Type: application/json" -d "$CACHE_BODY")
-CACHE_READ=$(echo "$RESP" | python3 -c "import sys,json; print(json.load(sys.stdin).get('usage',{}).get('cache_read_input_tokens',-1))" 2>/dev/null || echo -1)
+FIRST=$(curl -sf -m 60 -X POST "$BASE/v1/messages" -H "Content-Type: application/json" -d "$CACHE_BODY")
+PROMPT_TOKENS=$(printf '%s' "$FIRST" | jq -r '.timings.prompt_n')
+FIRST_TOTAL=$(printf '%s' "$FIRST" | jq -r '.usage | .input_tokens + (.cache_creation_input_tokens // 0) + .cache_read_input_tokens')
+assert_eq "first request input buckets equal actual prompt" "$PROMPT_TOKENS" "$FIRST_TOTAL"
+RESP=$(curl -sf -m 60 -X POST "$BASE/v1/messages" -H "Content-Type: application/json" -d "$CACHE_BODY")
+CACHE_READ=$(printf '%s' "$RESP" | jq -r '.usage.cache_read_input_tokens')
 assert_gt "non-stream usage.cache_read_input_tokens on repeat prompt" "$CACHE_READ" "0"
+INPUT_TOTAL=$(printf '%s' "$RESP" | jq -r '.usage | .input_tokens + (.cache_creation_input_tokens // 0) + .cache_read_input_tokens')
+assert_eq "warm non-stream input buckets equal actual prompt" "$PROMPT_TOKENS" "$INPUT_TOTAL"
 
-STREAM_CACHE_BODY=$(echo "$CACHE_BODY" | python3 -c "import sys,json; b=json.load(sys.stdin); b['stream']=True; print(json.dumps(b))")
-EVENTS=$(curl -s -N -m 60 -X POST "$BASE/v1/messages" -H "Content-Type: application/json" -d "$STREAM_CACHE_BODY")
-STREAM_CACHE_READ=$(echo "$EVENTS" | python3 -c "
-import sys, json
-val = -1
-for line in sys.stdin:
-    line = line.strip()
-    if not line.startswith('data: '):
-        continue
-    try:
-        ev = json.loads(line[6:])
-    except Exception:
-        continue
-    if ev.get('type') == 'message_delta':
-        v = (ev.get('usage') or {}).get('cache_read_input_tokens')
-        if isinstance(v, int):
-            val = v
-print(val)
-")
+STREAM_CACHE_BODY=$(printf '%s' "$CACHE_BODY" | jq '.stream = true')
+EVENTS=$(curl -sf -N -m 60 -X POST "$BASE/v1/messages" -H "Content-Type: application/json" -d "$STREAM_CACHE_BODY")
+STREAM_USAGE=$(printf '%s' "$EVENTS" | jq -Rn '
+  reduce (inputs | select(startswith("data: ")) | .[6:] | fromjson) as $event ({};
+    if $event.type == "message_start" then $event.message.usage
+    elif $event.type == "message_delta" then . + $event.usage
+    else . end)')
+STREAM_CACHE_READ=$(printf '%s' "$STREAM_USAGE" | jq -r '.cache_read_input_tokens')
 assert_gt "streaming message_delta usage.cache_read_input_tokens on repeat prompt" "$STREAM_CACHE_READ" "0"
+STREAM_TOTAL=$(printf '%s' "$STREAM_USAGE" | jq -r '.input_tokens + (.cache_creation_input_tokens // 0) + .cache_read_input_tokens')
+assert_eq "accumulated streaming input buckets equal actual prompt" "$PROMPT_TOKENS" "$STREAM_TOTAL"
+echo ""
+
+# ── Test: usage.output_tokens_details.thinking_tokens ──
+# A thinking block means a count above 0 and within output_tokens, no thinking means 0; streaming reports it on
+# message_delta. The tools case runs the stream's buffered (tool-gated) arm, the plain case its think-block arm.
+echo "=== Thinking usage reporting ==="
+assert_thinking_usage() {
+    local desc="$1" blocks="$2" thinking="$3" output="$4"
+    echo "  $desc: thinking blocks=$blocks thinking_tokens=$thinking output_tokens=$output"
+    if [ "$blocks" -gt 0 ] 2>/dev/null; then
+        assert_gt "$desc: thinking_tokens with a thinking block" "$thinking" 0
+        assert_gt "$desc: thinking_tokens within output_tokens" "$((output + 1))" "$thinking"
+    else
+        assert_eq "$desc: thinking_tokens without thinking" "0" "$thinking"
+    fi
+}
+WEATHER_TOOL='[{"name":"get_weather","description":"Get current weather for a city","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]'
+for CASE in "adaptive|plain|What is 17+25? Answer with just the number." \
+            "adaptive|tools|What is the weather in Paris right now? Use the get_weather tool." \
+            "disabled|plain|What is 17+25? Answer with just the number."; do
+    IFS='|' read -r THINK ARM PROMPT <<< "$CASE"
+    BODY=$(jq -nc --arg type "$THINK" --arg prompt "$PROMPT" --arg arm "$ARM" --argjson tools "$WEATHER_TOOL" \
+        '{model:"mlx-serve",max_tokens:800,temperature:0,thinking:{type:$type},messages:[{role:"user",content:$prompt}]}
+         + (if $arm == "tools" then {tools:$tools} else {} end)')
+    RESP=$(curl -sf -m 180 "$BASE/v1/messages" -H "Content-Type: application/json" -d "$BODY")
+    read -r BLOCKS THINKING OUTPUT <<< "$(printf '%s' "$RESP" | jq -r '[
+        ([.content[] | select(.type == "thinking" and (.thinking | length) > 0)] | length),
+        (.usage.output_tokens_details.thinking_tokens // "missing"), .usage.output_tokens] | @tsv')"
+    assert_thinking_usage "non-stream $ARM thinking=$THINK" "$BLOCKS" "$THINKING" "$OUTPUT"
+    EVENTS=$(curl -sf -N -m 180 "$BASE/v1/messages" -H "Content-Type: application/json" -d "$(printf '%s' "$BODY" | jq -c '.stream = true')")
+    read -r BLOCKS THINKING OUTPUT <<< "$(printf '%s' "$EVENTS" | jq -Rn -r '[inputs | select(startswith("data: ")) | .[6:] | fromjson] as $ev
+        | ([$ev[] | select(.type == "message_delta")] | last | .usage) as $u
+        | [([$ev[] | select(.type == "content_block_start" and .content_block.type == "thinking")] | length),
+           ($u.output_tokens_details.thinking_tokens // "missing"), $u.output_tokens] | @tsv')"
+    assert_thinking_usage "stream $ARM thinking=$THINK" "$BLOCKS" "$THINKING" "$OUTPUT"
+done
 echo ""
 
 # ── Summary ──

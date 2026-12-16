@@ -21,17 +21,53 @@ import Foundation
 /// * **Right-click** — the same actions, where people look for them.
 enum ModelRowActions {
 
+    /// Which "Use" action a My Models row offers. Downloading or broken folders
+    /// cannot be loaded, so they hide Use (keeping the progress bar and transfer
+    /// controls from being squeezed inside `localActionsWidth`).
+    enum UseKind: Equatable {
+        case chat
+        case decision
+        case media(MediaModality)
+    }
+
+    static func useKind(for model: LocalModel, rows: [ModelInfo]) -> UseKind? {
+        if model.isChatPickable { return .chat }
+        guard model.isUsable else { return nil }
+        if model.isDecisionPack { return .decision }
+        if let modality = MediaModality.of(modelType: model.mediaModelType, path: model.path, rows: rows) {
+            return .media(modality)
+        }
+        return nil
+    }
+
     /// True when the trash is offered right now. A broken folder never needs
     /// unlocking: it is junk, not somebody's model (see `ModelDefect`).
     static func showsTrash(_ model: LocalModel, unlocked: Bool) -> Bool {
-        model.isDeletable || unlocked
+        !model.isDownloading && (model.isDeletable || unlocked)
+    }
+
+    /// True when the row offers Resume: an unfinished download in a folder we write to.
+    static func showsResume(_ model: LocalModel) -> Bool {
+        !model.isDownloading && [.interruptedDownload, .missingShards].contains(model.defect)
+            && [.mlxServe, .custom].contains(model.source)
+    }
+
+    /// The live transfer filling this row's folder, keyed the way the pill
+    /// joins a download to a path (`ChatModelPill.isTransfer`).
+    static func transfer(for model: LocalModel,
+                         in downloads: [String: DownloadManager.DownloadState])
+        -> (repoId: String, state: DownloadManager.DownloadState)? {
+        downloads
+            .filter { $0.value.status == .downloading && ChatModelPill.isTransfer(of: $0.key, for: model.path) }
+            .min { $0.key < $1.key }
+            .map { ($0.key, $0.value) }
     }
 
     /// True when the row shows a lock instead. Mutually exclusive with the
     /// trash — they occupy the same slot, and a row showing both is a row where
     /// one of them is lying.
     static func showsLock(_ model: LocalModel, unlocked: Bool) -> Bool {
-        !showsTrash(model, unlocked: unlocked)
+        !model.isDownloading && !showsTrash(model, unlocked: unlocked)
     }
 
     /// Tooltip for the lock. Names the owning app AND says what clicking does —
@@ -49,33 +85,35 @@ enum ModelRowActions {
         case .osaurus: where_ = "in Osaurus\u{2019}s models folder"
         case .custom: where_ = "in a custom folder you added"
         }
-        return "This model is \(where_). Click to unlock and delete it."
+        return L10n.format("This model is %@. Click to unlock and delete it.", L10n.text(where_))
     }
 
     /// Confirmation text. A foreign row names the PATH, because "Delete org/m?"
     /// does not say which of four tools' copies is about to go.
     static func deleteMessage(_ model: LocalModel) -> String {
+        // Producer-side formats: the row renders this verbatim, so the key has
+        // to be completed here rather than looked up afterwards.
         if let defect = model.defect {
-            return "\(defect.explanation)\n\nDelete \(model.path)?"
+            return L10n.format("%@\n\nDelete %@?", L10n.text(defect.explanation), model.path)
         }
         if model.quantFile != nil {
-            return "Delete \(model.displayLabel)? Other quants of this model stay on disk."
+            return L10n.format("Delete %@? Other quants of this model stay on disk.", model.displayLabel)
         }
         switch model.source {
         case .mlxServe:
-            return "Delete \(model.name)? This will remove all downloaded files."
+            return L10n.format("Delete %@? This will remove all downloaded files.", model.name)
         case .huggingFace:
             // The one tree where deleting damages models we are NOT deleting:
             // snapshots hard-link shared blobs. Allowed — it is the user's disk
             // — but never silently.
-            return """
+            return L10n.format("""
             This is in the Hugging Face cache, where models share downloaded files. \
             Deleting it can break other models that share the same files.
 
-            Delete \(model.path)?
-            """
+            Delete %@?
+            """, model.path)
         default:
-            return "This is in another app\u{2019}s models folder.\n\nDelete \(model.path)?"
+            return L10n.format("This is in another app\u{2019}s models folder.\n\nDelete %@?", model.path)
         }
     }
 
@@ -83,5 +121,23 @@ enum ModelRowActions {
     /// especially those, since opening the folder is how you confirm it is junk.
     static func revealHelp(_ model: LocalModel) -> String {
         model.quantFile != nil ? "Show this quant in Finder" : "Show in Finder"
+    }
+
+    /// Actions offered in the right-click menu of a row whose model may not be
+    /// on this Mac yet (Recommended, Discover, Media): no local-folder items.
+    enum RemoteAction: Hashable {
+        case modelDetails(ModelCardRequest)
+        case openOnHuggingFace(URL)
+        case copyModelId(String)
+    }
+
+    static func remoteActions(for card: ModelCardRequest,
+                              pageURL: (String) -> URL? = ModelCard.pageURL) -> [RemoteAction] {
+        var actions: [RemoteAction] = [.modelDetails(card)]
+        if let url = pageURL(card.repoId) {
+            actions.append(.openOnHuggingFace(url))
+        }
+        actions.append(.copyModelId(card.repoId))
+        return actions
     }
 }

@@ -7,10 +7,17 @@ import AppKit
 /// a way to prove the sandbox path end-to-end from a properly-entitled binary
 /// (VZ needs the virtualization entitlement on the *process*, which the signed
 /// MLXCore binary has but the `xctest` host does not). No effect on normal
-/// launches. `CONTAIN_SMOKE=1` is honored as a legacy alias.
+/// launches. `CONTAIN_SMOKE=1` is honored as a legacy alias. `MLXCore bench`
+/// runs the Benchmarks ladder headless (`BenchmarkCLI`) and exits.
 @main
 struct MLXCoreEntryPoint {
     static func main() {
+        // Before anything localizes a string: a catalog is read per process.
+        AppLanguageOverride.install(
+            preference: UserDefaults.standard.string(forKey: InterfacePrefKey.language),
+            localizations: Bundle.main.localizations)
+        let args = CommandLine.arguments.dropFirst()
+        if args.first == "bench" { BenchmarkCLI.main(Array(args.dropFirst())) }
         let env = ProcessInfo.processInfo.environment
         if env["SANDBOX_SMOKE"] == "1" || env["CONTAIN_SMOKE"] == "1" {
             SandboxSmoke.run()
@@ -91,6 +98,7 @@ struct MLXCoreApp: App {
                 openVideoGen: { appState.showCreate(.video) },
                 openAudioGen: { appState.showCreate(.audio) },
                 openModel3DGen: { appState.showCreate(.model3d) },
+                openTemplates: { appState.showCreate(.templates) },
                 openSettings: { appState.showSettings() },
                 openServerLog: { openAndFocus("serverLog") },
                 openModelSettings: {
@@ -135,6 +143,7 @@ struct MLXCoreApp: App {
                 .environmentObject(appState.videoGen)
                 .environmentObject(appState.audioGen)
                 .environmentObject(appState.musicGen)
+                .environmentObject(appState.soundGen)
                 .environmentObject(appState.model3dGen)
                 // Settings, Tasks and Agents render here as modes too, so their
                 // objects ride this scene (`ChatWorkspace`).
@@ -162,12 +171,15 @@ struct MLXCoreApp: App {
         // (transcript, model browser, media generators) and the two it gained
         // were 960pt-wide windows in their own right.
         .defaultSize(width: 1160, height: 780)
+        // Principal, or an LSUIElement app's scene is an auxiliary window that cannot go full screen.
+        .windowManagerRole(.principal)
 
         Window("Browser", id: "browser") {
             BrowserView()
                 .appAppearance()
         }
         .defaultSize(width: 1024, height: 768)
+        .windowManagerRole(.principal)
 
         // Dedicated terminal-style window for the server's live stderr.
         // The inline log on the tray popover is still there for a glance;
@@ -179,6 +191,7 @@ struct MLXCoreApp: App {
                 .appAppearance()
         }
         .defaultSize(width: 900, height: 560)
+        .windowManagerRole(.principal)
 
         // Benchmarks: run a pinned suite against the loaded model, keep the
         // history locally, and compare against what other people measured.
@@ -191,14 +204,16 @@ struct MLXCoreApp: App {
                 .appAppearance()
         }
         .defaultSize(width: 1040, height: 680)
+        .windowManagerRole(.principal)
 
-        Window("Laya Decisions", id: "layaDecisions") {
-            LayaDecisionsWindow()
+        Window("Decisions", id: "decisions") {
+            DecisionsWindow()
                 .environmentObject(appState)
                 .environmentObject(appState.server)
                 .appAppearance()
         }
         .defaultSize(width: 980, height: 720)
+        .windowManagerRole(.principal)
 
         // Per-model settings for the tray's selected model. A window, not a
         // sheet: the MenuBarExtra popover cannot host one.
@@ -223,6 +238,7 @@ struct MLXCoreApp: App {
             }
         }
         .defaultSize(width: 900, height: 600)
+        .windowManagerRole(.principal)
 
         // Agents (personas): who you're talking to, and the settings that
         // conversation runs under. Configuration only — chatting with an agent
@@ -236,13 +252,20 @@ struct MLXCoreApp: App {
                 .appAppearance()
         }
         .defaultSize(width: 900, height: 640)
+        .windowManagerRole(.principal)
 
         .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button { QuitCommand.perform() } label: { Text("Quit MLX-Serve")
+                    .font(.app(.body)) }
+                    .keyboardShortcut("q", modifiers: [.command])
+            }
             CommandGroup(replacing: .newItem) {
-                    Button("New Chat") {
+                    Button {
                         openAndFocus("chat")
                         _ = appState.newChatSession()
-                    }
+                    } label: { Text("New Chat")
+                        .font(.app(.body)) }
                     .keyboardShortcut("n", modifiers: [.command])
 
                     // ⌘⌫, Finder's own "move to trash". A MENU command rather
@@ -254,53 +277,63 @@ struct MLXCoreApp: App {
                     DeleteChatCommand(appState: appState)
                 }
             CommandMenu("Agent") {
-                Button("Agents…") { openAndFocus("agents") }
+                Button { openAndFocus("agents") } label: { Text("Agents…")
+                    .font(.app(.body)) }
                     .keyboardShortcut("a", modifiers: [.command, .shift])
 
-                Button("Browser") { openAndFocus("browser") }
+                Button { openAndFocus("browser") } label: { Text("Browser")
+                    .font(.app(.body)) }
                     .keyboardShortcut("b", modifiers: [.command, .shift])
 
                 // The tray button is disabled until the server is running;
                 // this stays reachable so the History and Community panes can
                 // be opened without a live server.
-                Button("Benchmarks…") { openAndFocus("benchmarks") }
+                Button { openAndFocus("benchmarks") } label: { Text("Benchmarks…")
+                    .font(.app(.body)) }
                     .keyboardShortcut("k", modifiers: [.command, .shift])
 
-                Button("Settings…") { appState.showSettings() }
+                Button { appState.showSettings() } label: { Text("Settings…")
+                    .font(.app(.body)) }
                     .keyboardShortcut(",", modifiers: [.command])
 
-                Button("Edit System Prompt") {
+                Button {
                     AgentPrompt.openSystemPromptInEditor()
-                }
+                } label: { Text("Edit System Prompt")
+                    .font(.app(.body)) }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
 
-                // Pull in the latest built-in default when ours has moved ahead of
-                // the on-disk copy. Backs up the user's current prompt first.
-                Button("Update System Prompt to Latest…") {
+                // Pull in the latest built-in prompt and skills when ours have moved
+                // ahead of the on-disk copies. Backs up the user's edits first.
+                // Always enabled: this scene observes nothing, so a disabled
+                // check would go stale; the flow says when nothing is outdated.
+                Button {
                     AgentPrompt.runSystemPromptUpdateFlow()
-                }
-                .disabled(!AgentPrompt.isSystemPromptOutdated())
+                } label: { Text("Update System Prompt and Skills to Latest…")
+                    .font(.app(.body)) }
 
-                Button("Open Memory File") {
+                Button {
                     let path = NSString(string: "~/.mlx-serve/memory.md").expandingTildeInPath
                     if !FileManager.default.fileExists(atPath: path) {
                         try? "".write(toFile: path, atomically: true, encoding: .utf8)
                     }
                     NSWorkspace.shared.open(URL(fileURLWithPath: path))
-                }
+                } label: { Text("Open Memory File")
+                    .font(.app(.body)) }
 
-                Button("Open Skills Folder") {
+                Button {
                     // Accessing the shared manager seeds the example skill on
                     // first run; the create is a no-op if it already exists.
                     let path = AgentPrompt.skillManager.skillsDirectory
                     try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
                     NSWorkspace.shared.open(URL(fileURLWithPath: path))
-                }
+                } label: { Text("Open Skills Folder")
+                    .font(.app(.body)) }
 
-                Button("Open MLX Serve Folder") {
+                Button {
                     let path = NSString(string: "~/.mlx-serve").expandingTildeInPath
                     NSWorkspace.shared.open(URL(fileURLWithPath: path))
-                }
+                } label: { Text("Open MLX Serve Folder")
+                    .font(.app(.body)) }
             }
 
             // Menu-bar twin of the chat's empty-state discovery chips
@@ -340,13 +373,16 @@ struct MLXCoreApp: App {
                 // pill offers. A menu key equivalent so it works from every
                 // window, and it goes through AppState's door — which raises
                 // the picker AND brings the chat window forward.
-                Button("Switch Model…") { appState.showModelPalette() }
+                Button { appState.showModelPalette() } label: { Text("Switch Model…")
+                    .font(.app(.body)) }
                     .keyboardShortcut("l", modifiers: [.command])
 
-                Button("Browse Models…") { appState.showModels() }
+                Button { appState.showModels() } label: { Text("Browse Models…")
+                    .font(.app(.body)) }
                     .keyboardShortcut("m", modifiers: [.command, .shift])
 
-                Button("Scheduled Tasks…") { appState.showTasks() }
+                Button { appState.showTasks() } label: { Text("Scheduled Tasks…")
+                    .font(.app(.body)) }
                     .keyboardShortcut("t", modifiers: [.command, .shift])
 
                 Divider()
@@ -356,7 +392,8 @@ struct MLXCoreApp: App {
                 // one door, `AppState.showCreate`.
                 ForEach(ChatEmptyState.mediaItems) { item in
                     if case .create(let experiment) = item.action {
-                        Button("\(item.title)…") { appState.showCreate(experiment) }
+                        Button { appState.showCreate(experiment) } label: { Text(verbatim: "\(L10n.text(item.title))…")
+                            .font(.app(.body)) }
                     }
                 }
 
@@ -365,21 +402,23 @@ struct MLXCoreApp: App {
                 // DMG builds only — the MAS build can't detect or launch
                 // other apps' CLIs (same gate as the tray's Code button).
                 if BuildFeatures.current.cliLauncher {
-                    Button("Launch Claude Code…") {
+                    Button {
                         launchClaudeCodeWithPicker(
                             baseURL: appState.server.baseURL,
-                            serverContextLength: appState.server.chatModelInfo?.contextLength)
-                    }
+                            serverBudget: appState.server.chatModelInfo?.agentBudget)
+                    } label: { Text("Launch Claude Code…")
+                        .font(.app(.body)) }
                 }
 
                 // No .keyboardShortcut here: ⌃Space is registered as a GLOBAL
                 // Carbon hotkey (QuickLauncherController); a menu key
                 // equivalent on the same combo would race it while the app is
                 // frontmost, so the combo rides the title instead.
-                Button("Quick Launcher (\(QuickLauncherHotKey.display))") {
+                Button {
                     if !appState.quickLauncherEnabled { appState.quickLauncherEnabled = true }
                     appState.quickLauncher.show()
-                }
+                } label: { Text("Quick Launcher (\(QuickLauncherHotKey.display))")
+                    .font(.app(.body)) }
             }
         }
     }
@@ -395,10 +434,12 @@ private struct MenuBarLabel: View {
     @ObservedObject var server: ServerManager
     @ObservedObject var voice: VoiceModeController
     @ObservedObject var browser: BrowserManager
+    /// A transcript can start by itself (camera on), so the icon says when one is recording.
+    @ObservedObject var transcript = TrayTranscript.shared
     let open: (String) -> Void
 
     var body: some View {
-        Image(nsImage: voice.isActive ? activeIcon : MLXCoreApp.menuBarIcon(for: server.status))
+        Image(nsImage: voice.isActive || transcript.isRecording ? activeIcon : MLXCoreApp.menuBarIcon(for: server.status))
             // A tapped task notification: the Tasks pane is part of the chat
             // window, so this brings that window up on it and TaskListPane
             // consumes the id in .onAppear/.onChange.
@@ -409,6 +450,11 @@ private struct MenuBarLabel: View {
             // reach SwiftUI's openWindow itself.
             .onChange(of: appState.pendingChatOpenTick) { _, _ in
                 open("chat")
+            }
+            // The launch plan can bump the tick before this label mounts (a fast
+            // library scan), and onChange never sees a change from before it.
+            .onAppear {
+                if appState.pendingChatOpenTick > 0 { open("chat") }
             }
             // browse{show} bumps this on the manager and the scene opens the window.
             .onChange(of: browser.showRequestTick) { _, _ in
@@ -445,6 +491,7 @@ private struct ModelSettingsWindowRoot: View {
             ModelSettingsSheet(request: request)
                 .environmentObject(appState)
                 .environmentObject(appState.server)
+                .environmentObject(appState.downloads)
                 .appAppearance()
         }
     }
@@ -454,7 +501,8 @@ private struct DeleteChatCommand: View {
     @ObservedObject var appState: AppState
 
     var body: some View {
-        Button("Delete Chat") { appState.requestChatDeletionFromMenu() }
+        Button { appState.requestChatDeletionFromMenu() } label: { Text("Delete Chat")
+            .font(.app(.body)) }
             .keyboardShortcut(.delete, modifiers: [.command])
             .disabled(appState.chatDeletionTarget == nil)
     }

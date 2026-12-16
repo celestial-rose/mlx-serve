@@ -22,7 +22,8 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
     private static let approveAction = "APPROVE"
     private static let denyAction = "DENY"
 
-    private var available: Bool { Bundle.main.bundleIdentifier != nil }
+    /// The notification center traps outside an app bundle (the xctest host has an id).
+    private var available: Bool { Bundle.main.bundleURL.pathExtension == "app" }
 
     func requestAuthorization() {
         guard available else { return }
@@ -30,9 +31,11 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
         center.delegate = self
         center.setNotificationCategories([
             UNNotificationCategory(identifier: Self.approvalCategory, actions: [
-                UNNotificationAction(identifier: Self.approveAction, title: "Approve",
+                UNNotificationAction(identifier: Self.approveAction,
+                                     title: L10n.text("Approve"),
                                      options: [.authenticationRequired]),
-                UNNotificationAction(identifier: Self.denyAction, title: "Deny",
+                UNNotificationAction(identifier: Self.denyAction,
+                                     title: L10n.text("Deny"),
                                      options: [.destructive]),
             ], intentIdentifiers: [], options: []),
             UNNotificationCategory(identifier: Self.completedCategory, actions: [],
@@ -46,22 +49,46 @@ final class TaskNotifier: NSObject, UNUserNotificationCenterDelegate {
     // MARK: - Posting
 
     func notifyCompleted(task: ScheduledTask, run: TaskRun) {
-        post(title: "✓ \(task.title)",
-             body: run.summary ?? "Task completed.",
+        post(title: L10n.format("✓ %@", task.title),
+             body: run.summary ?? L10n.text("Task completed."),
              category: Self.completedCategory, task: task, run: run)
     }
 
     func notifyFailed(task: ScheduledTask, run: TaskRun) {
-        post(title: "⚠ \(task.title) failed",
-             body: run.summary ?? "The task run failed.",
+        post(title: L10n.format("⚠ %@ failed", task.title),
+             body: run.summary ?? L10n.text("The task run failed."),
              category: Self.failedCategory, task: task, run: run)
     }
 
     func notifyNeedsApproval(task: ScheduledTask, run: TaskRun) {
-        let tool = run.pendingApproval?.toolName ?? "a tool"
-        post(title: "\(task.title) needs approval",
-             body: "Wants to run “\(tool)”. \(run.pendingApproval?.reason ?? "")",
+        let tool = run.pendingApproval?.toolName ?? L10n.text("a tool")
+        // The joining period and the reason slot live INSIDE the key: a
+        // sentence terminated outside the catalog keeps an ASCII full stop no
+        // translator can change (`想要运行“ls”. …` beside the full-width 。 the
+        // rest of the Chinese copy uses).
+        let reason = run.pendingApproval?.reason ?? ""
+        post(title: L10n.format("%@ needs approval", task.title),
+             body: L10n.format("Wants to run “%@”. %@", tool, reason),
              category: Self.approvalCategory, task: task, run: run)
+    }
+
+    /// A model that took a while to load is ready (`LoadProgress.notifiesReady`).
+    func notifyModelReady(name: String) {
+        postPlain(title: L10n.format("%@ is ready", name), body: L10n.text("The model finished loading."))
+    }
+
+    /// The server exited on its own and is being restarted (`ServerOptions.restartOnCrash`): once per streak.
+    func notifyServerRestarting(reason: String) {
+        postPlain(title: L10n.text("mlx-serve exited unexpectedly"), body: L10n.format("Restarting it: %@", reason))
+    }
+
+    private func postPlain(title: String, body: String) {
+        guard available else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = String(body.prefix(240))
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
     }
 
     private func post(title: String, body: String, category: String, task: ScheduledTask, run: TaskRun) {

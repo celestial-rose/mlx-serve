@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 
 /// 3D generation window — single photo → textured mesh, run natively by the
 /// embedded mlx-serve server (Hunyuan3D 2.1 shape stage). Same shell as
-/// ImageGen/VideoGen/AudioGen: a model picker, a photo chip, an Advanced
+/// ImageGen/VideoGen/AudioGen: a model picker, a photo well, an Advanced
 /// disclosure (steps / guidance / mesh resolution), and a SceneKit preview of
 /// the result with a turntable "Animate" toggle.
 struct Model3DGenView: View {
@@ -20,7 +20,7 @@ struct Model3DGenView: View {
     @EnvironmentObject var appState: AppState
 
     @State private var photoURL: URL? = nil
-    @State private var model: Model3DModelPreset = .hunyuan3d21_8bit
+    @State private var model: Model3DModelPreset = .recommended
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
     @State private var steps: Int = 30
@@ -29,6 +29,14 @@ struct Model3DGenView: View {
     @State private var keepResident: Bool = false
     @State private var turntable: Bool = true
     @State private var texture: Bool = false
+    @State private var trellisResolution: Int = 1024
+    @State private var splatSteps: Int = 50
+    @State private var splatGuidance: Double = 3.0
+    @State private var splatGaussians: Int = 262_144
+    @State private var splatPhoto: Model3DPhotoKind = .render
+    @State private var decimationTarget: Int = 300_000
+    @State private var textureSize: Int = 2048
+    @State private var finish: Model3DFinish = .model
     @State private var showAdvanced: Bool = false
 
     @State private var showRAMWarning: Bool = false
@@ -56,25 +64,27 @@ struct Model3DGenView: View {
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
         }
-        .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: steps) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: guidance) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: resolution) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: keepResident) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: turntable) { _, _ in guard !hydrating else { return }; persist() }
-        .onChange(of: texture) { _, _ in guard !hydrating else { return }; persist() }
+        // ONE observation of the whole blob (the Music pane's mechanism):
+        // anything in `stickySnapshot` is sticky by construction.
+        .onChange(of: stickySnapshot) { _, _ in guard !hydrating else { return }; persist() }
     }
 
     private var readyView: some View {
         HSplitView {
             ScrollView {
+                // The model decides whether the weights are on this Mac at
+                // all, so it is read before the photo it acts on.
                 VStack(alignment: .leading, spacing: 14) {
-                    photoSection
                     modelSection
-                    if showAdvanced { advancedSection } else { advancedToggle }
-                    actionRow
+                    photoSection
+                    advancedSection
+                    // Generate stands apart from the settings it acts on.
+                    actionRow.padding(.top, 14)
                 }
+                // Full-width, leading-aligned frame OUTSIDE the padding — see
+                // AudioGenView.
                 .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(minWidth: 340, idealWidth: 380)
 
@@ -88,59 +98,50 @@ struct Model3DGenView: View {
             .frame(minWidth: 280)
         }
         .alert("Model exceeds your Mac's RAM", isPresented: $showRAMWarning) {
-            Button("Cancel", role: .cancel) { pendingRequest = nil }
-            Button("Generate Anyway", role: .destructive) {
+            Button(role: .cancel) { pendingRequest = nil } label: { Text("Cancel")
+                .font(.app(.body)) }
+            Button(role: .destructive) {
                 if let req = pendingRequest { service.generate(req, server: server) }
                 pendingRequest = nil
-            }
+            } label: { Text("Generate Anyway")
+                .font(.app(.body)) }
         } message: {
-            Text(L10n.text(ramWarningMessage))
+            Text(L10n.text(ramWarningMessage)).font(.app(.body))
         }
     }
 
     // MARK: - Sections
 
-    private var photoSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Photo").font(.subheadline.weight(.semibold))
-            if let url = photoURL {
-                HStack(spacing: 8) {
-                    if let img = NSImage(contentsOf: url) {
-                        Image(nsImage: img)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 40, height: 40)
-                            .clipShape(RoundedRectangle(cornerRadius: 4))
-                    }
-                    Text(url.lastPathComponent)
-                        .font(.caption).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button { photoURL = nil } label: {
-                        Image(systemName: "xmark.circle.fill")
-                    }
-                    .buttonStyle(.borderless).foregroundStyle(.secondary).help("Remove photo")
-                }
-                .padding(6)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
-            } else {
-                MediaDropWell(title: "Choose photo…",
-                              systemImage: "photo.badge.plus",
-                              isTargeted: isDropTargeted) { choosePhoto() }
-                Text("A single, well-lit photo of one object works best. The subject is auto-cut from its background.")
-                    .font(.caption2).foregroundStyle(.secondary)
+    /// Best-per-capability up front, everything else behind "Other Models", and
+    /// the Download button ON the model — see `MediaModelChooser`. The transfer
+    /// bar (or the conversion hint for weights with no download) and residency
+    /// belong to the model, not to the output, so they sit with it rather than
+    /// beside Generate.
+    private var modelSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            modelChooser
+            if lanModel == nil && !downloads.bundleReady(model.bundle) {
+                if model.isLocalOnly { convertHint } else { BundleDownloadBar(bundle: model.bundle, showsStartButton: false) }
             }
-        }
-        // One photo slot, so a drop replaces what's there — see
-        // `MediaDropTarget`. The target covers the whole section, which once a
-        // photo is set is the thumbnail row you'd aim a replacement at.
-        .mediaDrop(.image, isTargeted: $isDropTargeted) { urls in
-            if let url = urls.first { photoURL = url }
         }
     }
 
-    /// Best-per-capability up front, everything else behind "Other Models", and
-    /// the Download button ON the model — see `MediaModelChooser`.
-    private var modelSection: some View {
+    /// Residency rides the switcher's row: it is a property of the model, and
+    /// the only thing about it the pane still has to say once it is picked.
+    private var keepResidentToggle: AnyView {
+        AnyView(
+            Toggle(isOn: $keepResident) {
+                Text("Keep model loaded after generating")
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+                .font(.app(.caption))
+                .controlSize(.small)
+                .help("On: the model stays resident so the next generation is instant. Off (default): it's unloaded to free GPU memory.")
+        )
+    }
+
+    private var modelChooser: some View {
         MediaModelChooser.pane(
             all: Model3DModelPreset.all,
             onThisMac: CustomMediaModels.meshPresets(from: server.allModels),
@@ -153,77 +154,190 @@ struct Model3DGenView: View {
             bundleOf: { $0.bundle },
             downloads: downloads,
             onDownloadFinished: { appState.refreshModels() },
-            persist: persist)
-        .onChange(of: model) { _, _ in guard !hydrating else { return }; persist() }
+            persist: persist,
+            accessory: keepResidentToggle)
     }
 
-    private var advancedToggle: some View {
-        Button {
-            withAnimation { showAdvanced = true }
-        } label: {
-            Label("Advanced options", systemImage: "chevron.right").font(.caption)
+    private var photoSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Photo").font(.app(.headline).weight(.semibold))
+            if let url = photoURL {
+                // Same surface and same floor height as the empty well.
+                MediaDropWellFilled(isTargeted: isDropTargeted) {
+                    HStack(spacing: 8) {
+                        MediaImageView(url: url, maxPixel: 192)
+                            .frame(width: 64, height: 48)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                        Text(url.lastPathComponent)
+                            .font(.app(.caption)).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Button { photoURL = nil } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary).help("Remove photo")
+                    }
+                }
+            } else {
+                MediaDropWell(title: "Choose photo…",
+                              systemImage: "photo.badge.plus",
+                              isTargeted: isDropTargeted) { choosePhoto() }
+                // The well says how to add a photo; what is left to say is
+                // which photo works.
+                fieldNote(model.family.sendsRawPhoto
+                     ? "One object, any background: the model cuts the subject out itself. A cutout with a transparent background is used as is."
+                     : model.family.cutoutKeepsAlpha
+                     ? "A single, well-lit photo of one object works best. A cutout with a transparent background is used as is; otherwise the subject is auto-cut."
+                     : "A single, well-lit photo of one object works best. The subject is auto-cut from its background.")
+            }
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
+        // One photo slot, so a drop replaces what's there — see
+        // `MediaDropTarget`. The target covers the whole section, which once a
+        // photo is set is the filled well you'd aim a replacement at.
+        .mediaDrop(.image, isTargeted: $isDropTargeted) { urls in
+            if let url = urls.first { photoURL = url }
+        }
     }
 
     private var advancedSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Advanced").font(.caption.weight(.semibold))
-                Spacer()
-                Button { withAnimation { showAdvanced = false } } label: { Image(systemName: "chevron.down") }
-                    .buttonStyle(.plain).foregroundStyle(.secondary)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Steps (\(steps))").font(.caption)
-                Slider(value: Binding(get: { Double(steps) }, set: { steps = Int($0) }), in: 10...50, step: 1)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Guidance (\(String(format: "%.1f", guidance)))").font(.caption)
-                Slider(value: $guidance, in: 1...10, step: 0.5)
-            }
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Mesh resolution").font(.caption)
-                Picker("", selection: $resolution) {
-                    Text("128 (fast)").tag(128)
-                    Text("256 (balanced)").tag(256)
-                    Text("384 (fine)").tag(384)
+            FoldingSectionHeader(title: "Advanced options", isExpanded: $showAdvanced)
+            if showAdvanced {
+                switch model.family {
+                case .hunyuan3d: hunyuanControls
+                case .trellis2, .pixal3d: cascadeControls
+                case .idol: splatControls
                 }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                Text("Higher = finer mesh, more memory and time.").font(.caption2).foregroundStyle(.secondary)
             }
-            Toggle("Texture (PBR)", isOn: $texture)
-                .font(.caption)
-                .help("After the shape stage, paint a full PBR texture (albedo + metallic-roughness) onto the mesh from the same photo. Needs the converted paint weights (~4.6 GB).")
-            Toggle("Keep model loaded after generating", isOn: $keepResident)
-                .font(.caption)
-                .help("On: the model stays resident so the next generation is instant. Off (default): it's unloaded to free GPU memory.")
         }
     }
 
-    private var actionRow: some View {
-        VStack(spacing: 8) {
-            if lanModel == nil && !downloads.bundleReady(model.bundle) {
-                // Local-only models have no HF download yet — steer the user to
-                // the on-device conversion instead of a Download button.
-                if model.isLocalOnly { convertHint } else { BundleDownloadBar(bundle: model.bundle, showsStartButton: false) }
+    @ViewBuilder private var hunyuanControls: some View {
+        intSliderRow("Steps", value: $steps, range: 10...50,
+                     note: "More steps refine the shape further and take longer.")
+        sliderRow("Guidance", value: $guidance, range: 1...10, step: 0.5,
+                  note: "How strongly the shape is pushed toward your photo. Higher follows it more closely.")
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Mesh resolution").font(.app(.rowTitle))
+            Picker("", selection: $resolution) {
+                Text("128 (fast)").tag(128)
+                Text("256 (balanced)").tag(256)
+                Text("384 (fine)").tag(384)
             }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            fieldNote("Higher = finer mesh, more memory and time.")
+        }
+        Toggle("Texture (PBR)", isOn: $texture)
+            .font(.app(.caption))
+            .help("After the shape stage, paint a full PBR texture (albedo + metallic-roughness) onto the mesh from the same photo. Needs the converted paint weights (~4.6 GB).")
+    }
+
+    /// TRELLIS.2 and Pixal3D texture every model and run their published recipe, so they have no steps, guidance or paint toggle.
+    @ViewBuilder private var cascadeControls: some View {
+        segmentedRow("Resolution", selection: $trellisResolution,
+                     options: [(1024, "1024"), (1536, "1536")],
+                     note: "1536 gives a finer mesh and needs about 35 GB of memory.")
+        segmentedRow("Faces", selection: $decimationTarget,
+                     options: Model3DGenSettings.faceOptions.map { ($0, $0 >= 1_000_000 ? "\($0 / 1_000_000)M" : "\($0 / 1000)k") },
+                     note: "More faces keep more detail. At 1M faces and above the file passes 60 MB.")
+        segmentedRow("Texture size", selection: $textureSize,
+                     options: [(1024, "1024"), (2048, "2048"), (4096, "4096")],
+                     note: "The size of the picture painted onto the surface. Larger keeps finer surface detail and uses more memory.")
+        segmentedRow("Finish", selection: $finish,
+                     options: Model3DFinish.allCases.map { ($0, L10n.text($0.title)) },
+                     note: "The model decides what is shiny; a finish scales it. A glossier finish shows every bump in the surface.")
+    }
+
+    /// Idol draws a Gaussian splat in one published recipe: steps and guidance trade speed for detail and
+    /// fidelity to the photo, the count sets how many Gaussians the model places.
+    @ViewBuilder private var splatControls: some View {
+        segmentedRow("Picture", selection: $splatPhoto,
+                     options: Model3DPhotoKind.allCases.map { ($0, L10n.text($0.title)) },
+                     note: "How tightly Idol frames the object once it is cut out. Render fills the frame (renders and generated images); Photo leaves a margin around the object (real photographs).")
+        intSliderRow("Steps", value: $splatSteps, range: 10...100,
+                     note: "How many refinement passes Idol makes. Time grows with the count; 50 is the published setting, and fewer steps finish sooner but refine the result less.")
+        sliderRow("Guidance", value: $splatGuidance, range: 0...10, step: 0.5,
+                  note: "How strongly Idol is pushed toward your picture. Higher follows it more closely. 0 turns guidance off and makes each step about twice as fast.")
+        segmentedRow("Gaussians", selection: $splatGaussians,
+                     options: Model3DGenSettings.gaussianOptions.map { ($0, $0 >= 1_000_000 ? "1M" : "\($0 / 1024)k") },
+                     note: "The object is a cloud of Gaussians, small coloured 3D blobs. More keep finer detail and make a larger file (about 60 bytes each).")
+    }
+
+    /// The line of help under a control.
+    private func fieldNote(_ text: String) -> some View {
+        Text(L10n.text(text)).font(.app(.caption2)).foregroundStyle(.secondary)
+    }
+
+    private func segmentedRow<T: Hashable>(_ label: String, selection: Binding<T>, options: [(T, String)], note: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(L10n.text(label)).font(.app(.rowTitle))
+            Picker("", selection: selection) {
+                ForEach(options, id: \.0) { Text($0.1).tag($0.0) }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            fieldNote(note)
+        }
+    }
+
+    /// Labeled slider for a `Double` setting, the value read out on the right.
+    private func sliderRow(_ label: String, value: Binding<Double>, range: ClosedRange<Double>,
+                           step: Double, note: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
             HStack {
-                if service.isRunning {
-                    Button(role: .destructive) { service.cancel() } label: {
-                        Label("Cancel", systemImage: "stop.circle").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                } else {
-                    Button { tryGenerate() } label: {
-                        Label("Generate", systemImage: "cube.transparent").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut(.return, modifiers: [.command])
-                    .disabled(photoURL == nil || (lanModel == nil && !downloads.bundleReady(model.bundle)))
+                Text(L10n.text(label)).font(.app(.rowTitle))
+                Spacer()
+                Text(String(format: "%.1f", value.wrappedValue))
+                    .font(.app(.caption).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: step)
+                .padding(.top, Self.steppedSliderTrackDrop).font(.app(.body))
+            fieldNote(note)
+        }
+    }
+
+    /// Labeled slider for an `Int` setting (bridges to a `Double` slider).
+    private func intSliderRow(_ label: String, value: Binding<Int>, range: ClosedRange<Int>, note: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(L10n.text(label)).font(.app(.rowTitle))
+                Spacer()
+                Text("\(value.wrappedValue)")
+                    .font(.app(.caption).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Slider(
+                value: Binding(
+                    get: { Double(value.wrappedValue) },
+                    set: { value.wrappedValue = Int($0.rounded()) }
+                ),
+                in: Double(range.lowerBound)...Double(range.upperBound),
+                step: 1
+            )
+            .padding(.top, Self.steppedSliderTrackDrop).font(.app(.body))
+            fieldNote(note)
+        }
+    }
+
+    /// A stepped slider reserves a tick row under its track, so the track sits
+    /// glued to the caption above; 3pt, the Video pane's value.
+    private static let steppedSliderTrackDrop: CGFloat = 3
+
+    private var actionRow: some View {
+        HStack {
+            if service.isRunning {
+                Button(role: .destructive) { service.cancel() } label: {
+                    Label("Cancel", systemImage: "stop.circle").font(.app(.body)).frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.bordered)
+            } else {
+                Button { tryGenerate() } label: {
+                    Label("Generate", systemImage: "cube.transparent").font(.app(.body)).frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.return, modifiers: [.command])
+                .disabled(photoURL == nil || (lanModel == nil && !downloads.bundleReady(model.bundle)))
             }
         }
     }
@@ -231,9 +345,9 @@ struct Model3DGenView: View {
     private var convertHint: some View {
         VStack(alignment: .leading, spacing: 5) {
             Label("Weights not found", systemImage: "wrench.and.screwdriver")
-                .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                .font(.app(.caption).weight(.semibold)).foregroundStyle(.secondary)
             Text("Hunyuan3D 2.1 has no download yet — convert the weights on-device with tests/convert_hunyuan3d_weights.py (see the repo README). They install to ~/.mlx-serve/models/local/.")
-                .font(.caption2).foregroundStyle(.secondary)
+                .font(.app(.caption2)).foregroundStyle(.secondary)
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.08)))
@@ -246,22 +360,24 @@ struct Model3DGenView: View {
                 switch service.phase {
                 case .idle:
                     ContentUnavailableView("No 3D model yet", systemImage: "cube.transparent",
-                                           description: Text("Choose a photo and press Generate."))
+                                           description: Text("Choose a photo and press Generate.").font(.app(.body)))
                 case .running(let step, let total, let message):
                     VStack(spacing: 12) {
+                        LoadingModelsRow()
                         ProgressView(value: Double(step), total: max(1, Double(total)))
                             .progressViewStyle(.linear).frame(width: 240)
-                        Text(message).font(.footnote).foregroundStyle(.secondary)
+                        Text(message).font(.app(.footnote)).foregroundStyle(.secondary)
                     }
                 case .completed(let path):
                     completedPreview(path: path)
                 case .failed(let msg):
                     ContentUnavailableView {
-                        Label("Failed", systemImage: "exclamationmark.triangle")
+                        Label("Failed", systemImage: "exclamationmark.triangle").font(.app(.body))
                     } description: {
                         Text(msg)
                     } actions: {
-                        Button("Show log") { showLogWindow() }
+                        Button { showLogWindow() } label: { Text("Show log")
+                            .font(.app(.body)) }
                     }
                 }
             }
@@ -276,12 +392,16 @@ struct Model3DGenView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             HStack(spacing: 10) {
                 Toggle("Animate", isOn: $turntable)
-                    .toggleStyle(.switch).font(.caption)
+                    .toggleStyle(.switch).font(.app(.caption))
                     .help("Idle motion: the model turns on a turntable with a gentle breathing pulse.")
                 Spacer()
                 Text(URL(fileURLWithPath: path).lastPathComponent)
-                    .font(.caption).foregroundStyle(.secondary)
+                    .font(.app(.caption)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
+                if model.family == .idol {
+                    Button { exportPLY(path) } label: { Image(systemName: "square.and.arrow.up") }
+                        .buttonStyle(.borderless).help("Save as .ply, the format splat viewers open")
+                }
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                 } label: { Image(systemName: "folder") }
@@ -291,11 +411,22 @@ struct Model3DGenView: View {
         .padding(16)
     }
 
+    /// Save the splat GLB at `path` as a standard `.ply` (read and converted only now, on the click).
+    private func exportPLY(_ path: String) {
+        guard let glb = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe),
+              let ply = SplatPLYExport.ply(fromGLB: glb) else { return }
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent + ".ply"
+        panel.allowedContentTypes = [.init(filenameExtension: "ply") ?? .data]
+        guard AppActivation.runModal(panel) == .OK, let url = panel.url else { return }
+        try? ply.write(to: url)
+    }
+
     private var outputFolderLink: some View {
         Button {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: MediaStorage.models3dRoot)])
         } label: {
-            Label("Open output folder in Finder", systemImage: "folder").font(.caption)
+            Label("Open output folder in Finder", systemImage: "folder").font(.app(.caption))
         }
         .buttonStyle(.borderless)
         .foregroundStyle(.secondary)
@@ -352,9 +483,22 @@ struct Model3DGenView: View {
         keepResident = s.keepResident
         turntable = s.turntable
         texture = s.texture
+        trellisResolution = s.trellisResolution
+        decimationTarget = s.decimationTarget
+        textureSize = s.textureSize
+        finish = s.finish
+        splatSteps = s.splatSteps
+        splatGuidance = s.splatGuidance
+        splatGaussians = s.splatGaussians
+        splatPhoto = s.splatPhoto
+        showAdvanced = s.showAdvanced
+        // A photo that has gone since is dropped, as the other panes do.
+        photoURL = s.photoPath.flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
     }
 
-    private func persist() {
+    /// Everything the pane persists, as one value: the body's single
+    /// `onChange` watches this rather than each field.
+    private var stickySnapshot: Model3DGenSettings {
         var s = Model3DGenSettings()
         s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
         s.steps = steps
@@ -363,8 +507,20 @@ struct Model3DGenView: View {
         s.keepResident = keepResident
         s.turntable = turntable
         s.texture = texture
-        s.save()
+        s.trellisResolution = trellisResolution
+        s.decimationTarget = decimationTarget
+        s.textureSize = textureSize
+        s.finish = finish
+        s.splatSteps = splatSteps
+        s.splatGuidance = splatGuidance
+        s.splatGaussians = splatGaussians
+        s.splatPhoto = splatPhoto
+        s.photoPath = photoURL?.path
+        s.showAdvanced = showAdvanced
+        return s
     }
+
+    private func persist() { stickySnapshot.save() }
 
     // MARK: - Generate
 
@@ -378,11 +534,19 @@ struct Model3DGenView: View {
             octreeResolution: resolution,
             keepResident: keepResident,
             lanModelId: lanModel,
-            texture: texture
+            texture: texture,
+            trellisResolution: trellisResolution,
+            decimationTarget: decimationTarget,
+            textureSize: textureSize,
+            finish: finish,
+            splatSteps: splatSteps,
+            splatGuidance: splatGuidance,
+            splatGaussians: splatGaussians,
+            splatPhoto: splatPhoto
         )
         persist()
         let total = RAMChecker.totalGB
-        let needed = model.approxRAMGB
+        let needed = model.approxRAMGB(trellisResolution: trellisResolution)
         if total < needed {
             ramWarningMessage = "This model needs about \(needed) GB of RAM, but your Mac has \(total) GB total. It may run very slowly or fail. Continue?"
             pendingRequest = req
@@ -421,7 +585,7 @@ private struct Model3DHistoryThumb: View {
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 } else {
                     Image(systemName: "cube.transparent")
-                        .font(.title3)
+                        .font(.app(.title3))
                         .foregroundStyle(.secondary)
                 }
             }
@@ -435,8 +599,9 @@ private struct Model3DHistoryThumb: View {
         .help((path as NSString).lastPathComponent)
         .task(id: path) {
             let thumb = Model3DGenService.thumbnailPath(for: path)
-            if let img = NSImage(contentsOfFile: thumb) {
-                image = img
+            let url = URL(fileURLWithPath: thumb)
+            if let img = await MediaImage.load(url: url, maxPixel: 160) {
+                if !Task.isCancelled { image = img }
                 return
             }
             // Lazy render off the main actor, then re-check.
@@ -444,7 +609,8 @@ private struct Model3DHistoryThumb: View {
                 Model3DThumbnailer.ensure(glbPath: path)
                 return FileManager.default.fileExists(atPath: thumb)
             }.value
-            if rendered { image = NSImage(contentsOfFile: thumb) }
+            if rendered, let img = await MediaImage.load(url: url, maxPixel: 160),
+               !Task.isCancelled { image = img }
         }
     }
 }
@@ -564,7 +730,15 @@ enum GLBMeshLoader {
         for mesh in meshes {
             guard let prims = mesh["primitives"] as? [[String: Any]] else { continue }
             for prim in prims {
-                // mode 4 (TRIANGLES) is the only mode the writer emits; default is 4.
+                // mode 0 (POINTS) is Idol's Gaussian splat (`KHR_gaussian_splatting`), drawn as a coloured
+                // point cloud; mode 4 (TRIANGLES, the default) is every mesh the writers emit.
+                if (prim["mode"] as? Int) == 0 {
+                    if let node = buildPoints(prim: prim, accessors: accessors, views: views, raw: raw, bin: bin) {
+                        scene.rootNode.addChildNode(node)
+                        built = true
+                    }
+                    continue
+                }
                 guard (prim["mode"] as? Int ?? 4) == 4,
                       let attrs = prim["attributes"] as? [String: Any],
                       let posIdx = attrs["POSITION"] as? Int,
@@ -602,9 +776,146 @@ enum GLBMeshLoader {
         return built ? scene : nil
     }
 
+    /// A POINTS primitive as a node of screen-sized, vertex-coloured points. `COLOR_0` (normalized bytes or floats)
+    /// carries the splat's colour and opacity; points that are nearly transparent are left out, and the rest
+    /// drawn opaque.
+    static func buildPoints(prim: [String: Any], accessors: [[String: Any]], views: [[String: Any]],
+                            raw: UnsafeRawBufferPointer, bin: Range<Int>) -> SCNNode? {
+        guard let attrs = prim["attributes"] as? [String: Any],
+              let posIdx = attrs["POSITION"] as? Int,
+              let positions = readVec3(accessors, views, raw, bin, posIdx), !positions.isEmpty else { return nil }
+        let colors = (attrs["COLOR_0"] as? Int).flatMap { readColors(accessors, views, raw, bin, $0, count: positions.count) }
+        var kept: [SCNVector3] = []
+        var rgba: [Float] = []
+        kept.reserveCapacity(positions.count)
+        for (i, p) in positions.enumerated() {
+            if let c = colors {
+                if c[i * 4 + 3] < 0.04 { continue }
+                // SceneKit reads vertex colours as linear; the splat's are sRGB.
+                rgba.append(contentsOf: [powf(c[i * 4], 2.2), powf(c[i * 4 + 1], 2.2), powf(c[i * 4 + 2], 2.2), 1])
+            } else {
+                rgba.append(contentsOf: [0.8, 0.8, 0.8, 1])
+            }
+            kept.append(p)
+        }
+        guard !kept.isEmpty else { return nil }
+        // With the extension's rotation and scale, each Gaussian becomes an oriented disc in the plane of its two
+        // longest axes (opaque, depth-tested): a solid stand-in for the blended splat that fills like one.
+        if let ri = attrs["KHR_gaussian_splatting:ROTATION"] as? Int, let si = attrs["KHR_gaussian_splatting:SCALE"] as? Int,
+           let rot = readFloats(accessors, views, raw, bin, ri, comps: 4, count: positions.count),
+           let scl = readFloats(accessors, views, raw, bin, si, comps: 3, count: positions.count),
+           let node = buildDiscs(positions: positions, rot: rot, scale: scl, rgba: colors, keep: { i in (colors?[i * 4 + 3] ?? 1) >= 0.05 }) {
+            return node
+        }
+        var sources = [SCNGeometrySource(vertices: kept)]
+        let colorData = rgba.withUnsafeBytes { Data($0) }
+        sources.append(SCNGeometrySource(data: colorData, semantic: .color, vectorCount: kept.count,
+                                         usesFloatComponents: true, componentsPerVector: 4,
+                                         bytesPerComponent: MemoryLayout<Float>.size, dataOffset: 0,
+                                         dataStride: 4 * MemoryLayout<Float>.size))
+        let element = SCNGeometryElement(indices: Array(0..<Int32(kept.count)), primitiveType: .point)
+        element.pointSize = 0.006
+        element.minimumPointScreenSpaceRadius = 2.5
+        element.maximumPointScreenSpaceRadius = 7
+        let geometry = SCNGeometry(sources: sources, elements: [element])
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.diffuse.contents = NSColor.white
+        geometry.materials = [material]
+        return SCNNode(geometry: geometry)
+    }
+
+    /// One quad per kept Gaussian: centre +- `reach` standard deviations along its two longest axes.
+    private static func buildDiscs(positions: [SCNVector3], rot: [Float], scale: [Float], rgba: [Float]?,
+                                   keep: (Int) -> Bool) -> SCNNode? {
+        let reach: Float = 1.5
+        var verts: [SCNVector3] = []
+        var cols: [Float] = []
+        var idx: [Int32] = []
+        for i in 0..<positions.count where keep(i) {
+            let x = rot[i * 4], y = rot[i * 4 + 1], z = rot[i * 4 + 2], w = rot[i * 4 + 3]
+            let axes: [SIMD3<Float>] = [
+                SIMD3(1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)),
+                SIMD3(2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)),
+                SIMD3(2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)),
+            ]
+            let s = [scale[i * 3], scale[i * 3 + 1], scale[i * 3 + 2]]
+            let order = [0, 1, 2].sorted { s[$0] > s[$1] }
+            let cap: Float = 0.012   // the object spans about 1 unit: a larger Gaussian is blur the blend would soften
+            let a = axes[order[0]] * min(reach * s[order[0]], cap), b = axes[order[1]] * min(reach * s[order[1]], cap)
+            let c = SIMD3<Float>(Float(positions[i].x), Float(positions[i].y), Float(positions[i].z))
+            let base = Int32(verts.count)
+            for (sa, sb) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] as [(Float, Float)] {
+                let p = c + a * sa + b * sb
+                verts.append(SCNVector3(CGFloat(p.x), CGFloat(p.y), CGFloat(p.z)))
+                if let col = rgba {
+                    cols += [powf(col[i * 4], 2.2), powf(col[i * 4 + 1], 2.2), powf(col[i * 4 + 2], 2.2), 1]
+                } else { cols += [0.8, 0.8, 0.8, 1] }
+            }
+            idx += [base, base + 1, base + 2, base + 1, base + 3, base + 2]
+        }
+        guard !verts.isEmpty else { return nil }
+        let colorData = cols.withUnsafeBytes { Data($0) }
+        let sources = [SCNGeometrySource(vertices: verts),
+                       SCNGeometrySource(data: colorData, semantic: .color, vectorCount: verts.count,
+                                         usesFloatComponents: true, componentsPerVector: 4,
+                                         bytesPerComponent: MemoryLayout<Float>.size, dataOffset: 0,
+                                         dataStride: 4 * MemoryLayout<Float>.size)]
+        let geometry = SCNGeometry(sources: sources, elements: [SCNGeometryElement(indices: idx, primitiveType: .triangles)])
+        let material = SCNMaterial()
+        material.lightingModel = .constant
+        material.isDoubleSided = true
+        material.diffuse.contents = NSColor.white
+        geometry.materials = [material]
+        return SCNNode(geometry: geometry)
+    }
+
+    /// Read a float VEC`comps` accessor as `count` x `comps` floats.
+    private static func readFloats(_ accessors: [[String: Any]], _ views: [[String: Any]], _ raw: UnsafeRawBufferPointer,
+                                   _ bin: Range<Int>, _ idx: Int, comps: Int, count: Int) -> [Float]? {
+        guard idx >= 0, idx < accessors.count else { return nil }
+        let a = accessors[idx]
+        guard a["componentType"] as? Int == 5126, a["count"] as? Int == count,
+              let v = a["bufferView"] as? Int, v >= 0, v < views.count else { return nil }
+        let start = bin.lowerBound + ((views[v]["byteOffset"] as? Int) ?? 0) + ((a["byteOffset"] as? Int) ?? 0)
+        guard start + count * comps * 4 <= bin.upperBound else { return nil }
+        return (0..<(count * comps)).map { raw.loadUnaligned(fromByteOffset: start + $0 * 4, as: Float.self) }
+    }
+
+    /// Read a VEC4 (or VEC3) `COLOR_0` accessor, unsigned-byte or unsigned-short normalized or float, as `count` x 4 floats.
+    private static func readColors(_ accessors: [[String: Any]], _ views: [[String: Any]],
+                                   _ raw: UnsafeRawBufferPointer, _ bin: Range<Int>, _ idx: Int, count: Int) -> [Float]? {
+        guard idx >= 0, idx < accessors.count else { return nil }
+        let acc = accessors[idx]
+        guard let type = acc["type"] as? String, type == "VEC4" || type == "VEC3",
+              let ct = acc["componentType"] as? Int, acc["count"] as? Int == count,
+              let vIdx = acc["bufferView"] as? Int, vIdx >= 0, vIdx < views.count else { return nil }
+        let comps = type == "VEC4" ? 4 : 3
+        let size = ct == 5126 ? 4 : (ct == 5123 ? 2 : 1)
+        guard ct == 5126 || ct == 5123 || ct == 5121 else { return nil }
+        let view = views[vIdx]
+        let start = bin.lowerBound + ((view["byteOffset"] as? Int) ?? 0) + ((acc["byteOffset"] as? Int) ?? 0)
+        let stride = (view["byteStride"] as? Int) ?? comps * size
+        var out = [Float](repeating: 1, count: count * 4)
+        for i in 0..<count {
+            let base = start + i * stride
+            guard base + comps * size <= bin.upperBound else { return nil }
+            for c in 0..<comps {
+                let at = base + c * size
+                switch ct {
+                case 5126: out[i * 4 + c] = raw.loadUnaligned(fromByteOffset: at, as: Float.self)
+                case 5123: out[i * 4 + c] = Float(raw.loadUnaligned(fromByteOffset: at, as: UInt16.self)) / 65535
+                default: out[i * 4 + c] = Float(raw.loadUnaligned(fromByteOffset: at, as: UInt8.self)) / 255
+                }
+            }
+        }
+        return out
+    }
+
     /// Build an SCNMaterial from a glTF PBR material: embedded-PNG baseColor →
     /// diffuse, metallicRoughness → metalness (B) / roughness (G) via SceneKit's
-    /// per-channel texture components. Scoped to what the mlx-serve writer emits.
+    /// per-channel texture components, plus the finish it declares (roughness factor, clearcoat extension).
+    /// Scoped to what the mlx-serve writer emits.
     private static func buildMaterial(gltf: [String: Any], raw: UnsafeRawBufferPointer,
                                       bin: Range<Int>, index: Int) -> SCNMaterial? {
         guard let materials = gltf["materials"] as? [[String: Any]],
@@ -638,11 +949,18 @@ enum GLBMeshLoader {
             // glTF packs G = roughness, B = metallic.
             material.roughness.contents = mr
             material.roughness.textureComponents = .green
+            // glTF multiplies the roughness texture by the material's factor, which is how a finish rides in.
+            material.roughness.intensity = CGFloat(pbr["roughnessFactor"] as? Double ?? 1.0)
             material.metalness.contents = mr
             material.metalness.textureComponents = .blue
         } else {
             material.metalness.contents = pbr["metallicFactor"] as? Double ?? 0.0
             material.roughness.contents = pbr["roughnessFactor"] as? Double ?? 1.0
+        }
+        if let coat = ((materials[index]["extensions"] as? [String: Any])?["KHR_materials_clearcoat"] as? [String: Any])?["clearcoatFactor"] as? Double,
+           coat > 0 {
+            material.clearCoat.contents = coat
+            material.clearCoatRoughness.contents = 0.03
         }
         return material
     }
@@ -757,12 +1075,25 @@ struct Model3DSceneView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: SCNView, context: Context) {
+        context.coordinator.animatePref = animate
         if context.coordinator.loadedURL != url {
             context.coordinator.loadedURL = url
-            let scene = url.flatMap { GLBMeshLoader.loadScene(url: $0) }
-            nsView.scene = scene
-            context.coordinator.modelNode = scene.flatMap { GLBMeshLoader.firstGeometryNode(in: $0) }
+            nsView.scene = nil
+            context.coordinator.modelNode = nil
             context.coordinator.animating = nil
+            // Parsing can outlive a later history selection.
+            let token = context.coordinator.nextLoadToken()
+            guard let url else { return }
+            Task { [coordinator = context.coordinator] in
+                let result = await Task.detached(priority: .userInitiated) { () -> (scene: SCNScene, node: SCNNode?)? in
+                    guard let scene = GLBMeshLoader.loadScene(url: url) else { return nil }
+                    return (scene: scene, node: GLBMeshLoader.firstGeometryNode(in: scene))
+                }.value
+                guard coordinator.loadToken == token else { return }
+                nsView.scene = result?.scene
+                coordinator.modelNode = result?.node
+                coordinator.setAnimating(coordinator.animatePref)
+            }
         }
         context.coordinator.setAnimating(animate)
     }
@@ -774,6 +1105,11 @@ struct Model3DSceneView: NSViewRepresentable {
         var modelNode: SCNNode?
         /// nil = fresh load (actions must be (re)installed either way).
         var animating: Bool?
+        var animatePref = true
+        /// Identity of the newest in-flight scene load; only it may apply.
+        private(set) var loadToken = 0
+
+        func nextLoadToken() -> Int { loadToken += 1; return loadToken }
 
         func setAnimating(_ on: Bool) {
             guard on != animating, let node = modelNode else { return }

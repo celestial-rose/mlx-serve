@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 import IOKit
 import IOKit.ps
+#if canImport(Metal)
+import Metal
+#endif
 
 /// Host telemetry read straight from the kernel — no subprocesses.
 enum SystemMetrics {
@@ -139,18 +142,39 @@ enum SystemMetrics {
             }
         }
         guard result == KERN_SUCCESS else { return 0 }
-
-        let free = UInt64(stats.free_count) &- UInt64(stats.speculative_count)
-        let inactive = UInt64(stats.inactive_count)
-        return (free &+ inactive) &* UInt64(vm_kernel_page_size)
+        return availableBytes(free: UInt64(stats.free_count), speculative: UInt64(stats.speculative_count),
+                              inactive: UInt64(stats.inactive_count), pageSize: UInt64(vm_kernel_page_size))
     }
 
+    /// `vm_stat`'s `Pages free` is `free_count - speculative_count`: the kernel's `free_count` includes the pages
+    /// it holds speculatively, often gigabytes.
+    static func availableBytes(free: UInt64, speculative: UInt64, inactive: UInt64, pageSize: UInt64) -> UInt64 {
+        ((free &- speculative) &+ inactive) &* pageSize
+    }
+
+    /// The GPU working-set cap: `iogpu.wired_limit_mb` when set (readable
+    /// without sudo, and live after a change), else Metal's default. nil when
+    /// neither answers.
+    static func gpuMemoryLimitBytes() -> Int64? {
+        var mb: Int64 = 0
+        var len = MemoryLayout<Int64>.size
+        if sysctlbyname("iogpu.wired_limit_mb", &mb, &len, nil, 0) == 0, mb > 0 {
+            return mb << 20
+        }
+        return metalWorkingSet > 0 ? Int64(metalWorkingSet) : nil
+    }
+
+    private static let metalWorkingSet: UInt64 = {
+        #if canImport(Metal)
+        return MTLCreateSystemDefaultDevice()?.recommendedMaxWorkingSetSize ?? 0
+        #else
+        return 0
+        #endif
+    }()
+
     /// Bytes available for a NEW large allocation (a model load), using the
-    /// SAME formula as the server's pre-flight (`status.zig` `computeAvailableBytes`):
-    /// total minus the non-reclaimable resident set — wired + compressed +
-    /// anonymous, less reclaimable purgeable. This matches the "Available RAM"
-    /// the tray shows from a running server, so the meter reads the same with or
-    /// without one (the tray prefers the live server value when present).
+    /// SAME formula as the server's pre-flight (`status.zig` `computeAvailableBytes`),
+    /// so the meter reads the same with or without a running server.
     static func availableForModelBytes() -> UInt64 {
         var totalMem: UInt64 = 0
         var len = MemoryLayout<UInt64>.size
@@ -170,26 +194,54 @@ enum SystemMetrics {
 
         return computeAvailableForModel(
             totalBytes: totalMem,
+            freePages: UInt64(stats.free_count),
+            speculativePages: UInt64(stats.speculative_count),
+            externalPages: UInt64(stats.external_page_count),
+            purgeablePages: UInt64(stats.purgeable_count),
             wirePages: UInt64(stats.wire_count),
             compressorPages: UInt64(stats.compressor_page_count),
-            internalPages: UInt64(stats.internal_page_count),
-            purgeablePages: UInt64(stats.purgeable_count),
             pageSize: UInt64(pageSize)
         )
     }
 
     /// Pure counterpart of `availableForModelBytes` — the exact arithmetic of
-    /// `status.zig`'s `computeAvailableBytes`, so it's unit-tested without the
-    /// live Mach call. Purgeable is reclaimable, so it's excluded from the
-    /// resident anon set (saturating, never underflowing). Returns 0 on a bad
-    /// query or when used ≥ total.
-    static func computeAvailableForModel(totalBytes: UInt64, wirePages: UInt64,
-                                         compressorPages: UInt64, internalPages: UInt64,
-                                         purgeablePages: UInt64, pageSize: UInt64) -> UInt64 {
-        let residentAnon = internalPages >= purgeablePages ? internalPages - purgeablePages : 0
-        let usedBytes = (wirePages + compressorPages + residentAnon) &* pageSize
-        if totalBytes == 0 || usedBytes >= totalBytes { return 0 }
-        return totalBytes - usedBytes
+    /// `status.zig`'s `computeAvailableBytes` (saturating, capped by the RAM
+    /// outside wired + compressed). Returns 0 on a failed query.
+    static func computeAvailableForModel(totalBytes: UInt64, freePages: UInt64,
+                                         speculativePages: UInt64, externalPages: UInt64,
+                                         purgeablePages: UInt64, wirePages: UInt64, compressorPages: UInt64,
+                                         pageSize: UInt64) -> UInt64 {
+        if totalBytes == 0 { return 0 }
+        let freeClean = freePages >= speculativePages ? freePages - speculativePages : 0
+        let (filePages, fpOv) = freeClean.addingReportingOverflow(externalPages)
+        let (reclaimPages, ppOv) = filePages.addingReportingOverflow(purgeablePages)
+        let rpOv = fpOv || ppOv
+        let (reclaimBytes, rbOv) = reclaimPages.multipliedReportingOverflow(by: pageSize)
+        let (nonGrantPages, npOv) = wirePages.addingReportingOverflow(compressorPages)
+        let (nonGrantBytes, nbOv) = nonGrantPages.multipliedReportingOverflow(by: pageSize)
+        let outside = (npOv || nbOv || nonGrantBytes >= totalBytes) ? 0 : totalBytes - nonGrantBytes
+        return min(rpOv || rbOv ? UInt64.max : reclaimBytes, outside)
+    }
+
+    /// Activity Monitor's "Memory Used": app memory (less what can be purged) plus wired plus compressed.
+    static func computeMemoryUsed(internalPages: UInt64, purgeablePages: UInt64, wirePages: UInt64,
+                                  compressorPages: UInt64, pageSize: UInt64) -> UInt64 {
+        let app = internalPages >= purgeablePages ? internalPages - purgeablePages : 0
+        return (app + wirePages + compressorPages) * pageSize
+    }
+
+    static func memoryUsedBytes() -> UInt64 {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<Int32>.size)
+        let result = withUnsafeMutablePointer(to: &stats) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        return computeMemoryUsed(internalPages: UInt64(stats.internal_page_count), purgeablePages: UInt64(stats.purgeable_count),
+                                 wirePages: UInt64(stats.wire_count), compressorPages: UInt64(stats.compressor_page_count),
+                                 pageSize: UInt64(vm_kernel_page_size))
     }
 
     // MARK: - Process identity (was: /bin/ps -o comm=)

@@ -1,7 +1,7 @@
 import Foundation
 
 /// One upstream OpenAI-compatible chat provider, as stored in
-/// `~/.mlx-serve/providers.json` — the file the SERVER reads (`src/providers.zig`),
+/// `~/.mlx-serve/providers.json` — the file the SERVER reads (`src/host/api/providers.zig`),
 /// so the keys are its keys. The app edits the file and asks the server to
 /// reload; the server owns probing and routing.
 struct ProviderEntry: Codable, Identifiable, Equatable {
@@ -15,8 +15,10 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
     /// Model ids to expose. Filters the provider's own `/v1/models` list;
     /// the whole list for a provider that has none. Empty = everything.
     var models: [String] = []
+    /// Keys the server reads or a hand-edit added that this build does not model.
+    var extra: [String: JSONValue] = [:]
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case name, url, enabled, models
         case apiKey = "api_key"
         case apiKeyEnv = "api_key_env"
@@ -41,6 +43,8 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
         apiKeyEnv = try c.decodeIfPresent(String.self, forKey: .apiKeyEnv) ?? ""
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         models = try c.decodeIfPresent([String].self, forKey: .models) ?? []
+        extra = try decoder.container(keyedBy: DynamicCodingKey.self)
+            .unmodelled(known: Set(CodingKeys.allCases.map(\.stringValue)))
     }
 
     func encode(to encoder: Encoder) throws {
@@ -51,6 +55,8 @@ struct ProviderEntry: Codable, Identifiable, Equatable {
         if !apiKeyEnv.isEmpty { try c.encode(apiKeyEnv, forKey: .apiKeyEnv) }
         if !enabled { try c.encode(enabled, forKey: .enabled) }
         if !models.isEmpty { try c.encode(models, forKey: .models) }
+        var dynamic = encoder.container(keyedBy: DynamicCodingKey.self)
+        try dynamic.encodeUnmodelled(extra, known: Set(CodingKeys.allCases.map(\.stringValue)))
     }
 
     /// Why the server would skip this row, or nil. Mirrors `providers.zig`'s
@@ -148,6 +154,24 @@ struct ProviderStatus: Decodable, Equatable {
     var up: Bool
     var probed: Bool
     var models: Int
+    /// Why a probed provider gave no answer (`refused`, `dns`, `timeout`, `tls`, `other`); absent from older servers.
+    var down: String? = nil
+
+    /// The row's status line. A provider that does not answer says why: "Unreachable" alone read like a bad key.
+    var line: String {
+        if !probed { return "Checking…" }
+        if up { return "Up — \(models) model\(models == 1 ? "" : "s")" }
+        let parts = URL(string: url)
+        let host = parts?.host ?? url
+        let hostPort = parts?.port.map { "\(host):\($0)" } ?? host
+        switch down {
+        case "refused": return L10n.format("Unreachable — nothing is listening at %@", hostPort)
+        case "dns": return L10n.format("Unreachable — %@ does not resolve", host)
+        case "timeout": return L10n.format("Unreachable — no answer from %@ in time", hostPort)
+        case "tls": return L10n.format("Unreachable — the secure connection to %@ failed", hostPort)
+        default: return "Unreachable"
+        }
+    }
 
     static func decodeList(_ data: Data) -> [ProviderStatus] {
         struct Wrapper: Decodable { let providers: [ProviderStatus] }

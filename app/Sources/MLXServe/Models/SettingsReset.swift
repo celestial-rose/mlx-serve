@@ -29,18 +29,17 @@ enum SettingsReset {
     /// sections with nothing of their own to reset.
     static func fields(for category: SettingsCategory) -> [SettingsFieldReset] {
         switch category {
-        // Model Folders' two paths live in `ModelRoots` (UserDefaults), not in
-        // ServerOptions, and each row carries its own Clear/Reset button beside
-        // the path it clears; Updates holds no settings, and About is links
-        // only. None offers a section Reset button (`isResettable`), rather
+        // Updates holds no settings, and About is links only. None offers a section Reset button (`isResettable`), rather
         // than a button that does nothing. Interface is the same shape:
         // `@AppStorage`-backed display prefs, not a `ServerOptions` field —
         // each of its rows (appearance/accent/text size/compact/shortcut)
         // carries its own control default or Reset (the shortcut row's).
         // Providers live in providers.json, edited row by row in their own pane.
-        case .modelFolders, .updates, .about, .interface, .providers:
+        case .updates, .about, .interface, .providers:
             return []
 
+        // The model folder rows inside Server live in `ModelRoots` (UserDefaults), not in
+        // ServerOptions: each carries its own Clear/Reset, so Server's Reset never touches them.
         case .server:
             return [
                 f("host") { $0.host = $1.host },
@@ -54,12 +53,10 @@ enum SettingsReset {
                 f("requestTimeout") { $0.requestTimeout = $1.requestTimeout },
                 f("enableMetrics") { $0.enableMetrics = $1.enableMetrics },
                 f("apiKey") { $0.apiKey = $1.apiKey },
+                f("apiKeyStrict") { $0.apiKeyStrict = $1.apiKeyStrict },
                 f("toolAutocorrect") { $0.toolAutocorrect = $1.toolAutocorrect },
-                f("skipMemPreflight") { $0.skipMemPreflight = $1.skipMemPreflight },
-                f("osMemoryReserve") { $0.osMemoryReserve = $1.osMemoryReserve },
-                f("maxResidentMemGB") { $0.maxResidentMemGB = $1.maxResidentMemGB },
-                f("maxResidentModels") { $0.maxResidentModels = $1.maxResidentModels },
-                f("idleEvictSecs") { $0.idleEvictSecs = $1.idleEvictSecs },
+                f("quitKeepsRunning") { $0.quitKeepsRunning = $1.quitKeepsRunning },
+                f("restartOnCrash") { $0.restartOnCrash = $1.restartOnCrash },
             ]
 
         case .lanSharing:
@@ -69,6 +66,11 @@ enum SettingsReset {
                 f("lanSharedModels") { $0.lanSharedModels = $1.lanSharedModels },
                 f("lanDiscoverEnabled") { $0.lanDiscoverEnabled = $1.lanDiscoverEnabled },
                 f("lanName") { $0.lanName = $1.lanName },
+                f("clusterRole") { $0.clusterRole = $1.clusterRole },
+                f("clusterMode") { $0.clusterMode = $1.clusterMode },
+                f("clusterModelPath") { $0.clusterModelPath = $1.clusterModelPath },
+                f("clusterDevice") { $0.clusterDevice = $1.clusterDevice },
+                f("clusterCoordinator") { $0.clusterCoordinator = $1.clusterCoordinator },
             ]
 
         case .specDecode:
@@ -76,24 +78,32 @@ enum SettingsReset {
                 f("enablePLD") { $0.enablePLD = $1.enablePLD },
                 f("pldDraftLen") { $0.pldDraftLen = $1.pldDraftLen },
                 f("pldKeyLen") { $0.pldKeyLen = $1.pldKeyLen },
-                f("drafterPath") { $0.drafterPath = $1.drafterPath },
-                f("drafterOptOut") { $0.drafterOptOut = $1.drafterOptOut },
-                f("draftBlockSize") { $0.draftBlockSize = $1.draftBlockSize },
                 f("enableMTP") { $0.enableMTP = $1.enableMTP },
                 f("mtpDepth") { $0.mtpDepth = $1.mtpDepth },
-                f("mtpOnMoE") { $0.mtpOnMoE = $1.mtpOnMoE },
                 f("enableDSpark") { $0.enableDSpark = $1.enableDSpark },
+            ]
+
+        case .memory:
+            return [
+                f("skipMemPreflight") { $0.skipMemPreflight = $1.skipMemPreflight },
+                f("osReserveGiB") { $0.osReserveGiB = $1.osReserveGiB },
+                f("maxResidentMemGB") { $0.maxResidentMemGB = $1.maxResidentMemGB },
+                f("maxResidentModels") { $0.maxResidentModels = $1.maxResidentModels },
+                f("idleEvictSecs") { $0.idleEvictSecs = $1.idleEvictSecs },
+                f("kvQuant") { $0.kvQuant = $1.kvQuant },
+                f("hotPrefixCacheEnabled") { $0.hotPrefixCacheEnabled = $1.hotPrefixCacheEnabled },
+                f("prefixCacheEntries") { $0.prefixCacheEntries = $1.prefixCacheEntries },
+                f("prefixCacheMem") { $0.prefixCacheMem = $1.prefixCacheMem },
+                f("pleGather") { $0.pleGather = $1.pleGather },
             ]
 
         // One section, so one reset: the universal knob and the MLX-only ones.
         case .performance:
             return [
                 f("tokenizeCacheEntries") { $0.tokenizeCacheEntries = $1.tokenizeCacheEntries },
+                f("prefillChunk") { $0.prefillChunk = $1.prefillChunk },
                 f("maxConcurrent") { $0.maxConcurrent = $1.maxConcurrent },
                 f("decodeAttnQuantChoice") { $0.decodeAttnQuantChoice = $1.decodeAttnQuantChoice },
-                f("kvQuant") { $0.kvQuant = $1.kvQuant },
-                f("prefixCacheEntries") { $0.prefixCacheEntries = $1.prefixCacheEntries },
-                f("prefixCacheMem") { $0.prefixCacheMem = $1.prefixCacheMem },
                 f("enablePrefixCacheDisk") { $0.enablePrefixCacheDisk = $1.enablePrefixCacheDisk },
                 f("prefixCacheDisk") { $0.prefixCacheDisk = $1.prefixCacheDisk },
             ]
@@ -104,17 +114,17 @@ enum SettingsReset {
                 f("aneImage") { $0.aneImage = $1.aneImage },
                 f("aneVideo") { $0.aneVideo = $1.aneVideo },
                 f("aneAudio") { $0.aneAudio = $1.aneAudio },
+                f("w8a8") { $0.w8a8 = $1.w8a8 },
+                f("aneSlots") { $0.aneSlots = $1.aneSlots },
             ]
 
-        case .ggufPerformance:
+        case .engines:
             return [
+                f("mlxGguf") { $0.mlxGguf = $1.mlxGguf },
                 f("llamaKvQuant") { $0.llamaKvQuant = $1.llamaKvQuant },
                 f("llamaCacheEntries") { $0.llamaCacheEntries = $1.llamaCacheEntries },
-            ]
-
-        case .ds4:
-            return [
-                f("ssdStreaming") { $0.ssdStreaming = $1.ssdStreaming },
+                f("llamaMtpDrafts") { $0.llamaMtpDrafts = $1.llamaMtpDrafts },
+                f("llamaUbatch") { $0.llamaUbatch = $1.llamaUbatch },
             ]
 
         case .requestDefaults:
@@ -142,7 +152,12 @@ enum SettingsReset {
                 f("voiceCloneLabel") { $0.voiceCloneLabel = $1.voiceCloneLabel },
                 f("voiceEngine") { $0.voiceEngine = $1.voiceEngine },
                 f("kokoroVoice") { $0.kokoroVoice = $1.kokoroVoice },
+                f("lfm3Voice") { $0.lfm3Voice = $1.lfm3Voice },
                 f("wakePhrase") { $0.wakePhrase = $1.wakePhrase },
+                f("transcribeEngine") { $0.transcribeEngine = $1.transcribeEngine },
+                f("transcriptNotesModel") { $0.transcriptNotesModel = $1.transcriptNotesModel },
+                f("transcriptAutoStopMinutes") { $0.transcriptAutoStopMinutes = $1.transcriptAutoStopMinutes },
+                f("transcriptAutoStartCamera") { $0.transcriptAutoStartCamera = $1.transcriptAutoStartCamera },
             ]
 
         case .sandbox:
@@ -205,28 +220,35 @@ enum SettingsReset {
 
     static func buttonLabel(_ selection: SettingsSelection) -> String {
         switch selection {
-        case .all:               return "Reset All Settings"
-        case .category(let c):   return "Reset \(c.sidebarLabel)"
+        case .all:
+            return L10n.text("Reset All Settings")
+        case .category(let c):
+            return L10n.format("Reset %@", L10n.text(c.sidebarLabel))
         }
     }
 
     static func confirmTitle(_ selection: SettingsSelection) -> String {
         switch selection {
-        case .all:               return "Reset ALL settings to defaults?"
-        case .category(let c):   return "Reset \(c.sidebarLabel) to defaults?"
+        case .all:
+            return L10n.text("Reset ALL settings to defaults?")
+        case .category(let c):
+            return L10n.format("Reset %@ to defaults?", L10n.text(c.sidebarLabel))
         }
     }
 
     static func confirmMessage(_ selection: SettingsSelection) -> String {
         switch selection {
         case .all:
-            return "This resets every section — Server, Speculative Decoding, Performance, Per-Request Defaults, Voice, Agent Sandbox and Messaging — not just the one you're looking at. Your Telegram bot token is kept, since only @BotFather can reissue it. The running server keeps its current flags until you hit Restart Now."
+            return L10n.text("This resets every section — Server, Speculative Decoding, Performance, Generation Defaults, Voice, Agent Sandbox and Messaging — not just the one you're looking at. Your Telegram bot token is kept, since only @BotFather can reissue it. Generation defaults apply to the next request; launch flags apply after Restart Now.")
         case .category(let c):
-            let scope = "This resets only the \(c.sidebarLabel) section. Every other section is left untouched."
-            let tail = c == .messaging
-                ? " Your Telegram bot token is kept, since only @BotFather can reissue it."
-                : ""
-            return scope + tail + " The running server keeps its current flags until you hit Restart Now."
+            let section = L10n.text(c.sidebarLabel)
+            if c == .requestDefaults {
+                return L10n.format("This resets only the %@ section. Every other section is left untouched. Generation defaults apply to the next request without a restart. Per-model rules are kept.", section)
+            }
+            if c == .messaging {
+                return L10n.format("This resets only the %@ section. Every other section is left untouched. Your Telegram bot token is kept, since only @BotFather can reissue it. The running server keeps its current flags until you hit Restart Now.", section)
+            }
+            return L10n.format("This resets only the %@ section. Every other section is left untouched. The running server keeps its current flags until you hit Restart Now.", section)
         }
     }
 }

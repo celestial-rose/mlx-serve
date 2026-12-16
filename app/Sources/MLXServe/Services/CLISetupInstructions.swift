@@ -21,15 +21,21 @@ enum CLISetupInstructions {
     }
 
     /// Same CLIs, same order as the DMG launcher dropdown.
+    /// `apiKey` is the running server's launch key, "" for none.
     static func tabs(baseURL: String, servedModelId: String,
-                     budget: AgentBudget.Budget) -> [Tab] {
-        [
+                     budget: AgentBudget.Budget, apiKey: String = "") -> [Tab] {
+        let agentKey = apiKey.isEmpty ? "mlx-serve" : apiKey
+        let keyExport = AgentConfigs.keyExport(apiKey)
+        let fxSettings = AgentConfigs.fxSettingsJSON(
+            existing: "{}", baseURL: baseURL,
+            entries: [AgentModelEntry(id: servedModelId, budget: budget, vision: false)]) ?? ""
+        return [
             Tab(id: "claude",
                 title: "Claude Code",
                 installHint: "Requires the claude CLI: npm install -g @anthropic-ai/claude-code",
                 command: """
-                \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: servedModelId, budget: budget))
-                claude --model \(servedModelId)
+                \(AgentConfigs.claudeCodeExports(baseURL: baseURL, model: servedModelId, budget: budget, apiKey: agentKey))
+                claude --model \(AgentConfigs.shellArg(servedModelId))
                 """),
             // pi has no env-var/flag route for a custom base URL (a models.json
             // is required), but PI_CODING_AGENT_DIR relocates the config dir —
@@ -41,10 +47,10 @@ enum CLISetupInstructions {
                 command: """
                 mkdir -p ~/.mlx-serve/pi
                 cat > ~/.mlx-serve/pi/models.json <<'EOF'
-                \(AgentConfigs.piModelsJSON(baseURL: baseURL, model: servedModelId, budget: budget))
+                \(AgentConfigs.piModelsJSON(baseURL: baseURL, model: servedModelId, budget: budget, apiKey: agentKey))
                 EOF
                 export PI_CODING_AGENT_DIR="$HOME/.mlx-serve/pi"
-                pi --provider mlx --model \(servedModelId)
+                pi --provider mlx --model \(AgentConfigs.shellArg(servedModelId))
                 """),
             // omp (oh-my-pi) — pi fork, own config tree: models.yml under the
             // agent dir. The env read is still pi's PI_CODING_AGENT_DIR
@@ -54,13 +60,13 @@ enum CLISetupInstructions {
                 title: "oh-my-pi",
                 installHint: "Requires the omp CLI: curl -fsSL https://omp.sh/install | sh",
                 command: """
-                mkdir -p ~/.mlx-serve/omp
+                \(keyExport)mkdir -p ~/.mlx-serve/omp
                 cat > ~/.mlx-serve/omp/models.yml <<'EOF'
-                \(AgentConfigs.ompModelsYML(baseURL: baseURL, model: servedModelId, budget: budget))
+                \(AgentConfigs.ompModelsYML(baseURL: baseURL, model: servedModelId, budget: budget, keyed: !apiKey.isEmpty))
                 EOF
                 export PI_CODING_AGENT_DIR="$HOME/.mlx-serve/omp"
                 export OMP_CODING_AGENT_DIR="$HOME/.mlx-serve/omp"
-                omp --model mlx/\(servedModelId)
+                omp --model \(AgentConfigs.shellArg("mlx/" + servedModelId))
                 """),
             // opencode needs no file at all: OPENCODE_CONFIG_CONTENT carries
             // the config inline and MERGES over the user's global/project
@@ -69,38 +75,20 @@ enum CLISetupInstructions {
                 title: "OpenCode",
                 installHint: "Requires the opencode CLI: curl -fsSL https://opencode.ai/install | bash",
                 command: """
-                export OPENCODE_CONFIG_CONTENT='\(AgentConfigs.opencodeJSON(baseURL: baseURL, model: servedModelId, budget: budget))'
-                opencode --model mlx/\(servedModelId)
+                # No root --model flag: the model is pinned in the config.
+                export OPENCODE_CONFIG_CONTENT=\(CLIInstaller.shellQuote(AgentConfigs.opencodeJSON(baseURL: baseURL, model: servedModelId, budget: budget, apiKey: apiKey)))
+                opencode --standalone
                 """),
-            Tab(id: "opencode2",
-                title: "OpenCode 2",
-                installHint: "Requires the opencode2 CLI: npm install -g @opencode/cli",
-                command: """
-                mkdir -p ~/.mlx-serve/opencode2/opencode/plugins
-                [ -d ~/.mlx-serve/opencode2/opencode/plugins/mlx-serve ] || git clone https://github.com/beamivalice/opencode2-mlx-serve ~/.mlx-serve/opencode2/opencode/plugins/mlx-serve
-                cat > ~/.mlx-serve/opencode2/opencode/cli.json <<'EOF'
-                \(AgentConfigs.opencode2CliJSON(existing: "{}", baseURL: baseURL))
-                EOF
-                export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"
-                export OPENCODE_CONFIG_CONTENT='\(AgentConfigs.opencodeJSON(baseURL: baseURL, defaultModel: servedModelId, entries: [AgentModelEntry(id: servedModelId, budget: budget, vision: false)], pinModel: true, compaction: true))'
-                if ! command -v opencode2 >/dev/null 2>&1; then echo "opencode2 is not installed: npm install -g @opencode/cli"; exit 127; fi
-                opencode2 --standalone
-                """),
-            // codex honors CODEX_HOME for its whole config tree; the dir must
-            // exist before codex runs. Responses wire API — our /v1/responses.
-            // The resolver line also finds the CLI the ChatGPT/Codex desktop
-            // app bundles, for installs with no codex on PATH.
+            // codex settings ride `-c` overrides; nothing is written into their Codex
+            // home. The resolver also finds the desktop app's bundled CLI. Local
+            // models get the current-contract instructions file (gate: env =off).
             Tab(id: "codex",
                 title: "Codex",
                 installHint: "Requires the codex CLI (npm install -g @openai/codex) or the ChatGPT desktop app, which bundles it",
                 command: """
-                mkdir -p ~/.mlx-serve/codex
-                cat > ~/.mlx-serve/codex/config.toml <<'EOF'
-                \(AgentConfigs.codexConfigTOML(baseURL: baseURL, model: servedModelId, budget: budget))
-                EOF
-                export CODEX_HOME="$HOME/.mlx-serve/codex"
-                \(AgentConfigs.codexBinResolver)
-                "$CODEX_BIN"
+                \(keyExport)\(AgentConfigs.codexInstructionsSetup() ?? "")\(AgentConfigs.codexBinResolver)
+                \(AgentConfigs.codexLaunchGate(args: AgentConfigs.codexConfigArgs(baseURL: baseURL, model: servedModelId, budget: budget, keyed: !apiKey.isEmpty)))
+                codex_launch
                 """),
             // hermes reads its whole tree from HERMES_HOME; the .env is the
             // first-run wizard kill switch (OPENAI_BASE_URL set = configured).
@@ -110,11 +98,11 @@ enum CLISetupInstructions {
                 command: """
                 mkdir -p ~/.mlx-serve/hermes
                 cat > ~/.mlx-serve/hermes/config.yaml <<'EOF'
-                \(AgentConfigs.hermesConfigYAML(baseURL: baseURL, apiKey: "mlx-serve",
+                \(AgentConfigs.hermesConfigYAML(baseURL: baseURL, apiKey: agentKey,
                                                 model: servedModelId, budget: budget, entries: []))
                 EOF
                 cat > ~/.mlx-serve/hermes/.env <<'ENVEOF'
-                \(AgentConfigs.hermesEnvFile(baseURL: baseURL))
+                \(AgentConfigs.hermesEnvFile(baseURL: baseURL, apiKey: agentKey))
                 ENVEOF
                 export HERMES_HOME="$HOME/.mlx-serve/hermes"
                 hermes
@@ -130,8 +118,51 @@ enum CLISetupInstructions {
                 \(AgentConfigs.aiderModelMetadataJSON(model: servedModelId, budget: budget, entries: []))
                 EOF
                 export OPENAI_API_BASE='\(baseURL)/v1'
-                export OPENAI_API_KEY=mlx-serve
-                aider --model openai/\(servedModelId) --weak-model openai/\(servedModelId) --model-metadata-file ~/.mlx-serve/aider/model-metadata.json
+                export OPENAI_API_KEY=\(AgentConfigs.shellArg(agentKey))
+                aider --model \(AgentConfigs.shellArg("openai/" + servedModelId)) --weak-model \(AgentConfigs.shellArg("openai/" + servedModelId)) --model-metadata-file ~/.mlx-serve/aider/model-metadata.json
+                """),
+            // fx reads providers only from ~/.fx/settings.json; a shell block
+            // cannot merge JSON safely, so it writes a fresh file only and
+            // otherwise prints the entry to merge by hand.
+            Tab(id: "fx",
+                title: "fx",
+                installHint: "Requires the fx CLI: https://fx.sh",
+                command: """
+                mkdir -p ~/.fx
+                if [ -s ~/.fx/settings.json ]; then
+                echo 'Merge "providers"."mlx-serve" below into ~/.fx/settings.json:'
+                cat <<'EOF'
+                \(fxSettings)
+                EOF
+                else
+                cat > ~/.fx/settings.json <<'EOF'
+                \(fxSettings)
+                EOF
+                fi
+                FX_PROVIDER=\(AgentConfigs.fxProvider) FX_MODEL=\(servedModelId) fx
+                """),
+            // grok reads its whole tree from GROK_HOME.
+            Tab(id: "grok",
+                title: "Grok",
+                installHint: "Requires the grok CLI: curl -fsSL https://x.ai/cli/install.sh | bash",
+                command: """
+                mkdir -p ~/.mlx-serve/grok
+                cat > ~/.mlx-serve/grok/config.toml <<'EOF'
+                \(AgentConfigs.grokConfigTOML(baseURL: baseURL, model: servedModelId, budget: budget, entries: [], apiKey: agentKey))
+                EOF
+                export GROK_HOME="$HOME/.mlx-serve/grok"
+                grok
+                """),
+            Tab(id: "zcode",
+                title: "ZCode",
+                installHint: "Build or install ZCode: https://github.com/zai-org/ZCode",
+                command: """
+                mkdir -p ~/.mlx-serve/zcode
+                cat > ~/.mlx-serve/zcode/provider_config.json <<'EOF'
+                \(AgentConfigs.zcodeProviderJSON(baseURL: baseURL, model: servedModelId, budget: budget, entries: [], apiKey: agentKey))
+                EOF
+                \(AgentConfigs.zcodeExports)
+                zcode
                 """),
         ]
     }
@@ -145,10 +176,9 @@ enum CLISetupInstructions {
 struct CLISetupInstructionsButton: View {
     let baseURL: String
     let servedModelId: String
-    /// The running server's EFFECTIVE context (`/v1/models` meta.context_length)
-    /// — the numbers written into the user's CLI config derive from it, never
-    /// hardcoded. See `AgentBudget`.
-    let serverContextLength: Int?
+    /// The running server's `agent_budget` for the chat model — the numbers
+    /// written into the user's CLI config, never hardcoded. See `AgentBudget`.
+    let serverBudget: AgentBudget.Budget?
     let isEnabled: Bool
 
     @State private var showPanel = false
@@ -167,13 +197,14 @@ struct CLISetupInstructionsButton: View {
         .frame(maxWidth: .infinity)
         .onHover { hovering = $0 }
         .disabled(!isEnabled)
-        .help("Connect a coding agent CLI (Claude Code, pi, oh-my-pi, OpenCode, Codex, hermes, aider) to this server — shows the terminal commands to run")
+        .help("Connect a coding agent CLI (Claude Code, pi, oh-my-pi, OpenCode, Codex, hermes, aider, fx, Grok) to this server — shows the terminal commands to run")
         .popover(isPresented: $showPanel, arrowEdge: .bottom) {
             CLISetupInstructionsView(
                 tabs: CLISetupInstructions.tabs(
                     baseURL: baseURL,
                     servedModelId: servedModelId,
-                    budget: AgentBudget.forServerContext(serverContextLength)))
+                    budget: serverBudget ?? AgentBudget.fallback,
+                    apiKey: APIClient.localKey))
         }
     }
 }
@@ -193,9 +224,9 @@ struct CLISetupInstructionsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Use with a coding agent")
-                .font(.headline)
+                .font(.app(.headline))
             Text("Run these commands in Terminal from your project folder. They point the CLI at this Mac's local server — nothing leaves your machine.")
-                .font(.caption)
+                .font(.app(.caption))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -203,7 +234,7 @@ struct CLISetupInstructionsView: View {
             // this popover's width.
             Picker("", selection: $selectedId) {
                 ForEach(tabs) { tab in
-                    Text(L10n.text(tab.title)).tag(tab.id)
+                    Text(L10n.text(tab.title)).font(.app(.body)).tag(tab.id)
                 }
             }
             .pickerStyle(.menu)
@@ -212,7 +243,7 @@ struct CLISetupInstructionsView: View {
             if let tab = selected {
                 ScrollView([.vertical, .horizontal]) {
                     Text(tab.command)
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.app(.subheadline, design: .monospaced))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
@@ -223,7 +254,7 @@ struct CLISetupInstructionsView: View {
 
                 HStack {
                     Text(L10n.text(tab.installHint))
-                        .font(.caption2)
+                        .font(.app(.caption2))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                     Spacer()
@@ -233,7 +264,7 @@ struct CLISetupInstructionsView: View {
                         copied = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
                     } label: {
-                        Label(L10n.text(copied ? "Copied" : "Copy"), systemImage: copied ? "checkmark" : "doc.on.doc")
+                        Label(L10n.text(copied ? "Copied" : "Copy"), systemImage: copied ? "checkmark" : "doc.on.doc").font(.app(.body))
                     }
                 }
             }

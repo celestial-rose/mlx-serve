@@ -1,9 +1,12 @@
+import Accelerate
 import Foundation
 import SwiftUI
 import AppKit
 import AVFoundation
 @preconcurrency import AVFAudio
 import CoreVideo
+import CoreImage.CIFilterBuiltins
+import ImageIO
 
 /// Runs LTX-Video 2.3 text-to-video via the native `mlx-serve` engine (no Python).
 ///
@@ -18,7 +21,7 @@ final class VideoGenService: ObservableObject {
         case running(step: Int, total: Int, message: String)
         case completed(path: String)
         case cancelled
-        case failed(String)
+        case failed(MediaErrorNotice)
     }
 
     /// Live residency of the pane's model: is it loaded server-side, and how
@@ -32,9 +35,21 @@ final class VideoGenService: ObservableObject {
 
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var livePreview: NSImage? = nil
+    /// When the current run started; read only while `phase` is `.running`.
+    @Published private(set) var startedAt = Date()
     @Published private(set) var recent: [String] = []
     @Published private(set) var log: [String] = []
     @Published private(set) var residency: Residency? = nil
+
+    enum RetryTarget {
+        case single(VideoGenRequest)
+        case storyboard(VideoGenRequest, [(prompt: String, frames: Int, endFrame: String?, machine: String?)], [RenderDevice])
+    }
+
+    private struct RenderAcrossFailure: Error {
+        let underlying: Error
+        let isRemote: Bool
+    }
 
     private var task: Task<Void, Never>?
     private let api = APIClient()
@@ -42,6 +57,8 @@ final class VideoGenService: ObservableObject {
     /// dropped — cancel-then-regenerate used to race the old task's catch
     /// (setting .failed/.idle) against the new run's .running.
     private var generationSeq = 0
+    private(set) var lastTarget: RetryTarget?
+    private let videosRoot: String
 
     private func setPhase(_ p: Phase, for gen: Int) {
         guard gen == generationSeq else { return }
@@ -65,7 +82,8 @@ final class VideoGenService: ObservableObject {
         return false
     }
 
-    init() {
+    init(videosRoot: String = MediaStorage.videosRoot) {
+        self.videosRoot = videosRoot
         loadRecent()
     }
 
@@ -77,24 +95,29 @@ final class VideoGenService: ObservableObject {
     /// Generate through the ONE main server: ensure running (headless if
     /// needed), load the LTX model on demand, stream `/v1/video/generations`,
     /// mux the returned frames to mp4, then unload unless "Keep loaded" is set.
-    func generate(_ request: VideoGenRequest, server: ServerManager) {
+    func generate(_ request: VideoGenRequest, server: ServerManager, unloadFirst: [String] = []) {
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            phase = .failed("Prompt is empty.")
+            phase = .failed(.plain("Prompt is empty."))
             return
         }
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
-            phase = .failed("Model \(request.model.repo) is not downloaded. Download it first.")
+        guard request.lanModelId != nil || server.resolveModelDir(request.model.repo) != nil else {
+            phase = .failed(.plain("Model \(request.model.repo) is not downloaded. Download it first."))
             return
         }
 
         task?.cancel()
         generationSeq += 1
         let gen = generationSeq
+        lastTarget = .single(request)
         livePreview = nil
-        phase = .running(step: 0, total: 3, message: "Loading model…")
+        startedAt = Date()
+        let initialMessage = unloadFirst.isEmpty
+            ? L10n.text("Loading model…")
+            : L10n.text("Unloading other models…")
+        phase = .running(step: 0, total: 3, message: initialMessage)
         log = []
 
-        let outputPath = Self.makeOutputPath(prompt: request.prompt)
+        let outputPath = Self.makeOutputPath(prompt: request.prompt, root: videosRoot)
         let prompt = request.prompt
         let fps = request.fps
         let steps = request.steps
@@ -109,6 +132,9 @@ final class VideoGenService: ObservableObject {
                 if !keep, let id = loadedId { try? await server.unloadModel(id: id) }
             }
             do {
+                if !unloadFirst.isEmpty {
+                    guard await unloadBeforeRun(unloadFirst, server: server, gen: gen) else { return }
+                }
                 // Image-to-video: read the first-frame image file → base64 OFF the
                 // main actor (the file can be multi-MB; reading it synchronously in
                 // generate() blocked the UI). The server VAE-encodes it and pins it
@@ -135,7 +161,7 @@ final class VideoGenService: ObservableObject {
                     audioPath.flatMap { Self.audioFileToWavBase64(path: $0) }
                 }.value
                 if audioPath != nil, audioB64 == nil {
-                    setPhase(.failed("Couldn't read the audio clip. Pick a WAV, MP3, M4A, or AAC file."), for: gen)
+                    setPhase(.failed(.plain("Couldn't read the audio clip. Pick a WAV, MP3, M4A, or AAC file.")), for: gen)
                     return
                 }
                 // ref2va: reading 9 images and pulling frames out of 3 clips is
@@ -147,7 +173,7 @@ final class VideoGenService: ObservableObject {
                     await Self.refPayloads(for: request)
                 }.value
                 guard let refs = refPayloads else {
-                    setPhase(.failed("Couldn't read one of the reference files. Images must be PNG or JPEG, clips a QuickTime/MP4 movie of at least 5 frames, and audio a WAV, MP3, M4A or AAC file."), for: gen)
+                    setPhase(.failed(.plain("Couldn't read one of the reference files. Images must be PNG or JPEG, clips a QuickTime/MP4 movie of at least 5 frames, and audio a WAV, MP3, M4A or AAC file.")), for: gen)
                     return
                 }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
@@ -162,67 +188,9 @@ final class VideoGenService: ObservableObject {
                                             request: request, firstFrameB64: firstFrameB64,
                                             lastFrameB64: lastFrameB64,
                                             audioB64: audioB64, refs: refs)
-                // SSE: the server pushes `progress` events per denoise step, then a
-                // `complete` event with the frames. Drive a determinate bar from them.
-                var decoded: DecodedFrames? = nil
-                // Live ETA from the run's own cadence — the only estimate that
-                // knows what this machine is doing right now. A three-hour job
-                // with a bar and no number is indistinguishable from a hang.
-                var clock = H3StepClock()
-                // Floor + tail for the live number (H3 only; LTX keeps the
-                // plain lap mean — its laps are near-uniform and it has no
-                // pre-run model to floor against). `fast` is effectiveFast:
-                // turbo forces the server recipe off, never !bestQuality alone.
-                let pricing: (perStep: Double, tail: Double) =
-                    request.model.backend == .minimaxH3
-                    ? H3TimeEstimate.livePricing(model: request.model,
-                                                 width: request.width, height: request.height,
-                                                 frames: request.numFrames, steps: steps,
-                                                 fast: !request.bestQuality && !request.turbo)
-                    : (0, 0)
-                let startedAt = ProcessInfo.processInfo.systemUptime
-                for try await ev in api.streamGeneration(
-                    port: port, path: "/v1/video/generations", json: body) {
-                    switch ev["type"] as? String {
-                    case "progress":
-                        let step = ev["step"] as? Int ?? 0
-                        let total = ev["total"] as? Int ?? steps
-                        let stage = ev["stage"] as? String ?? "Generating"
-                        clock.observe(step: step)
-                        var message = "\(stage)…"
-                        if let eta = clock.eta(totalSteps: max(total, 1),
-                                               floorPerStep: pricing.perStep, tail: pricing.tail),
-                           eta > 0 {
-                            message += " \(H3TimeEstimate.duration(eta)) left"
-                        }
-                        if let data = MediaSSE.previewJPEG(ev), let img = NSImage(data: data) {
-                            setLivePreview(img, for: gen)
-                        }
-                        setPhase(.running(step: step, total: max(total, 1), message: message), for: gen)
-                    case "complete":
-                        decoded = Self.decodeFrames(ev)
-                    case "error":
-                        await releaseIfNeeded()
-                        setPhase(.failed(ev["message"] as? String ?? "Generation failed."), for: gen)
-                        return
-                    default:
-                        break
-                    }
-                }
+                let frames = try await streamWindow(request, body: body, port: port, gen: gen)
                 await releaseIfNeeded()
-                guard let frames = decoded else {
-                    setPhase(.failed("Server returned no video frames."), for: gen)
-                    return
-                }
-                if Task.isCancelled { setPhase(.cancelled, for: gen); return }
-                // Calibrate this Mac against the anchor model, so the next
-                // estimate is measured rather than extrapolated. Recorded from
-                // the SAMPLING span only — the encode below is ours, not the
-                // model's, and the estimate does not include it.
-                H3RunHistory.remember(model: request.model, width: request.width, height: request.height,
-                                      frames: request.numFrames, steps: steps, fast: !request.bestQuality,
-                                      measuredSeconds: ProcessInfo.processInfo.systemUptime - startedAt)
-                setPhase(.running(step: steps, total: steps, message: "Encoding mp4…"), for: gen)
+                setPhase(.running(step: steps, total: steps, message: L10n.text("Encoding mp4…")), for: gen)
                 let outFps = frames.fps > 0 ? frames.fps : fps
                 let settings = Self.settingsText(
                     request, modelId: modelId,
@@ -251,9 +219,399 @@ final class VideoGenService: ObservableObject {
                     return
                 }
                 await releaseIfNeeded()
-                setPhase(.failed(error.localizedDescription), for: gen)
+                let notice = await MediaErrorNotice.resolveLive(
+                    error: error, server: server, requestedRepo: request.model.repo,
+                    loadedModelId: loadedId, isRemote: request.lanModelId != nil)
+                if Task.isCancelled { setPhase(.cancelled, for: gen); return }
+                setPhase(.failed(notice), for: gen)
             }
         }
+    }
+
+    /// One window: stream `/v1/video/generations`, drive the phase off its
+    /// `progress` events (`label` prefixes the stage, e.g. the shot number) and
+    /// return the decoded frames. A server `error` event throws its message.
+    /// `onStep` replaces the pane's own progress line (a shot rendering beside
+    /// others reports to its lane); `peer` is the LAN machine rendering it.
+    private func streamWindow(_ request: VideoGenRequest, body: [String: Any], port: UInt16, gen: Int,
+                              label: String = "", peer: String? = nil,
+                              onStep: ((Int, Int) -> Void)? = nil) async throws -> DecodedFrames {
+        let peer = peer ?? request.lanModelId.map(LanPick.peer(of:))
+        let steps = request.steps
+        var decoded: DecodedFrames? = nil
+        // Live ETA from the run's own cadence — the only estimate that
+        // knows what this machine is doing right now. A three-hour job
+        // with a bar and no number is indistinguishable from a hang.
+        var clock = H3StepClock()
+        // Floor + tail for the live number (H3 only; LTX keeps the
+        // plain lap mean — its laps are near-uniform and it has no
+        // pre-run model to floor against). `fast` is effectiveFast:
+        // turbo forces the server recipe off, never !bestQuality alone.
+        let pricing: (perStep: Double, tail: Double) =
+            request.model.backend == .minimaxH3
+            ? H3TimeEstimate.livePricing(model: request.model,
+                                         width: request.width, height: request.height,
+                                         frames: request.numFrames, steps: steps,
+                                         fast: !request.bestQuality && !request.turbo)
+            : (0, 0)
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        for try await ev in api.streamGeneration(
+            port: port, path: "/v1/video/generations", json: body) {
+            switch ev["type"] as? String {
+            case "progress":
+                let step = ev["step"] as? Int ?? 0
+                let total = ev["total"] as? Int ?? steps
+                let stage = ev["stage"] as? String ?? L10n.text("Generating")
+                clock.observe(step: step)
+                var message = label + L10n.format("%@…", L10n.text(stage))
+                if let eta = clock.eta(totalSteps: max(total, 1),
+                                       floorPerStep: pricing.perStep, tail: pricing.tail),
+                   eta > 0 {
+                    message += " \(L10n.format("%@ left", H3TimeEstimate.duration(eta)))"
+                }
+                if let img = MediaSSE.previewImage(ev) {
+                    setLivePreview(img, for: gen)
+                }
+                if let onStep { onStep(step, max(total, 1)) } else {
+                    setPhase(.running(step: step, total: max(total, 1), message: message), for: gen)
+                }
+            case "complete":
+                decoded = await offMain { Self.decodeFrames(ev) }
+            case "error":
+                throw MediaGenError.server(
+                    ev["message"] as? String ?? L10n.text("Generation failed."),
+                    code: ev["code"] as? String
+                )
+            default:
+                break
+            }
+        }
+        try Task.checkCancellation()
+        guard let frames = decoded else {
+            throw MediaGenError.server(L10n.text("Server returned no video frames."))
+        }
+        // Calibrate this Mac against the anchor model, so the next
+        // estimate is measured rather than extrapolated. Recorded from
+        // the SAMPLING span only — the encode after this is ours, not the
+        // model's, and the estimate does not include it.
+        let measured = ProcessInfo.processInfo.systemUptime - startedAt
+        // A local video whose steps the Thunderbolt worker shared learns its own speed.
+        var key = peer
+        if key == nil, request.model.backend == .minimaxH3,
+           let c = try? await api.fetchProps(port: port)?.cluster, c.lastSplit, c.serves(request.model.repo) {
+            key = ClusterInfo.thunderboltPeer
+        }
+        H3RunHistory.remember(model: request.model, width: request.width, height: request.height,
+                              frames: request.numFrames, steps: steps, fast: !request.bestQuality && !request.turbo,
+                              measuredSeconds: measured, peer: key)
+        return frames
+    }
+
+    /// One storyboard shot: stream it, then write its mp4 and a PNG of its last frame.
+    private func renderShot(_ req: VideoGenRequest, model: String, index i: Int, in dir: URL, port: UInt16,
+                            gen: Int, label: String, peer: String? = nil,
+                            onStep: ((Int, Int) -> Void)? = nil) async throws -> (mp4: URL, last: URL) {
+        let (first, last) = await Task.detached(priority: .userInitiated) {
+            (req.firstFrameImagePath.flatMap(Self.imageFileToBase64),
+             req.lastFrameImagePath.flatMap(Self.imageFileToBase64))
+        }.value
+        let body = Self.requestBody(model: model, prompt: req.prompt, request: req,
+                                    firstFrameB64: first, lastFrameB64: last)
+        let frames = try await streamWindow(req, body: body, port: port, gen: gen, label: label,
+                                            peer: peer, onStep: onStep)
+        if onStep == nil {
+            setPhase(.running(step: req.steps, total: req.steps, message: label + L10n.text("Encoding mp4…")), for: gen)
+        }
+        let url = dir.appendingPathComponent(String(format: "shot-%02d.mp4", i + 1))
+        let png = dir.appendingPathComponent(String(format: "shot-%02d-last.png", i + 1))
+        let outFps = frames.fps > 0 ? frames.fps : req.fps
+        try await Task.detached(priority: .userInitiated) {
+            try VideoGenService.writeMP4(
+                rgb: frames.rgb, frames: frames.frames,
+                width: frames.width, height: frames.height,
+                fps: outFps, to: url,
+                audioPCM: frames.audioPCM, audioSampleRate: frames.audioSampleRate,
+                audioChannels: frames.audioChannels)
+            guard let data = VideoGenService.lastFramePNG(frames) else {
+                throw MediaGenError.server(L10n.text("Couldn't save the shot's last frame."))
+            }
+            try data.write(to: png)
+        }.value
+        return (url, png)
+    }
+
+    /// A storyboard: one window per shot, each opening on the previous shot's
+    /// last frame, or on the picture the user set for that join
+    /// (`Storyboard.shotRequest`), written to its own mp4 beside a PNG of its
+    /// last frame, then joined into one clip. The model loads once for every
+    /// shot; shots already written stay on disk if a later one fails.
+    /// `peers` = LAN machines serving the same pack: with a picture at every
+    /// join, shots render on them and this Mac at once (`renderAcross`).
+    func generateStoryboard(_ base: VideoGenRequest, shots: [(prompt: String, frames: Int, endFrame: String?, machine: String?)],
+                            peers: [RenderDevice] = [], server: ServerManager, unloadFirst: [String] = []) {
+        guard !shots.isEmpty, shots.allSatisfy({ !$0.prompt.isBlank }) else {
+            phase = .failed(.plain(L10n.text("Every shot needs a prompt.")))
+            return
+        }
+        guard base.lanModelId != nil || server.resolveModelDir(base.model.repo) != nil else {
+            phase = .failed(.plain("Model \(base.model.repo) is not downloaded. Download it first."))
+            return
+        }
+
+        task?.cancel()
+        generationSeq += 1
+        let gen = generationSeq
+        lastTarget = .storyboard(base, shots, peers)
+        livePreview = nil
+        startedAt = Date()
+        let initialMessage = unloadFirst.isEmpty
+            ? L10n.text("Loading model…")
+            : L10n.text("Unloading other models…")
+        phase = .running(step: 0, total: 3, message: initialMessage)
+        log = []
+
+        let outputPath = Self.makeOutputPath(prompt: base.prompt.isBlank ? shots[0].prompt : base.prompt, root: videosRoot)
+        let shotsDir = URL(fileURLWithPath: (outputPath as NSString).deletingPathExtension + "-shots")
+        let keep = base.keepResident
+
+        task = Task {
+            var loadedId: String? = nil
+            func releaseIfNeeded() async {
+                if !keep, let id = loadedId { try? await server.unloadModel(id: id) }
+            }
+            // The shot being worked on; nil once every shot is written.
+            var shotIndex: Int? = 0
+            var failedOnRemote = base.lanModelId != nil
+            do {
+                if !unloadFirst.isEmpty {
+                    guard await unloadBeforeRun(unloadFirst, server: server, gen: gen) else { return }
+                }
+                try FileManager.default.createDirectory(at: shotsDir, withIntermediateDirectories: true)
+                // Each join's picture, cropped to the canvas once, before any shot: the
+                // two shots meeting there read the same pixels whatever machine renders
+                // them, and one the server cannot read (HEIC, a file gone offline) stops
+                // the run now rather than shots later.
+                var endFrames = [String?](repeating: nil, count: shots.count)
+                let (canvasW, canvasH) = (base.width, base.height)
+                for i in shots.indices.dropLast() {
+                    guard let picture = shots[i].endFrame else { continue }
+                    shotIndex = i
+                    guard let data = await Task.detached(priority: .userInitiated, operation: {
+                        Self.canvasPNG(from: URL(fileURLWithPath: picture), width: canvasW, height: canvasH)
+                    }).value else {
+                        throw MediaGenError.server(L10n.format("Couldn't read the picture %@.",
+                                                               (picture as NSString).lastPathComponent))
+                    }
+                    let png = shotsDir.appendingPathComponent(String(format: "shot-%02d-end.png", i + 1))
+                    try data.write(to: png)
+                    endFrames[i] = png.path
+                }
+                shotIndex = 0
+                let (port, modelId, unloadId) = try await server.prepareGenModel(
+                    lanModelId: base.lanModelId, repo: base.model.repo)
+                loadedId = unloadId
+                var shotURLs: [URL] = []
+                var settings: [String] = []
+                let devices = [RenderDevice(modelId: modelId, peer: nil)] + peers
+                if !peers.isEmpty, StoryboardCluster.joinsAnchored(endFrames) {
+                    shotIndex = nil
+                    let pins = shots.map { StoryboardCluster.pin($0.machine, in: devices) }
+                    failedOnRemote = base.lanModelId != nil
+                    let requests = shots.indices.map { i in
+                        Storyboard.shotRequest(base: base, prompt: shots[i].prompt, frames: shots[i].frames,
+                                               index: i, count: shots.count,
+                                               previousLastFrame: i > 0 ? endFrames[i - 1] : nil, endFrame: endFrames[i])
+                    }
+                    shotURLs = try await renderAcross(devices, requests: requests,
+                                                      pins: pins,
+                                                      in: shotsDir, port: port, gen: gen)
+                    settings = requests.indices.map { "--- shot \($0 + 1) ---\n" + Self.settingsText(requests[$0], modelId: modelId) }
+                } else {
+                    var lastFrame: String? = nil
+                    for (i, shot) in shots.enumerated() {
+                        shotIndex = i
+                        let endFrame = endFrames[i]
+                        let req = Storyboard.shotRequest(base: base, prompt: shot.prompt, frames: shot.frames,
+                                                         index: i, count: shots.count, previousLastFrame: lastFrame,
+                                                         endFrame: endFrame)
+                        // One after another, each on the machine chosen for it (this Mac by default).
+                        let device = devices[StoryboardCluster.pin(shot.machine, in: devices) ?? 0]
+                        failedOnRemote = base.lanModelId != nil || device.peer != nil
+                        let label = L10n.format("Shot %lld of %lld · ", Int64(i + 1), Int64(shots.count))
+                            + (device.peer.map { L10n.format("on %@ · ", $0) } ?? "")
+                        let out = try await renderShot(req, model: device.modelId, index: i, in: shotsDir, port: port,
+                                                       gen: gen, label: label, peer: device.peer)
+                        shotURLs.append(out.mp4)
+                        lastFrame = Storyboard.nextOpening(keyframe: endFrame, renderedLastFrame: out.last.path)
+                        settings.append("--- shot \(i + 1) ---\n" + Self.settingsText(req, modelId: modelId))
+                    }
+                }
+                shotIndex = nil
+                failedOnRemote = base.lanModelId != nil
+                await releaseIfNeeded()
+                setPhase(.running(step: 1, total: 1, message: L10n.text("Joining shots…")), for: gen)
+                try await Self.stitchShots(shotURLs, to: URL(fileURLWithPath: outputPath))
+                try? Self.writeSettingsSidecar(settings.joined(separator: "\n"), forVideo: outputPath)
+                setPhase(.completed(path: outputPath), for: gen)
+                insertRecent(outputPath)
+            } catch {
+                let underlying: Error
+                if let across = error as? RenderAcrossFailure {
+                    underlying = across.underlying
+                    failedOnRemote = base.lanModelId != nil || across.isRemote
+                } else {
+                    underlying = error
+                }
+                if Task.isCancelled || Self.isCancellation(underlying) {
+                    setPhase(.cancelled, for: gen)
+                    return
+                }
+                await releaseIfNeeded()
+                let message = shotIndex.map {
+                    L10n.format("Shot %lld of %lld: %@", Int64($0 + 1), Int64(shots.count), underlying.localizedDescription)
+                } ?? underlying.localizedDescription
+                let notice = await MediaErrorNotice.resolveLive(
+                    error: underlying, message: message, server: server, requestedRepo: base.model.repo,
+                    loadedModelId: loadedId, isRemote: failedOnRemote)
+                if Task.isCancelled { setPhase(.cancelled, for: gen); return }
+                setPhase(.failed(notice), for: gen)
+            }
+        }
+    }
+
+    private func unloadBeforeRun(_ ids: [String], server: ServerManager, gen: Int) async -> Bool {
+        switch await MediaErrorNotice.unloadModels(ids, server: server) {
+        case .completed:
+            setPhase(.running(step: 0, total: 3, message: L10n.text("Loading model…")), for: gen)
+            return true
+        case .cancelled:
+            setPhase(.cancelled, for: gen)
+            return false
+        case .skippedBusy(let busyIds):
+            setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
+            return false
+        case .failed(let failedIds, let detail):
+            setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
+            return false
+        }
+    }
+
+    func unloadOtherModelsAndRetry(server: ServerManager) {
+        guard case .failed(let notice) = phase,
+              notice.canUnloadAndRetry,
+              let target = lastTarget else { return }
+        switch target {
+        case .single(let request):
+            generate(request, server: server, unloadFirst: notice.otherModelIds)
+        case .storyboard(let base, let shots, let peers):
+            generateStoryboard(base, shots: shots, peers: peers, server: server, unloadFirst: notice.otherModelIds)
+        }
+    }
+
+    /// Every shot at once across `devices` (this Mac first), one shot per machine
+    /// at a time, as `ShotDispatcher` plans them; a machine that fails leaves the
+    /// run and its shot goes to another. Returns the shots' mp4s in film order.
+    private func renderAcross(_ devices: [RenderDevice], requests: [VideoGenRequest], pins: [Int?], in dir: URL,
+                              port: UInt16, gen: Int) async throws -> [URL] {
+        let costs = requests.map {
+            H3TimeEstimate.seconds(model: $0.model, width: $0.width, height: $0.height, frames: $0.numFrames,
+                                   steps: $0.steps, fast: !$0.bestQuality && !$0.turbo, hardware: .anchor)
+        }
+        var dispatcher = ShotDispatcher(costs: costs, factors: devices.map { H3TimeEstimate.speedFactor(peer: $0.peer).factor },
+                                        pins: pins)
+        var urls = [URL?](repeating: nil, count: requests.count)
+        var lanes: [Int: (shot: Int, step: Int, total: Int)] = [:]
+        var rendering: [Int: Task<(mp4: URL, last: URL), Error>] = [:]
+        var lastFailure: (error: Error, isRemote: Bool)?
+        let t0 = ProcessInfo.processInfo.systemUptime
+        func report() {
+            let done = urls.compactMap { $0 }.count
+            let busy = lanes.keys.sorted().map { d -> String in
+                let l = lanes[d]!
+                return L10n.format("%@ shot %lld (%lld/%lld)", StoryboardCluster.name(devices[d]),
+                                   Int64(l.shot + 1), Int64(l.step), Int64(l.total))
+            }
+            setPhase(.running(step: done, total: requests.count,
+                              message: L10n.format("%lld of %lld shots · ", Int64(done), Int64(requests.count))
+                                  + busy.joined(separator: " · ")), for: gen)
+        }
+        func lane(_ d: Int) async throws {
+            while !dispatcher.done, dispatcher.usable(d) {
+                try Task.checkCancellation()
+                let now = ProcessInfo.processInfo.systemUptime - t0
+                guard let s = dispatcher.next(for: d, now: now) else {
+                    try await Task.sleep(for: .seconds(2))
+                    continue
+                }
+                if let other = lanes.first(where: { $0.value.shot == s })?.key {
+                    log.append(L10n.format("%@ renders shot %lld again: %@ would take longer to finish it",
+                                           StoryboardCluster.name(devices[d]), Int64(s + 1),
+                                           StoryboardCluster.name(devices[other])))
+                }
+                lanes[d] = (s, 0, requests[s].steps)
+                report()
+                // Speed from the steps after the first, which also carries the load.
+                var firstStep: (step: Int, at: Double)?
+                var liveFactor: Double?
+                let job = Task { @MainActor in
+                    try await renderShot(requests[s], model: devices[d].modelId, index: s, in: dir, port: port,
+                                         gen: gen, label: "", peer: devices[d].peer) { step, total in
+                        lanes[d] = (s, step, total)
+                        report()
+                        let at = ProcessInfo.processInfo.systemUptime
+                        guard let f = firstStep else { firstStep = (step, at); return }
+                        if step - f.step >= 3, total > 0 {
+                            liveFactor = (at - f.at) / (costs[s] * Double(step - f.step) / Double(total))
+                            dispatcher.measured(d, factor: liveFactor!)
+                        }
+                    }
+                }
+                rendering[d] = job
+                do {
+                    let out = try await withTaskCancellationHandler { try await job.value } onCancel: { job.cancel() }
+                    rendering[d] = nil
+                    guard urls[s] == nil else { continue }
+                    urls[s] = out.mp4
+                    dispatcher.measured(d, factor: (ProcessInfo.processInfo.systemUptime - t0 - now) / costs[s])
+                    for j in dispatcher.finished(d) { rendering[j]?.cancel() }
+                    lanes[d] = nil
+                    report()
+                } catch {
+                    rendering[d] = nil
+                    if Task.isCancelled { throw error }
+                    if urls[s] != nil {
+                        // Another Mac finished this shot first: keep what this one showed of its speed.
+                        lanes[d] = nil
+                        report()
+                        if let peer = devices[d].peer, let f = liveFactor {
+                            let r = requests[s]
+                            H3RunHistory.remember(model: r.model, width: r.width, height: r.height, frames: r.numFrames,
+                                                  steps: r.steps, fast: !r.bestQuality && !r.turbo,
+                                                  measuredSeconds: f * costs[s], peer: peer)
+                        }
+                        continue
+                    }
+                    if Self.isCancellation(error) { throw error }
+                    lastFailure = (error, devices[d].peer != nil)
+                    dispatcher.failed(d, shot: s)
+                    lanes[d] = nil
+                    log.append(L10n.format("%@ left the run: %@", StoryboardCluster.name(devices[d]),
+                                           error.localizedDescription))
+                    report()
+                }
+            }
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for d in devices.indices { group.addTask { @MainActor in try await lane(d) } }
+            try await group.waitForAll()
+        }
+        guard urls.allSatisfy({ $0 != nil }) else {
+            if let failure = lastFailure {
+                throw RenderAcrossFailure(underlying: failure.error, isRemote: failure.isRemote)
+            }
+            throw MediaGenError.server(L10n.text("Some shots did not render."))
+        }
+        return urls.compactMap { $0 }
     }
 
     /// Awaitable generation for the agent's `generate_video` tool. Same load →
@@ -263,7 +621,8 @@ final class VideoGenService: ObservableObject {
     /// hijacks the Video window. `onProgress` drives the chat's own meter, which
     /// matters most here: this is the tool that takes minutes.
     func generateForAgent(_ request: VideoGenRequest, server: ServerManager,
-                          onProgress: ((MediaGenProgress) -> Void)? = nil) async throws -> String {
+                          onProgress: ((MediaGenProgress) -> Void)? = nil,
+                          onPreview: ((NSImage) -> Void)? = nil) async throws -> String {
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MediaGenError.emptyInput("Prompt")
         }
@@ -280,6 +639,11 @@ final class VideoGenService: ObservableObject {
                                          message: message, startedAt: startedAt))
         }
         report(0, 0, "Loading model")
+        guard let refs = await Task.detached(priority: .userInitiated, operation: {
+            await Self.refPayloads(for: request)
+        }).value else {
+            throw MediaGenError.server(L10n.text("Couldn't read one of the reference files."))
+        }
 
         let (port, modelId, unloadId) = try await server.prepareGenModel(
             lanModelId: request.lanModelId, repo: request.model.repo)
@@ -289,22 +653,26 @@ final class VideoGenService: ObservableObject {
         do {
             var decoded: DecodedFrames? = nil
             let body = Self.requestBody(model: modelId, prompt: request.prompt,
-                                        request: request, firstFrameB64: nil, audioB64: nil)
+                                        request: request, firstFrameB64: nil, audioB64: nil, refs: refs)
             for try await ev in api.streamGeneration(
                 port: port, path: "/v1/video/generations", json: body) {
                 switch MediaSSE.classify(ev) {
                 case .progress(let step, let total, let stage):
+                    if let onPreview, let img = MediaSSE.previewImage(ev) {
+                        onPreview(img)
+                    }
                     report(step, total == 0 ? steps : total, MediaSSE.stageLabel(stage))
                 case .complete:
-                    decoded = Self.decodeFrames(ev)
+                    decoded = await offMain { Self.decodeFrames(ev) }
                 case .failed(let m):
                     throw MediaGenError.server(m)
                 case .ignored:
                     break
                 }
             }
+            try Task.checkCancellation()
             guard let frames = decoded else {
-                throw MediaGenError.server("Server returned no video frames.")
+                throw MediaGenError.server(L10n.text("Server returned no video frames."))
             }
             report(steps, steps, "Encoding mp4")
             let outFps = frames.fps > 0 ? frames.fps : request.fps
@@ -686,7 +1054,7 @@ final class VideoGenService: ObservableObject {
     /// Longest edge a reference frame is shipped at. The server normalizes a
     /// reference video to a 768 short edge anyway, so sending phone-native
     /// frames is pure payload — a 124-frame clip at 4K is hundreds of MB of
-    /// base64 against a 64 MB request cap.
+    /// base64 against the server's 512 MB request cap.
     nonisolated static let refFrameMaxEdge: CGFloat = 1024
 
     /// How many frames of a reference clip to actually ship. H3's ladder is
@@ -819,6 +1187,165 @@ final class VideoGenService: ObservableObject {
         return out
     }
 
+    /// The clip's final frame as a lossless PNG: the next shot's first frame.
+    nonisolated static func lastFramePNG(_ f: DecodedFrames) -> Data? {
+        let bytes = f.width * f.height * 3
+        guard f.frames > 0, bytes > 0, f.rgb.count >= f.frames * bytes,
+              let provider = CGDataProvider(data: f.rgb.subdata(in: (f.frames - 1) * bytes ..< f.frames * bytes) as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: f.width, height: f.height, bitsPerComponent: 8, bitsPerPixel: 24,
+                                  bytesPerRow: f.width * 3, space: space,
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                                  provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return nil }
+        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    }
+
+    /// A picture as a PNG of exactly `width` x `height`, upright and cropped to
+    /// cover it (`Storyboard.coverRect`); nil when the Mac cannot read it.
+    nonisolated static func canvasPNG(from url: URL, width: Int, height: Int) -> Data? {
+        guard width > 0, height > 0, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pw = props[kCGImagePropertyPixelWidth] as? Int, let ph = props[kCGImagePropertyPixelHeight] as? Int,
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                  kCGImageSourceCreateThumbnailFromImageAlways: true,
+                  kCGImageSourceCreateThumbnailWithTransform: true,
+                  kCGImageSourceThumbnailMaxPixelSize: max(pw, ph)] as CFDictionary),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+        else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: Storyboard.coverRect(source: CGSize(width: image.width, height: image.height),
+                                                 canvas: CGSize(width: width, height: height)))
+        guard let out = ctx.makeImage() else { return nil }
+        return NSBitmapImageRep(cgImage: out).representation(using: .png, properties: [:])
+    }
+
+    /// Join shot mp4s end to end. Every shot after the first OPENS on the frame
+    /// the one before it ended on, so that frame (and its slice of sound) is cut
+    /// from the joining shot — the server's own chain shares its seams the same way.
+    /// The last two frames before each join fade into the next shot (`Storyboard.seamBlends`).
+    /// Frames are found by their own times, so no frame or sample rate is assumed.
+    nonisolated static func stitchShots(_ shots: [URL], to out: URL) async throws {
+        let comp = AVMutableComposition()
+        guard let video = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
+        else { throw MuxError.writerInit }
+        var audio: AVMutableCompositionTrack? = nil
+        var cursor = CMTime.zero
+        var keptFrames: [[Double]] = []
+        var ends: [Double] = []
+        for (i, url) in shots.enumerated() {
+            let asset = AVURLAsset(url: url)
+            guard let v = try await asset.loadTracks(withMediaType: .video).first else { throw MuxError.writerInit }
+            let vRange = try await v.load(.timeRange)
+            let frames = try await frameTimes(of: asset, track: v)
+            let cut = i == 0 ? 0 : 1
+            guard frames.count > cut else { throw MuxError.writerInit }
+            let start = i == 0 ? vRange.start : frames[cut]
+            let range = CMTimeRange(start: start, end: vRange.end)
+            try video.insertTimeRange(range, of: v, at: cursor)
+            if let a = try await asset.loadTracks(withMediaType: .audio).first {
+                let aRange = range.intersection(try await a.load(.timeRange))
+                if audio == nil {
+                    audio = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
+                }
+                if !aRange.isEmpty { try audio?.insertTimeRange(aRange, of: a, at: cursor + (aRange.start - start)) }
+            }
+            keptFrames.append(frames[cut...].map { (cursor + ($0 - start)).seconds })
+            cursor = cursor + range.duration
+            ends.append(cursor.seconds)
+        }
+        try? FileManager.default.removeItem(at: out)
+        guard let export = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetHighestQuality)
+        else { throw MuxError.writerInit }
+        let blends = Storyboard.seamBlends(keptFrames: keptFrames, ends: ends)
+        if !blends.isEmpty {
+            export.videoComposition = try await seamComposition(comp, blends: blends)
+        }
+        try await export.export(to: out, as: .mp4)
+    }
+
+    /// When each frame of a video track starts on the track's timeline, in
+    /// presentation order, read off the samples themselves (nothing is decoded).
+    /// Samples carry MEDIA times, which the track's edit list shifts (by the
+    /// B-frame delay, for one); a sample outside every edit is not shown.
+    nonisolated private static func frameTimes(of asset: AVAsset, track: AVAssetTrack) async throws -> [CMTime] {
+        let edits = try await track.load(.segments).filter { !$0.isEmpty }.map(\.timeMapping)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        reader.add(output)
+        guard reader.startReading() else { throw MuxError.writerInit }
+        var times: [CMTime] = []
+        while let sample = output.copyNextSampleBuffer() {
+            let t = CMSampleBufferGetPresentationTimeStamp(sample)
+            guard t.isValid, CMSampleBufferGetNumSamples(sample) > 0,
+                  let edit = edits.first(where: { $0.source.containsTime(t) }) else { continue }
+            times.append(CMTimeMapTimeFromRangeToRange(t, fromRange: edit.source, toRange: edit.target))
+        }
+        return times.sorted()
+    }
+
+    /// The frames a join fades into, read back from the joined clip itself so
+    /// they match the frames they are blended with.
+    private final class SeamTargets: @unchecked Sendable {
+        let images: [Int: CIImage]
+        init(_ images: [Int: CIImage]) { self.images = images }
+    }
+
+    nonisolated private static func seamComposition(_ comp: AVComposition,
+                                                    blends: [Storyboard.SeamBlend]) async throws -> AVVideoComposition {
+        guard let track = try await comp.loadTracks(withMediaType: .video).first else { throw MuxError.writerInit }
+        var images: [Int: CIImage] = [:]
+        for blend in blends where images[blend.join] == nil {
+            // At the middle of the frame, which no join's rounding can move off it;
+            // decoded the way the export decodes the frames it is mixed with (YUV
+            // with its colour tags), so both enter Core Image the same way.
+            let reader = try AVAssetReader(asset: comp)
+            reader.timeRange = CMTimeRange(start: CMTime(seconds: blend.into, preferredTimescale: 1_000_000),
+                                           duration: CMTime(value: 1, timescale: 1_000_000))
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+            reader.add(output)
+            guard reader.startReading(), let sample = output.copyNextSampleBuffer(),
+                  let buffer = CMSampleBufferGetImageBuffer(sample) else { throw MuxError.writerInit }
+            images[blend.join] = CIImage(cvPixelBuffer: buffer)
+            reader.cancelReading()
+        }
+        let targets = SeamTargets(images)
+        // The composition keeps the shots' own frame timing; a frame is matched by
+        // the span it shows for, nudged past the start so rounding cannot miss it.
+        if #available(macOS 26.0, *) {
+            return try await AVVideoComposition(applyingFiltersTo: comp) { params in
+                let t = params.compositionTime.seconds + 1e-4
+                guard let blend = blends.first(where: { $0.frame.contains(t) }),
+                      let target = targets.images[blend.join] else {
+                    return AVCIImageFilteringResult(resultImage: params.sourceImage)
+                }
+                return AVCIImageFilteringResult(resultImage: dissolve(params.sourceImage, into: target, weight: blend.weight))
+            }
+        } else {
+            return AVVideoComposition(asset: comp, applyingCIFiltersWithHandler: { request in
+                let t = request.compositionTime.seconds + 1e-4
+                guard let blend = blends.first(where: { $0.frame.contains(t) }),
+                      let target = targets.images[blend.join] else {
+                    request.finish(with: request.sourceImage, context: nil)
+                    return
+                }
+                request.finish(with: dissolve(request.sourceImage, into: target, weight: blend.weight), context: nil)
+            })
+        }
+    }
+
+    /// `weight` of the way from `a` to `b`.
+    nonisolated private static func dissolve(_ a: CIImage, into b: CIImage, weight: Double) -> CIImage {
+        let mix = CIFilter.dissolveTransition()
+        mix.inputImage = a
+        mix.targetImage = b
+        mix.time = Float(weight)
+        return (mix.outputImage ?? a).cropped(to: a.extent)
+    }
+
     enum MuxError: Error { case writerInit, noPool, frameBuffer(Int), frameAppend(Int, String), finishFailed(String), audioBuffer }
 
     /// Mux raw RGB frames (+ optional stereo PCM) → h264/aac mp4 via AVAssetWriter.
@@ -896,19 +1423,20 @@ final class VideoGenService: ObservableObject {
                 guard let pb = pbOut else { muxFailure = .frameBuffer(f); return }
                 CVPixelBufferLockBaseAddress(pb, [])
                 if let base = CVPixelBufferGetBaseAddress(pb) {
-                    let dst = base.assumingMemoryBound(to: UInt8.self)
                     let bpr = CVPixelBufferGetBytesPerRow(pb)
-                    for h in 0..<height {
-                        let rowBase = ((f * height + h) * width) * 3
-                        for w in 0..<width {
-                            let s = rowBase + w * 3
-                            let d = h * bpr + w * 4
-                            dst[d + 0] = src[s + 2] // B
-                            dst[d + 1] = src[s + 1] // G
-                            dst[d + 2] = src[s + 0] // R
-                            dst[d + 3] = 255        // A
-                        }
-                    }
+                    var srcBuf = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: src.advanced(by: f * height * width * 3)),
+                        height: vImagePixelCount(height),
+                        width: vImagePixelCount(width),
+                        rowBytes: width * 3
+                    )
+                    var dstBuf = vImage_Buffer(
+                        data: base,
+                        height: vImagePixelCount(height),
+                        width: vImagePixelCount(width),
+                        rowBytes: bpr
+                    )
+                    vImageConvert_RGB888toBGRA8888(&srcBuf, nil, 255, &dstBuf, false, vImage_Flags(kvImageNoFlags))
                 }
                 CVPixelBufferUnlockBaseAddress(pb, [])
                 let pts = CMTime(value: Int64(f) * Int64(ts) / Int64(max(fps, 1)), timescale: ts)
@@ -1007,7 +1535,7 @@ final class VideoGenService: ObservableObject {
     }
 
     private func loadRecent() {
-        let root = MediaStorage.videosRoot
+        let root = videosRoot
         let fm = FileManager.default
         guard let days = try? fm.contentsOfDirectory(atPath: root) else { return }
         var paths: [(String, Date)] = []
@@ -1023,11 +1551,11 @@ final class VideoGenService: ObservableObject {
         recent = paths.sorted { $0.1 > $1.1 }.prefix(40).map(\.0)
     }
 
-    private static func makeOutputPath(prompt: String) -> String {
+    private static func makeOutputPath(prompt: String, root: String = MediaStorage.videosRoot) -> String {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let day = df.string(from: Date())
-        let dayDir = (MediaStorage.videosRoot as NSString).appendingPathComponent(day)
+        let dayDir = (root as NSString).appendingPathComponent(day)
         try? FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
         let tf = DateFormatter()
         tf.dateFormat = "yyyy-MM-dd_HH-mm-ss"

@@ -23,18 +23,22 @@ One thing to get right in any manual config: the context window. The server pins
 
 Two ways to skip everything below:
 
-- **MLX Core app**: the tray's **Code** button detects the CLIs installed on your Mac and launches them preconfigured against the running server (the App Store build shows copy-paste commands instead, since it isn't allowed to launch other apps).
+- **MLX-Serve app**: the tray's **Code** button detects the CLIs installed on your Mac and launches them preconfigured against the running server (the App Store build shows copy-paste commands instead, since it isn't allowed to launch other apps).
 - **`mlx-serve launch <agent>`**: same thing from the terminal, ollama-style:
 
 ```bash
-mlx-serve launch claude              # any of: claude, pi, omp, opencode, opencode2, codex, hermes, aider
+mlx-serve launch claude              # any of: claude, pi, omp, opencode, codex, hermes, aider, fx, grok, zcode
 mlx-serve launch codex --model Qwen3.5-27B-MLX-4bit
 mlx-serve launch codex -- resume     # everything after -- goes to the agent
 ```
 
-If no server is running, `launch` starts the MLX Core app and waits; without the app installed it tells you to run `mlx-serve serve` first. Flags: `--model`, `--url`, `--port`, `--print` (write the configs and print the launch script instead of running), `--no-start`.
+If no server is running, `launch` starts the MLX-Serve app and waits; without the app installed it tells you to run `mlx-serve serve` first. Flags: `--model`, `--url`, `--port`, `--print` (write the configs and print the launch script instead of running), `--no-start`.
 
-Both launchers write configs into dedicated `~/.mlx-serve/<agent>/` folders and never touch your real agent configs (`~/.claude`, `~/.pi`, `~/.omp`, `~/.codex`, `~/.hermes` stay yours).
+Both launchers write configs into dedicated `~/.mlx-serve/<agent>/` folders and never touch your real agent configs (`~/.claude`, `~/.pi`, `~/.omp`, `~/.codex`, `~/.hermes`, `~/.grok`, `~/.zcode` stay yours). fx is the exception: it reads providers only from `~/.fx/settings.json`, so the launch sets the `providers.mlx-serve` entry there and selects it with `FX_PROVIDER`/`FX_MODEL`, leaving the rest of the file, your default provider included, as it was. Codex is the exception: it launches against your real Codex home so MCP servers, plugins, and auth work; the only file the launch writes for it is `~/.mlx-serve/codex/model-instructions.md`, never into your Codex home — see [Codex](#codex).
+
+### ZCode
+
+[ZCode](https://github.com/zai-org/ZCode) installs from source: build its CLI per its README and put `zcode` on your PATH. `mlx-serve launch zcode` then points it at the server's OpenAI Chat Completions API with every served chat model and its advertised context; `--model` picks one, args after `--` go to `zcode` (`-- -p "fix the tests"` runs one headless prompt). Config lands in `~/.mlx-serve/zcode/provider_config.json`, and ZCode's data dir moves to `~/.mlx-serve/zcode` via `ZCODE_DATA_BASE_DIR`.
 
 ## Coding agents (manual setup)
 
@@ -70,12 +74,12 @@ cat > ~/.mlx-serve/pi/models.json <<'EOF'
       "compat": {
         "supportsDeveloperRole": false,
         "supportsReasoningEffort": true,
-        "maxTokensField": "max_tokens",
-        "thinkingFormat": "qwen"
+        "maxTokensField": "max_tokens"
       },
       "models": [
         {"id": "MODEL_ID", "name": "MODEL_ID (mlx-serve)", "input": ["text"],
-         "contextWindow": CTX, "maxTokens": 8192, "reasoning": true}
+         "contextWindow": CTX, "maxTokens": 8192, "reasoning": true,
+         "thinkingLevelMap": {"off": "none", "xhigh": "xhigh", "max": "max"}}
       ]
     }
   }
@@ -101,12 +105,16 @@ providers:
       supportsDeveloperRole: false
       supportsReasoningEffort: true
       maxTokensField: max_tokens
-      thinkingFormat: qwen
+      thinkingFormat: openai
+      reasoningDisableMode: none-effort
     models:
       - id: "MODEL_ID"
         contextWindow: CTX
         maxTokens: 8192
         reasoning: true
+        thinking:
+          mode: effort
+          efforts: [minimal, low, medium, high, xhigh]
         input: [text]
 EOF
 export PI_CODING_AGENT_DIR="$HOME/.mlx-serve/omp"
@@ -117,59 +125,32 @@ omp also supports live discovery instead of a static list: replace the `models:`
 
 ### OpenCode
 
-No file needed. `OPENCODE_CONFIG_CONTENT` merges over your own config, so plugins and settings keep working.
+`mlx-serve launch opencode` sets it up for you (OpenCode 2 or newer). No file needed: `OPENCODE_CONFIG_CONTENT` merges over your own config, so plugins and settings keep working, and it pins the model, since OpenCode has no root `--model` flag.
 
 ```bash
-export OPENCODE_CONFIG_CONTENT='{"$schema": "https://opencode.ai/config.json", "provider": {"mlx": {"npm": "@ai-sdk/openai-compatible", "name": "MLX Serve (local)", "options": {"baseURL": "http://127.0.0.1:11234/v1"}, "models": {"MODEL_ID": {"name": "MODEL_ID (mlx-serve)", "limit": {"context": CTX, "output": 8192}}}}}}'
-opencode --model mlx/MODEL_ID
-```
-
-### OpenCode 2
-
-`opencode2` (npm `@opencode/cli`) reuses the same `OPENCODE_CONFIG_CONTENT` provider JSON. The launcher also writes a dedicated config dir and registers the mlx-serve monitor plugin (sidebar stats + footer turn meter, reading `GET /metrics.json`).
-
-**Start the server with `--metrics`** (`mlx-serve serve --metrics`). The CLI server has metrics off by default and answers `/metrics.json` with 503; the plugin then shows `feed --metrics off` and an otherwise empty panel, while the footer turn meter still works from the streamed response. The MLX Core app enables metrics by default. `mlx-serve launch opencode2` probes the endpoint and prints a warning when it is off.
-
-```bash
-export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"
-export OPENCODE_CONFIG_CONTENT='{"$schema": "https://opencode.ai/config.json", "provider": {"mlx": {"npm": "@ai-sdk/openai-compatible", "name": "MLX Serve (local)", "options": {"baseURL": "http://127.0.0.1:11234/v1"}, "models": {"MODEL_ID": {"name": "MODEL_ID (mlx-serve)", "limit": {"context": CTX, "output": 8192}}}}}}'
-```
-
-`$XDG_CONFIG_HOME/opencode/cli.json` (plugin `package` is relative to that config dir):
-
-```json
-{ "plugins": [ { "package": "./plugins/mlx-serve", "options": { "metricsUrl": "http://127.0.0.1:11234/metrics.json" } } ] }
-```
-
-Loopback omits `metricsToken`; a non-loopback URL adds `"metricsToken": "mlx-serve"` (`Authorization: Bearer`). `mlx-serve launch opencode2` copies the plugin into `~/.mlx-serve/opencode2/opencode/plugins/mlx-serve/` and never writes `~/.config/opencode/`.
-
-```bash
-opencode2 --model mlx/MODEL_ID
+export OPENCODE_CONFIG_CONTENT='{"$schema": "https://opencode.ai/config.json", "model": "mlx/MODEL_ID", "provider": {"mlx": {"npm": "@ai-sdk/openai-compatible", "name": "MLX Serve (local)", "options": {"baseURL": "http://127.0.0.1:11234/v1"}, "models": {"MODEL_ID": {"name": "MODEL_ID (mlx-serve)", "limit": {"context": CTX, "output": 8192}}}}}}'
+opencode --standalone
 ```
 
 ### Codex
 
-Current Codex speaks only the OpenAI Responses wire API, which mlx-serve serves at `/v1/responses`. `CODEX_HOME` relocates its whole config tree (the folder must exist before codex runs). No key setup: with no `env_key` configured, codex skips the login screen.
+Current Codex speaks only the OpenAI Responses wire API, which mlx-serve serves at `/v1/responses`. mlx-serve writes nothing into your Codex home (`${CODEX_HOME:-$HOME/.codex}`): its settings ride `-c key=value` overrides that codex merges over your own `config.toml`, so your MCP servers, plugins, login and project trusts keep working. No key setup: with no `env_key` configured, codex skips the login screen. Codex launches carry no mlx-serve skill, since codex has no setting for an extra skills folder. The launchers additionally write `~/.mlx-serve/codex/model-instructions.md` — a short base-instructions file written in this repo, teaching local models the tool contract of the current codex (its built-in fallback prompt names tools the binary no longer declares and ends the turn when the model only narrates its next step) — and pass it as `-c model_instructions_file=…`; `MLX_SERVE_CODEX_MODEL_INSTRUCTIONS=off` (or `0`), or the file being missing, keeps codex's own fallback prompt.
 
 No `codex` on PATH but you have the ChatGPT desktop app? It bundles the CLI at `/Applications/ChatGPT.app/Contents/Resources/codex` (the launchers find it there automatically; `mlx-serve launch chatgpt` works too).
 
-Codex will print `Model metadata for <id> not found. Defaulting to fallback metadata` on every turn. That's its internal catalog of OpenAI model ids and it fires for any custom provider's model; it's cosmetic. The part that matters, the context window, comes from `model_context_window` in the config above, which overrides the fallback.
+Codex will print `Model metadata for <id> not found. Defaulting to fallback metadata` on every turn. That's its internal catalog of OpenAI model ids and it fires for any custom provider's model; it's cosmetic. The part that matters, the context window, comes from the `-c model_context_window=…` override below, which overrides the fallback.
 
 ```bash
-mkdir -p ~/.mlx-serve/codex
-cat > ~/.mlx-serve/codex/config.toml <<'EOF'
-model = "MODEL_ID"
-model_provider = "mlx"
-model_context_window = CTX
-
-[model_providers.mlx]
-name = "MLX Serve (local)"
-base_url = "http://127.0.0.1:11234/v1"
-wire_api = "responses"
-EOF
-export CODEX_HOME="$HOME/.mlx-serve/codex"
-codex
+codex \
+  -c 'model="MODEL_ID"' \
+  -c 'model_provider="mlx"' \
+  -c model_context_window=CTX \
+  -c 'model_providers.mlx.name="MLX Serve (local)"' \
+  -c 'model_providers.mlx.base_url="http://127.0.0.1:11234/v1"' \
+  -c 'model_providers.mlx.wire_api="responses"'
 ```
+
+Beyond these lines `mlx-serve launch codex` also passes `-c model_instructions_file="$HOME/.mlx-serve/codex/model-instructions.md"` for the file it writes there; codex refuses to start when that path is missing, so a hand-run codex without the file should leave the line out.
 
 ### Hermes
 
@@ -224,6 +205,55 @@ EOF
 export OPENAI_API_BASE='http://127.0.0.1:11234/v1'
 export OPENAI_API_KEY=mlx-serve
 aider --model openai/MODEL_ID --model-metadata-file ~/.mlx-serve/aider/model-metadata.json
+```
+
+### Grok
+
+xAI's `grok` CLI (Grok Build) reads its whole config tree from `GROK_HOME`. An env-only setup (`GROK_MODELS_BASE_URL` + `XAI_API_KEY`) does not work against a local server: grok checks the key with xAI and treats a placeholder as signed out. The key goes on each model instead, and the helper models (session titles, image descriptions, suggestions) are pinned to the same model; otherwise they ask for an xAI model id.
+
+```bash
+mkdir -p ~/.mlx-serve/grok
+cat > ~/.mlx-serve/grok/config.toml <<'EOF'
+[models]
+default = "MODEL_ID"
+session_summary = "MODEL_ID"
+image_description = "MODEL_ID"
+prompt_suggestion = "MODEL_ID"
+
+[model."MODEL_ID"]
+model = "MODEL_ID"
+base_url = "http://127.0.0.1:11234/v1"
+name = "MODEL_ID (mlx-serve)"
+api_key = "mlx-serve"
+context_window = CTX
+max_completion_tokens = 8192
+supports_reasoning_effort = true
+reasoning_efforts = ["none", "low", "medium", "high"]
+inference_idle_timeout_secs = 1800
+EOF
+export GROK_HOME="$HOME/.mlx-serve/grok"
+grok
+```
+
+### fx
+
+fx reads custom providers only from `~/.fx/settings.json`. Add this entry to its `providers` object (keep the rest of the file):
+
+```json
+"mlx-serve": {
+  "protocol": "openai-chat-completions",
+  "base_url": "http://127.0.0.1:11234/v1",
+  "auth": { "type": "none" },
+  "model_metadata": {
+    "MODEL_ID": { "context_window": CTX, "max_output_tokens": 8192, "supports_tool_use": true }
+  }
+}
+```
+
+Then select it per run, so your default provider stays as it is:
+
+```bash
+FX_PROVIDER=mlx-serve FX_MODEL=MODEL_ID fx
 ```
 
 ## Editors and apps
@@ -289,4 +319,4 @@ Continue, Cline, Goose and most other tools have an "OpenAI-compatible" provider
 
 ## Sandboxed agents
 
-The MLX Core app can also run pi and hermes inside a Linux VM (Agent Sandbox) with the config injected for you. See [docs/app.md](app.md).
+The MLX-Serve app can also run pi and hermes inside a Linux VM (Agent Sandbox) with the config injected for you. See [docs/app.md](app.md).

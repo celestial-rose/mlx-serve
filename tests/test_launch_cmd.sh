@@ -1,27 +1,22 @@
 #!/bin/bash
-# Integration test: `mlx-serve launch <agent>` (issue #188) — configures and
-# launches a third-party coding agent against the local server, ollama-style.
+# test_launch_cmd.sh — `mlx-serve launch <agent>`: an unknown agent errors naming the choices; no server + --no-start
+# prints how to start one (exit 1, never a hang); against a live server `--print` for omp, codex, claude, opencode
+# and zcode writes configs that carry the server's ADVERTISED context, never a
+# hardcoded one (omp contextWindow + PI_CODING_AGENT_DIR; codex `-c model_context_window` + wire_api "responses" on
+# the launch line, nothing in CODEX_HOME; claude CLAUDE_CODE_MAX_CONTEXT_TOKENS + the derived output budget; zcode
+# provider_config.json contextWindow + baseUrl); extras after `--` ride the invocation line shell-quoted. Configs land
+# in ~/.mlx-serve/<agent>/, never a user's real agent config.
 #
-# Pins:
-#   [1] unknown agent → error naming the choices
-#   [2] no server + --no-start → instructions to start one, exit 1
-#   [3] launch omp --print against a live server: script exports the pi-spelled
-#       agent dir var, targets the served model, and the written models.yml
-#       carries the server's ADVERTISED context (never a hardcoded one)
-#   [4] launch codex --print: config.toml targets our /v1/responses
-#       (wire_api = "responses") with the advertised context
-#   [5] launch claude --print: env-only script, no config file, ADVERTISED
-#       context declared verbatim (CLAUDE_CODE_MAX_CONTEXT_TOKENS — without it
-#       Claude Code assumes 200k and auto-compacts there) + the derived output
-#       budget
-#   [6] extra args after -- ride the agent invocation line
-#   [7] launch opencode2 --print: XDG_CONFIG_HOME under the dedicated dir,
-#       cli.json carries metricsUrl = base + /metrics.json, plugin has tui.tsx
+#   ./tests/test_launch_cmd.sh [model_dir] [port]   # any small chat model (default Qwen3.5-0.8B); SKIPs without one
 #
-# The configs land in the same dedicated ~/.mlx-serve/<agent>/ dirs the app's
-# launcher writes (never a user's real agent config) — asserted per agent.
+# Hermetic twins: builder/budget/arg-parse tests in host/launch/launch.zig; Swift twin CLISetupInstructionsTests.
+# codex's own home stays untouched: CODEX_HOME points at an empty temp dir that must stay empty.
 
 set -u
+source "$(dirname "$0")/lib/server.sh"
+
+CODEX_HOME=$(mktemp -d)
+export CODEX_HOME
 
 MODEL_DIR=${1:-~/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit}
 PORT=${2:-8097}
@@ -63,15 +58,12 @@ else
 fi
 
 echo "Starting server..."
-"$BIN" --model "$MODEL_DIR" --serve --port "$PORT" >/tmp/mlx-serve-launch-test.log 2>&1 &
+mkdir -p "${TMPDIR:?set TMPDIR to a workspace scratch directory}"
+"$BIN" --model "$MODEL_DIR" --serve --port "$PORT" >"$TMPDIR/mlx-serve-launch-test.log" 2>&1 &
 SERVER_PID=$!
-cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; }
+cleanup() { kill $SERVER_PID 2>/dev/null; wait $SERVER_PID 2>/dev/null; rm -rf "$CODEX_HOME"; }
 trap cleanup EXIT
-for i in $(seq 1 40); do
-    curl -sf "$BASE/health" >/dev/null 2>&1 && break
-    [ "$i" -eq 40 ] && { echo "FAIL: server did not start"; exit 1; }
-    sleep 1
-done
+srv_wait_health "$BASE" 40 1 || { echo "FAIL: server did not start"; exit 1; }
 
 MODEL_ID=$(basename "$MODEL_DIR")
 ADV_CTX=$(curl -s "$BASE/v1/models" | python3 -c '
@@ -96,29 +88,34 @@ fi
 # ── [4] codex --print ──
 OUT=$("$BIN" launch codex --print --url "$BASE" 2>&1)
 OK=1
-echo "$OUT" | grep -q 'export CODEX_HOME="$HOME/.mlx-serve/codex"' || OK=0
+echo "$OUT" | grep -q 'CODEX_HOME' && OK=0
+echo "$OUT" | grep -q -- "-c 'model_providers.mlx.wire_api=\"responses\"'" || OK=0
+echo "$OUT" | grep -q -- "-c model_context_window=$ADV_CTX" || OK=0
+echo "$OUT" | grep -q -- "-c 'model_providers.mlx.base_url=\"$BASE/v1\"'" || OK=0
 # desktop-app fallback: the ChatGPT/Codex app bundles the CLI off PATH
 echo "$OUT" | grep -q '/Applications/ChatGPT.app' || OK=0
 echo "$OUT" | grep -q 'Contents/Resources/codex' || OK=0
-grep -q 'wire_api = "responses"' ~/.mlx-serve/codex/config.toml || OK=0
-grep -q "model_context_window = $ADV_CTX" ~/.mlx-serve/codex/config.toml || OK=0
-grep -q "base_url = \"$BASE/v1\"" ~/.mlx-serve/codex/config.toml || OK=0
+# the instructions override is gated at exec time and only used when the file exists
+echo "$OUT" | grep -q 'MLX_SERVE_CODEX_MODEL_INSTRUCTIONS' || OK=0
+echo "$OUT" | grep -q 'model_instructions_file' || OK=0
+echo "$OUT" | grep -qF '[ -f "$HOME/.mlx-serve/codex/model-instructions.md" ]' || OK=0
+[ -z "$(ls -A "$CODEX_HOME")" ] || OK=0
 if [ "$OK" = 1 ]; then
-    run_test "codex config targets /v1/responses with the advertised context" PASS
+    run_test "codex -c overrides target /v1/responses with the advertised context" PASS
 else
-    run_test "codex config targets /v1/responses with the advertised context" FAIL "$OUT"
+    run_test "codex -c overrides target /v1/responses with the advertised context" FAIL "$OUT"
 fi
 
 # ── [5] claude --print ──
 OUT=$("$BIN" launch claude --print --url "$BASE" 2>&1)
-EXPECT_OUT=$(python3 -c "print(min(65536, max(1024, $ADV_CTX // 4)))")
+EXPECT_OUT=$(python3 -c "print(min(65536, max(1024, $ADV_CTX // 2)))")
 OK=1
 echo "$OUT" | grep -q "export ANTHROPIC_BASE_URL='$BASE'" || OK=0
 echo "$OUT" | grep -q "export CLAUDE_CODE_MAX_OUTPUT_TOKENS=$EXPECT_OUT" || OK=0
 # Without this, Claude Code assumes 200k for an off-catalog model and
 # auto-compacts there — a 786k server driven as a 200k one.
 echo "$OUT" | grep -q "export CLAUDE_CODE_MAX_CONTEXT_TOKENS=$ADV_CTX" || OK=0
-echo "$OUT" | grep -q "claude --model $MODEL_ID" || OK=0
+echo "$OUT" | grep -qF 'claude --plugin-dir "$HOME/.mlx-serve/claude/plugin" --model '"$MODEL_ID" || OK=0
 if [ "$OK" = 1 ]; then
     run_test "claude script is env-only with the advertised context + derived output budget" PASS
 else
@@ -127,41 +124,46 @@ fi
 
 # ── [6] passthrough args ──
 OUT=$("$BIN" launch codex --print --url "$BASE" -- resume 2>&1)
-if echo "$OUT" | grep -q "\"\$CODEX_BIN\" 'resume'"; then
+if echo "$OUT" | grep -q -- "codex_launch 'resume'"; then
     run_test "extra args after -- ride the agent invocation" PASS
 else
     run_test "extra args after -- ride the agent invocation" FAIL "$OUT"
 fi
 
-# ── [7] opencode2 --print ──
-OUT=$("$BIN" launch opencode2 --print --url "$BASE" 2>&1)
+# ── [7] launch opencode --print: model pinned inline, standalone, no ~/.mlx-serve/opencode dir ──
+OUT=$("$BIN" launch opencode --print --url "$BASE" 2>&1)
 OK=1
-echo "$OUT" | grep -q 'export XDG_CONFIG_HOME="$HOME/.mlx-serve/opencode2"' || OK=0
 echo "$OUT" | grep -q 'export OPENCODE_CONFIG_CONTENT=' || OK=0
-echo "$OUT" | grep -q '^opencode2 --standalone$' || OK=0
+echo "$OUT" | grep -q '^opencode --standalone$' || OK=0
+echo "$OUT" | grep -q -- '--model mlx/' && OK=0
 echo "$OUT" | grep -q "\"model\": \"mlx/$MODEL_ID\"" || OK=0
-CLI_JSON="$HOME/.mlx-serve/opencode2/opencode/cli.json"
-if [ ! -f "$CLI_JSON" ]; then
-    OK=0
+[ -e "$HOME/.mlx-serve/opencode" ] && OK=0
+if [ "$OK" = 1 ]; then
+    run_test "launch opencode: model pinned inline, standalone, no ~/.mlx-serve/opencode dir" PASS
 else
-    python3 -c "
+    run_test "launch opencode: model pinned inline, standalone, no ~/.mlx-serve/opencode dir" FAIL "$OUT"
+fi
+
+# ── [8] zcode --print ──
+OUT=$("$BIN" launch zcode --print --url "$BASE" 2>&1)
+OK=1
+echo "$OUT" | grep -q 'export ZCODE_DATA_BASE_DIR="$HOME/.mlx-serve/zcode"' || OK=0
+echo "$OUT" | grep -q 'export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE="$HOME/.mlx-serve/zcode/provider_config.json"' || OK=0
+echo "$OUT" | grep -q '^zcode$' || OK=0
+python3 -c "
 import json, sys
 with open(sys.argv[1]) as f:
-    d = json.load(f)
-want = sys.argv[2] + '/metrics.json'
-plugins = d.get('plugins') or []
-# a user's own plugins ride through the merge as plain strings
-mlx = [p for p in plugins if isinstance(p, dict) and (p.get('package') or '').endswith('mlx-serve')]
-assert len(mlx) == 1, mlx
-assert mlx[0].get('options', {}).get('metricsUrl') == want, mlx[0]
-assert 'metricsToken' not in (mlx[0].get('options') or {})
-" "$CLI_JSON" "$BASE" || OK=0
-fi
-[ -f "$HOME/.mlx-serve/opencode2/opencode/plugins/mlx-serve/tui.tsx" ] || OK=0
+    c = json.load(f)['config']
+base, model, ctx = sys.argv[2], sys.argv[3], int(sys.argv[4])
+assert c['providerConfigRules']['providerRules'][0]['config']['api']['baseUrl'] == base + '/v1', c
+assert c['defaultModelSelection']['modelId'] == model, c
+rule = [r for r in c['modelConfigRules']['providerModelRules'] if r['modelId'] == model]
+assert rule and rule[0]['config']['properties']['contextWindow'] == ctx, rule
+" "$HOME/.mlx-serve/zcode/provider_config.json" "$BASE" "$MODEL_ID" "$ADV_CTX" || OK=0
 if [ "$OK" = 1 ]; then
-    run_test "opencode2 script + cli.json + plugin tui.tsx" PASS
+    run_test "zcode script + provider_config.json carry the advertised context" PASS
 else
-    run_test "opencode2 script + cli.json + plugin tui.tsx" FAIL "$OUT"
+    run_test "zcode script + provider_config.json carry the advertised context" FAIL "$OUT"
 fi
 
 echo ""

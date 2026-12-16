@@ -15,17 +15,36 @@ final class ImageGenService: ObservableObject {
         case idle
         case running(step: Int, total: Int, message: String)
         case completed(path: String)
-        case failed(String)
+        case failed(MediaErrorNotice)
     }
 
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var livePreview: NSImage? = nil
     @Published private(set) var recent: [String] = []  // recent output paths, newest first
     @Published private(set) var log: [String] = []
 
     private var task: Task<Void, Never>?
     private let api = APIClient()
+    private var generationSeq = 0
+    private(set) var lastRequest: ImageGenRequest?
+    private let imagesRoot: String
 
-    init() {
+    private func setPhase(_ p: Phase, for gen: Int) {
+        guard gen == generationSeq else { return }
+        phase = p
+        switch p {
+        case .running: break
+        default: livePreview = nil
+        }
+    }
+
+    private func setLivePreview(_ img: NSImage?, for gen: Int) {
+        guard gen == generationSeq else { return }
+        livePreview = img
+    }
+
+    init(imagesRoot: String = MediaStorage.imagesRoot) {
+        self.imagesRoot = imagesRoot
         loadRecent()
     }
 
@@ -38,23 +57,31 @@ final class ImageGenService: ObservableObject {
     /// needed), load the FLUX model on demand, stream `/v1/images/generations`,
     /// then unload unless the user pinned "Keep loaded". Coexists with a chat
     /// model on the same process.
-    func generate(_ request: ImageGenRequest, server: ServerManager) {
+    func generate(_ request: ImageGenRequest, server: ServerManager, unloadFirst: [String] = []) {
+        task?.cancel()
+        generationSeq += 1
+        let gen = generationSeq
+        livePreview = nil
+
         guard !request.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            phase = .failed("Prompt is empty.")
+            setPhase(.failed(.plain("Prompt is empty.")), for: gen)
             return
         }
         // Network (LAN) models skip the local-download requirement — the
         // hosting Mac has the weights.
-        guard request.lanModelId != nil || ServerManager.resolveModelDir(repo: request.model.repo) != nil else {
-            phase = .failed("Model \(request.model.repo) is not downloaded. Download it first.")
+        guard request.lanModelId != nil || server.resolveModelDir(request.model.repo) != nil else {
+            setPhase(.failed(.plain("Model \(request.model.repo) is not downloaded. Download it first.")), for: gen)
             return
         }
 
-        task?.cancel()
-        phase = .running(step: 0, total: request.steps, message: "Loading model…")
+        lastRequest = request
+        let initialMessage = unloadFirst.isEmpty
+            ? L10n.text("Loading model…")
+            : L10n.text("Unloading other models…")
+        phase = .running(step: 0, total: request.steps, message: initialMessage)
         log = []
 
-        let outputPath = Self.makeOutputPath(prompt: request.prompt)
+        let outputPath = Self.makeOutputPath(prompt: request.prompt, root: imagesRoot)
         let steps = request.steps
         // Send a concrete seed so "random" (-1) actually varies; the server
         // otherwise defaults to a fixed seed.
@@ -67,10 +94,25 @@ final class ImageGenService: ObservableObject {
                 if !keep, let id = loadedId { try? await server.unloadModel(id: id) }
             }
             do {
+                if !unloadFirst.isEmpty {
+                    switch await MediaErrorNotice.unloadModels(unloadFirst, server: server) {
+                    case .completed:
+                        setPhase(.running(step: 0, total: steps, message: L10n.text("Loading model…")), for: gen)
+                    case .cancelled:
+                        setPhase(.idle, for: gen)
+                        return
+                    case .skippedBusy(let busyIds):
+                        setPhase(.failed(.plain(MediaErrorNotice.busyUnloadMessage(busyIds: busyIds))), for: gen)
+                        return
+                    case .failed(let failedIds, let detail):
+                        setPhase(.failed(.plain(MediaErrorNotice.unloadFailureMessage(failedIds: failedIds, detail: detail))), for: gen)
+                        return
+                    }
+                }
                 let (port, modelId, unloadId) = try await server.prepareGenModel(
                     lanModelId: request.lanModelId, repo: request.model.repo)
                 loadedId = unloadId
-                if Task.isCancelled { await releaseIfNeeded(); phase = .idle; return }
+                if Task.isCancelled { await releaseIfNeeded(); setPhase(.idle, for: gen); return }
                 // SSE: per-step `progress` events drive a determinate bar, then a
                 // `complete` event carries the PNG.
                 var png: Data? = nil
@@ -82,34 +124,51 @@ final class ImageGenService: ObservableObject {
                     case "progress":
                         let step = ev["step"] as? Int ?? 0
                         let total = ev["total"] as? Int ?? steps
-                        let stage = ev["stage"] as? String ?? "Generating"
-                        phase = .running(step: step, total: max(total, 1), message: "\(stage)…")
+                        let stage = ev["stage"] as? String ?? L10n.text("Generating")
+                        if let img = MediaSSE.previewImage(ev) {
+                            setLivePreview(img, for: gen)
+                        }
+                        setPhase(.running(step: step, total: max(total, 1),
+                                          message: L10n.format("%@…", L10n.text(stage))), for: gen)
                     case "complete":
                         png = Self.decodePngB64(ev)
                     case "error":
-                        await releaseIfNeeded()
-                        phase = .failed(ev["message"] as? String ?? "Generation failed.")
-                        return
+                        throw MediaGenError.server(
+                            ev["message"] as? String ?? L10n.text("Generation failed."),
+                            code: ev["code"] as? String
+                        )
                     default:
                         break
                     }
                 }
+                try Task.checkCancellation()
                 await releaseIfNeeded()
                 guard let png else {
-                    phase = .failed("Server returned no image data.")
+                    setPhase(.failed(.plain("Server returned no image data.")), for: gen)
                     return
                 }
                 try png.write(to: URL(fileURLWithPath: outputPath))
-                phase = .completed(path: outputPath)
+                setPhase(.completed(path: outputPath), for: gen)
                 insertRecent(outputPath)
             } catch is CancellationError {
                 await releaseIfNeeded()
-                phase = .idle
+                setPhase(.idle, for: gen)
             } catch {
                 await releaseIfNeeded()
-                phase = .failed(error.localizedDescription)
+                let notice = await MediaErrorNotice.resolveLive(
+                    error: error, server: server, requestedRepo: request.model.repo,
+                    loadedModelId: loadedId, isRemote: request.lanModelId != nil)
+                if Task.isCancelled { setPhase(.idle, for: gen); return }
+                setPhase(.failed(notice), for: gen)
             }
         }
+    }
+
+    func unloadOtherModelsAndRetry(server: ServerManager) {
+        guard case .failed(let notice) = phase,
+              notice.canUnloadAndRetry,
+              let request = lastRequest else { return }
+        generate(request, server: server, unloadFirst: notice.otherModelIds)
     }
 
     /// Errors surfaced by the awaitable agent path (`generateForAgent`).
@@ -173,6 +232,7 @@ final class ImageGenService: ObservableObject {
                     break
                 }
             }
+            try Task.checkCancellation()
             guard let png else { throw GenError.server("Server returned no image data.") }
             try png.write(to: URL(fileURLWithPath: outputPath))
             await releaseIfNeeded()
@@ -194,12 +254,15 @@ final class ImageGenService: ObservableObject {
         var json: [String: Any] = [
             "model": modelName,
             "prompt": request.prompt,
-            "steps": request.steps,
             "seed": seed,
         ]
+        // A pack whose own grid sets the steps ignores the field (Qwen-Image Turbo) or refuses any other count
+        // (MiniMax-H3-Image), so it never goes out.
+        if !request.model.stepsSetByCheckpoint { json["steps"] = request.steps }
         // width/height 0 = "Match source": OMIT `size` so the server keeps the
         // reference image's own resolution instead of re-gridding it to a bucket.
-        if request.width > 0 && request.height > 0 {
+        let sizedBySource = request.editMode && request.initImagePath != nil && request.model.editSizedBySource
+        if request.width > 0 && request.height > 0 && !sizedBySource {
             json["size"] = "\(request.width)x\(request.height)"
         }
         if let src = request.initImagePath,
@@ -223,10 +286,9 @@ final class ImageGenService: ObservableObject {
            weights.count == request.condWeightCount {
             json["cond_weights"] = weights
         }
-        // Classifier-free guidance (base klein only — `model.supportsGuidance`
-        // gates the control, so a distilled preset's 1.0 default never reaches
-        // here as anything but the omitted-field no-op).
-        if request.guidanceScale != 1.0 { json["guidance_scale"] = request.guidanceScale }
+        // Classifier-free guidance: omitted = the backend's own default, so an
+        // explicit value (even 1.0, which turns MOSS-Image's CFG 3 off) is sent.
+        if let g = request.guidanceScale { json["guidance_scale"] = g }
         let negativePrompt = request.negativePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         if !negativePrompt.isEmpty { json["negative_prompt"] = negativePrompt }
         // Stacked style LoRAs: several `.safetensors` adapters attach at once
@@ -237,6 +299,10 @@ final class ImageGenService: ObservableObject {
         if !loras.isEmpty {
             json["lora_paths"] = loras.map(\.path)
             json["lora_scales"] = loras.map(\.scale)
+        }
+        if request.livePreview && request.model.supportsLivePreview {
+            json["preview"] = true
+            json["preview_max_side"] = 256
         }
         return json
     }
@@ -260,6 +326,7 @@ final class ImageGenService: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
+        livePreview = nil
     }
 
     // MARK: - Private
@@ -278,7 +345,7 @@ final class ImageGenService: ObservableObject {
     /// Scan the generations/images/ tree for existing files so the history
     /// shelf shows something on first launch.
     private func loadRecent() {
-        let root = MediaStorage.imagesRoot
+        let root = imagesRoot
         let fm = FileManager.default
         guard let days = try? fm.contentsOfDirectory(atPath: root) else { return }
         var paths: [(String, Date)] = []
@@ -296,11 +363,11 @@ final class ImageGenService: ObservableObject {
 
     // MARK: - Paths / args
 
-    private static func makeOutputPath(prompt: String) -> String {
+    private static func makeOutputPath(prompt: String, root: String = MediaStorage.imagesRoot) -> String {
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
         let day = df.string(from: Date())
-        let dayDir = (MediaStorage.imagesRoot as NSString).appendingPathComponent(day)
+        let dayDir = (root as NSString).appendingPathComponent(day)
         try? FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
         let tf = DateFormatter()
         tf.dateFormat = "yyyy-MM-dd_HH-mm-ss"

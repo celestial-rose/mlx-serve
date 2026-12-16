@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Ollama-compatible API (/api/*) end-to-end: version/tags/show/ps, chat
-# (stream NDJSON + non-stream + tool calls + done_reason), generate
-# (templated + raw), embed (new + legacy), name resolution ("qwen3.5:latest"
-# style), pull fast-path (already on disk -> success, no network), and the
-# `mlx-serve list` CLI. Complements the hermetic translation/sink tests in
-# src/ollama.zig — this pins the routing + Conn-sink plumbing live.
+# test_ollama_api.sh — Ollama API (/api/*) end-to-end: version/tags/show/ps, chat (NDJSON stream, non-stream, tool
+# arguments as objects, done_reason), generate (templated + raw), embed (new + legacy), `name:tag` resolution, pull
+# fast path (on disk, no network), `mlx-serve list`.
 #
-# Usage: [OLLAMA_CHAT_MODEL=<dir>] [OLLAMA_EMBED_ID=<id>] ./tests/test_ollama_api.sh [port]
+#   [OLLAMA_CHAT_MODEL=<dir>] [OLLAMA_EMBED_ID=<id>] ./tests/test_ollama_api.sh [port]
+#   OLLAMA_PULL_NET=1 (a real HF download into a scratch HOME), OLLAMA_RUN_REPL=1 (pty REPL round trip)
+#
+# Hermetic twins: the translate/sink tests in src/host/api/ollama/translate.zig, alias/REPL tests in host/cli/cli.zig.
+
+T=$(mktemp -d)  # per run: another user's leftovers in /tmp are not ours to overwrite
 set -uo pipefail
+source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11436}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/zig-out/bin/mlx-serve"
-LOG=/tmp/test_ollama_api.log
+LOG=$T/test_ollama_api.log
 [ -x "$BIN" ] || { echo "FAIL: build first (zig build -Doptimize=ReleaseFast)"; exit 1; }
 
 CHAT="${OLLAMA_CHAT_MODEL:-$(ls -d ~/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit 2>/dev/null | head -1)}"
@@ -21,11 +24,7 @@ CHAT_ID="$(basename "$CHAT")"
 "$BIN" --serve --model "$CHAT" --model-dir "$HOME/.mlx-serve/models" --port "$PORT" >"$LOG" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
-for i in $(seq 1 120); do
-  curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
-  kill -0 $SRV 2>/dev/null || { echo "FAIL: server did not start"; tail -8 "$LOG"; exit 1; }
-  sleep 1
-done
+srv_wait_health "http://127.0.0.1:$PORT" 120 1 "$SRV" || kill -0 "$SRV" 2>/dev/null || { echo "FAIL: server did not start"; tail -8 "$LOG"; exit 1; }
 
 api() { curl -s -m 300 "http://127.0.0.1:$PORT$1" "${@:2}"; }
 PASS=0; FAIL=0
@@ -37,8 +36,8 @@ V=$(api /api/version | python3 -c 'import sys,json;print(json.load(sys.stdin)["v
 [ -n "$V" ] && ok "/api/version -> $V" || bad "/api/version"
 
 # ── 2. /api/tags lists the loaded model with :latest name + details ──
-api /api/tags > /tmp/ollama_tags.json
-python3 - "$CHAT_ID" /tmp/ollama_tags.json <<'PY' && ok "/api/tags shape + :latest names" || bad "/api/tags"
+api /api/tags > $T/ollama_tags.json
+python3 - "$CHAT_ID" $T/ollama_tags.json <<'PY' && ok "/api/tags shape + :latest names" || bad "/api/tags"
 import sys, json
 want, path = sys.argv[1], sys.argv[2]
 models = json.load(open(path))["models"]
@@ -52,17 +51,34 @@ assert e["modified_at"][:2] == "20", "modified_at should be a real date"
 PY
 
 # ── 3. /api/show by unique basename ──
-api /api/show -X POST -d "{\"model\":\"$CHAT_ID\"}" > /tmp/ollama_show.json
-python3 - /tmp/ollama_show.json <<'PY' && ok "/api/show capabilities + model_info" || bad "/api/show"
+api /api/show -X POST -d "{\"model\":\"$CHAT_ID\"}" > $T/ollama_show.json
+python3 - $T/ollama_show.json <<'PY' && ok "/api/show capabilities + model_info" || bad "/api/show"
 import sys, json
 d = json.load(open(sys.argv[1]))
 assert "completion" in d["capabilities"], d["capabilities"]
 assert d["model_info"]["general.architecture"], d["model_info"]
 PY
 
+# ── 3b. /api/show on an UNLOADED thinking model reads its template from disk ──
+STUB=""
+for d in "$HOME"/.mlx-serve/models/*/*; do
+  [ "$d" = "$CHAT" ] && continue
+  grep -qsE 'enable_thinking|<think>' "$d/chat_template.jinja" && { STUB="${d#$HOME/.mlx-serve/models/}"; break; }
+done
+if [ -n "$STUB" ]; then
+  api /api/show -X POST -d "{\"model\":\"$STUB\"}" > $T/ollama_show_stub.json
+  python3 - $T/ollama_show_stub.json <<'PY' && ok "/api/show unloaded $STUB advertises thinking" || bad "/api/show unloaded $STUB ($(head -c 200 $T/ollama_show_stub.json))"
+import sys, json
+d = json.load(open(sys.argv[1]))
+assert "thinking" in d["capabilities"], d["capabilities"]
+PY
+else
+  echo "SKIP: no second thinking model on disk for the unloaded /api/show check"
+fi
+
 # ── 4. /api/chat non-stream ──
-api /api/chat -X POST -d '{"model":"mlx-serve","stream":false,"messages":[{"role":"user","content":"Say exactly: hello"}],"options":{"temperature":0,"num_predict":64}}' > /tmp/ollama_chat_ns.json
-python3 - /tmp/ollama_chat_ns.json <<'PY' && ok "/api/chat non-stream content + stats" || bad "/api/chat non-stream ($(head -c 200 /tmp/ollama_chat_ns.json))"
+api /api/chat -X POST -d '{"model":"mlx-serve","stream":false,"messages":[{"role":"user","content":"Say exactly: hello"}],"options":{"temperature":0,"num_predict":64}}' > $T/ollama_chat_ns.json
+python3 - $T/ollama_chat_ns.json <<'PY' && ok "/api/chat non-stream content + stats" || bad "/api/chat non-stream ($(head -c 200 $T/ollama_chat_ns.json))"
 import sys, json
 d = json.load(open(sys.argv[1]))
 assert d["done"] is True and d["message"]["role"] == "assistant"
@@ -71,8 +87,8 @@ assert d["eval_count"] > 0 and d["prompt_eval_count"] > 0 and d["total_duration"
 PY
 
 # ── 5. /api/chat streaming NDJSON: every line valid JSON, final has stats ──
-api /api/chat -X POST -d '{"model":"mlx-serve","messages":[{"role":"user","content":"Count to five."}],"options":{"temperature":0,"num_predict":64}}' > /tmp/ollama_chat_stream.ndjson
-python3 - /tmp/ollama_chat_stream.ndjson <<'PY' && ok "/api/chat stream NDJSON lifecycle" || bad "/api/chat stream"
+api /api/chat -X POST -d '{"model":"mlx-serve","messages":[{"role":"user","content":"Count to five."}],"options":{"temperature":0,"num_predict":64}}' > $T/ollama_chat_stream.ndjson
+python3 - $T/ollama_chat_stream.ndjson <<'PY' && ok "/api/chat stream NDJSON lifecycle" || bad "/api/chat stream"
 import sys, json
 lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
 assert len(lines) >= 2, f"expected multiple NDJSON lines, got {len(lines)}"
@@ -99,8 +115,8 @@ R=$(api /api/chat -X POST -d '{"model":"mlx-serve","stream":false,"messages":[{"
 [ "$R" = "length" ] && ok "num_predict -> done_reason length" || bad "num_predict cap (got '$R')"
 
 # ── 8. /api/chat tool calling: arguments must be an OBJECT ──
-api /api/chat -X POST -d '{"model":"mlx-serve","stream":false,"messages":[{"role":"user","content":"What is the weather in Paris? You MUST call the get_weather function."}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Get current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"options":{"temperature":0}}' > /tmp/ollama_tools.json
-python3 - /tmp/ollama_tools.json <<'PY' && ok "/api/chat tool call with object arguments" || bad "/api/chat tools ($(head -c 200 /tmp/ollama_tools.json))"
+api /api/chat -X POST -d '{"model":"mlx-serve","stream":false,"messages":[{"role":"user","content":"What is the weather in Paris? You MUST call the get_weather function."}],"tools":[{"type":"function","function":{"name":"get_weather","description":"Get current weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"options":{"temperature":0}}' > $T/ollama_tools.json
+python3 - $T/ollama_tools.json <<'PY' && ok "/api/chat tool call with object arguments" || bad "/api/chat tools ($(head -c 200 $T/ollama_tools.json))"
 import sys, json
 d = json.load(open(sys.argv[1]))
 tcs = d["message"].get("tool_calls")
@@ -111,8 +127,8 @@ assert isinstance(fn["arguments"], dict), f"arguments must be an object, got {ty
 PY
 
 # ── 9. /api/generate templated (non-stream) ──
-api /api/generate -X POST -d '{"model":"mlx-serve","stream":false,"prompt":"Say exactly: pong","options":{"temperature":0,"num_predict":32}}' > /tmp/ollama_gen.json
-python3 - /tmp/ollama_gen.json <<'PY' && ok "/api/generate templated" || bad "/api/generate ($(head -c 200 /tmp/ollama_gen.json))"
+api /api/generate -X POST -d '{"model":"mlx-serve","stream":false,"prompt":"Say exactly: pong","options":{"temperature":0,"num_predict":32}}' > $T/ollama_gen.json
+python3 - $T/ollama_gen.json <<'PY' && ok "/api/generate templated" || bad "/api/generate ($(head -c 200 $T/ollama_gen.json))"
 import sys, json
 d = json.load(open(sys.argv[1]))
 assert d["done"] is True and len(d["response"]) > 0
@@ -120,8 +136,8 @@ assert d["context"] == []
 PY
 
 # ── 10. /api/generate raw streaming (FIM path, /v1/completions inside) ──
-api /api/generate -X POST -d '{"model":"mlx-serve","raw":true,"prompt":"1, 2, 3, 4,","options":{"temperature":0,"num_predict":8}}' > /tmp/ollama_gen_raw.ndjson
-python3 - /tmp/ollama_gen_raw.ndjson <<'PY' && ok "/api/generate raw stream" || bad "/api/generate raw"
+api /api/generate -X POST -d '{"model":"mlx-serve","raw":true,"prompt":"1, 2, 3, 4,","options":{"temperature":0,"num_predict":8}}' > $T/ollama_gen_raw.ndjson
+python3 - $T/ollama_gen_raw.ndjson <<'PY' && ok "/api/generate raw stream" || bad "/api/generate raw"
 import sys, json
 lines = [json.loads(l) for l in open(sys.argv[1]).read().splitlines() if l.strip()]
 assert lines and lines[-1]["done"]
@@ -131,8 +147,8 @@ PY
 # ── 11. /api/embed + legacy /api/embeddings (needs the bge encoder on disk) ──
 EMBED_ID="${OLLAMA_EMBED_ID:-bge-small-en-v1.5-8bit}"
 if [ -d "$HOME/.mlx-serve/models/mlx-community/$EMBED_ID" ]; then
-  api /api/embed -X POST -d "{\"model\":\"$EMBED_ID\",\"input\":[\"hello\",\"world\"]}" > /tmp/ollama_embed.json
-  python3 - /tmp/ollama_embed.json <<'PY' && ok "/api/embed batch" || bad "/api/embed ($(head -c 200 /tmp/ollama_embed.json))"
+  api /api/embed -X POST -d "{\"model\":\"$EMBED_ID\",\"input\":[\"hello\",\"world\"]}" > $T/ollama_embed.json
+  python3 - $T/ollama_embed.json <<'PY' && ok "/api/embed batch" || bad "/api/embed ($(head -c 200 $T/ollama_embed.json))"
 import sys, json
 d = json.load(open(sys.argv[1]))
 assert len(d["embeddings"]) == 2 and len(d["embeddings"][0]) > 100
@@ -149,19 +165,25 @@ P=$(api /api/ps | python3 -c 'import sys,json;m=json.load(sys.stdin)["models"];p
 [ "${P:-0}" -ge 1 ] && ok "/api/ps resident models ($P)" || bad "/api/ps"
 
 # ── 13. /api/pull fast-path: model already on disk -> success, no network ──
-api /api/pull -X POST -d '{"model":"qwen3.5:0.8b"}' > /tmp/ollama_pull.ndjson
-grep -q '"status":"success' /tmp/ollama_pull.ndjson && ok "/api/pull already-present fast path" || bad "/api/pull ($(head -c 200 /tmp/ollama_pull.ndjson))"
+# Steps 13 and 16 name qwen3.5:0.8b, so they need it in the model dir; without it the pull goes to the network.
+SMALL="$HOME/.mlx-serve/models/mlx-community/Qwen3.5-0.8B-MLX-4bit"
+if [ -d "$SMALL" ]; then
+  api /api/pull -X POST -d '{"model":"qwen3.5:0.8b"}' > $T/ollama_pull.ndjson
+  grep -q '"status":"success' $T/ollama_pull.ndjson && ok "/api/pull already-present fast path" || bad "/api/pull ($(head -c 200 $T/ollama_pull.ndjson))"
+else
+  echo "SKIP: /api/pull fast path and mlx-serve list (no Qwen3.5-0.8B-MLX-4bit in ~/.mlx-serve/models)"
+fi
 
 # ── 14. unsupported registry-mutating endpoint -> explicit 501 ──
-CODE=$(curl -s -o /tmp/ollama_del.json -w '%{http_code}' -m 30 -X POST "http://127.0.0.1:$PORT/api/delete" -d '{"model":"x"}')
-[ "$CODE" = "501" ] && grep -q '"error"' /tmp/ollama_del.json && ok "/api/delete -> 501 + error body" || bad "/api/delete (code $CODE)"
+CODE=$(curl -s -o $T/ollama_del.json -w '%{http_code}' -m 30 -X POST "http://127.0.0.1:$PORT/api/delete" -d '{"model":"x"}')
+[ "$CODE" = "501" ] && grep -q '"error"' $T/ollama_del.json && ok "/api/delete -> 501 + error body" || bad "/api/delete (code $CODE)"
 
 # ── 15. errors carry the Ollama {"error": ...} shape ──
-CODE=$(curl -s -o /tmp/ollama_err.json -w '%{http_code}' -m 30 -X POST "http://127.0.0.1:$PORT/api/chat" -d '{"model":"mlx-serve"}')
-[ "$CODE" = "400" ] && python3 -c 'import json;assert isinstance(json.load(open("/tmp/ollama_err.json"))["error"],str)' 2>/dev/null && ok "missing messages -> 400 {error}" || bad "error shape (code $CODE)"
+CODE=$(curl -s -o $T/ollama_err.json -w '%{http_code}' -m 30 -X POST "http://127.0.0.1:$PORT/api/chat" -d '{"model":"mlx-serve"}')
+[ "$CODE" = "400" ] && python3 -c 'import json,sys;assert isinstance(json.load(open(sys.argv[1]))["error"],str)' $T/ollama_err.json 2>/dev/null && ok "missing messages -> 400 {error}" || bad "error shape (code $CODE)"
 
 # ── 16. CLI: mlx-serve list shows the model ──
-"$BIN" list | grep -q "Qwen3.5-0.8B" && ok "mlx-serve list" || bad "mlx-serve list"
+[ -d "$SMALL" ] && { "$BIN" list | grep -q "Qwen3.5-0.8B" && ok "mlx-serve list" || bad "mlx-serve list"; }
 
 # ── 17. (opt-in, network) real `mlx-serve pull` into a scratch HOME ──
 if [ "${OLLAMA_PULL_NET:-0}" = "1" ]; then

@@ -103,10 +103,41 @@ final class APIClientLoadModelTests: XCTestCase {
         ])
         XCTAssertEqual(both.specDecodeBadge, "+MTP")
 
+        // A DFlash-family drafter outranks MTP (server dispatch), named by its config.
+        for (config, badge) in [(["selector_rank": 256], "+DF2"), (["markov_rank": 8], "+DS"), ([:], "+DF")] as [([String: Any], String)] {
+            let dir = NSTemporaryDirectory() + "drafter-\(UUID().uuidString)"
+            try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            var root: [String: Any] = ["block_size": 8, "mask_token_id": 1, "target_layer_ids": [1]]
+            root.merge(config) { $1 }
+            try? JSONSerialization.data(withJSONObject: root).write(to: URL(fileURLWithPath: dir + "/config.json"))
+            let m = APIClient.parseModelInfo(["id": "q", "meta": ["mtp_loaded": true, "drafter_loaded": true, "drafter_path": dir]])
+            XCTAssertEqual(m.specDecodeBadge, badge)
+        }
+
         // Neither head, and a pre-feature server (key absent) → no badge, no crash.
         let none = APIClient.parseModelInfo(["id": "y", "meta": ["architecture": "llama"]])
         XCTAssertFalse(none.mtpLoaded)
         XCTAssertNil(none.specDecodeBadge)
+    }
+
+    func testTrayShowsAQuantizedKvCache() {
+        XCTAssertEqual(APIClient.parseModelInfo(["id": "a", "meta": ["kv_quant": "8"]]).kvBadge, "KV8")
+        XCTAssertEqual(APIClient.parseModelInfo(["id": "a", "meta": ["kv_quant": "4"]]).kvBadge, "KV4")
+        XCTAssertNil(APIClient.parseModelInfo(["id": "a", "meta": ["kv_quant": "off"]]).kvBadge)
+        XCTAssertNil(APIClient.parseModelInfo(["id": "a", "meta": [:]]).kvBadge)
+    }
+
+    func testTrayNamesTheEngineServingEachModel() {
+        func badge(_ engine: String?) -> String {
+            APIClient.parseModelInfo(["id": "a", "meta": engine.map { ["engine": $0] } ?? [:]]).engineBadge
+        }
+        XCTAssertEqual(badge("ane"), "ANE")
+        XCTAssertEqual(badge("mlx"), "MLX")
+        XCTAssertEqual(badge("llama"), "GGUF")
+        XCTAssertEqual(badge("mlx-gguf"), "MLX GGUF")
+        XCTAssertEqual(badge("plugin"), "Plugin") // an outside engine plugin
+        XCTAssertEqual(badge(nil), "MLX") // a server that predates the field
     }
 
     func testParseModelInfoReadsAudioCapability() {
@@ -211,18 +242,6 @@ final class APIClientLoadModelTests: XCTestCase {
         XCTAssertEqual(json["bytes_on_disk"] as? UInt64, 2_147_483_648)
     }
 
-    func testLoadModelRequestBodyShape() throws {
-        // Sanity check the request body we POST to /v1/load-model. Server
-        // expects {"model": "<id>", "drafter_path": "..."} optionally.
-        let id = "gemma-4-e4b-it-4bit"
-        let drafterPath = "/Users/me/.mlx-serve/drafters/gemma-4-e4b"
-        let body: [String: Any] = ["model": id, "drafter_path": drafterPath]
-        let data = try JSONSerialization.data(withJSONObject: body)
-        let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        XCTAssertEqual(parsed?["model"] as? String, id)
-        XCTAssertEqual(parsed?["drafter_path"] as? String, drafterPath)
-    }
-
     /// A model SWITCH must re-point the server's default (`"default": true`) —
     /// otherwise requests that omit `model` (the "mlx-serve" alias: Claude Code
     /// launcher env, curl users) keep hitting the OLD model, and /v1/models
@@ -232,23 +251,11 @@ final class APIClientLoadModelTests: XCTestCase {
     /// every aliased chat request to a model that 400s them.
     func testLoadModelBodyCarriesDefaultOnlyWhenSwitching() {
         let path = "/Users/me/.mlx-serve/models/mlx-community/gemma-4-e4b-it-4bit"
-        let switchBody = APIClient.loadModelBody(id: path, drafterPath: nil, setDefault: true)
+        let switchBody = APIClient.loadModelBody(id: path, setDefault: true)
         XCTAssertEqual(switchBody["model"] as? String, path)
         XCTAssertEqual(switchBody["default"] as? Bool, true)
-        XCTAssertNil(switchBody["drafter_path"])
 
-        let sideLoad = APIClient.loadModelBody(id: path, drafterPath: "/d/gemma-drafter", setDefault: false)
+        let sideLoad = APIClient.loadModelBody(id: path, setDefault: false)
         XCTAssertNil(sideLoad["default"])
-        XCTAssertEqual(sideLoad["drafter_path"] as? String, "/d/gemma-drafter")
-    }
-
-    func testLoadModelRequestOmitsDrafterWhenNil() throws {
-        // When drafterPath is nil, we don't emit the field so older servers
-        // don't choke parsing an unknown key.
-        let body: [String: Any] = ["model": "abc"]
-        let data = try JSONSerialization.data(withJSONObject: body)
-        let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        XCTAssertNil(parsed?["drafter_path"])
-        XCTAssertEqual(parsed?["model"] as? String, "abc")
     }
 }

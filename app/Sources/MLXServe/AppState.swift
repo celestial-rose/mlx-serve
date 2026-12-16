@@ -20,6 +20,10 @@ class AppState: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     @Published var downloads = DownloadManager()
     @Published var localModels: [LocalModel] = []
+    /// The last scan, before the server's rows mark what it serves each pack as (`withServedModalities`).
+    private var scannedModels: [LocalModel] = []
+
+    private let libraryRefresher = ModelLibraryRefresher()
     /// Chat is answered by Apple's on-device model rather than the server.
     /// Persisted like `selectedModelPath`; the local pick stays set underneath
     /// so turning it off lands back on the model that was chosen before.
@@ -30,22 +34,10 @@ class AppState: ObservableObject {
         didSet {
             UserDefaults.standard.set(selectedModelPath, forKey: "selectedModelPath")
             guard oldValue != selectedModelPath, !selectedModelPath.isEmpty else { return }
-            // Drafter pairing: a drafter is paired to a specific Gemma 4 size,
-            // and carrying the wrong one over crashes the server with
-            // `DrafterTargetMismatch` — so every model change re-decides from
-            // scratch (`DrafterPairing.decide`). It pairs a dense Gemma 4 with
-            // the drafter that came down with it whether or not one was on
-            // before: the checkpoint is a dependency of the model now, not
-            // something the user went shopping for. `drafterOptOut` is what
-            // makes an explicit off stick.
-            syncDrafterPairing()
+            // The drafter follows the model: the server reads its `drafter`
+            // entry in model-settings.json at every load, hot switch included.
             switch Self.modelSwitchAction(forStatus: server.status, path: selectedModelPath) {
             case .hotSwitch(let id):
-                // The decision `syncDrafterPairing()` just made, not a
-                // second read of the disk: a hot-switch that ignores the
-                // user's off switch loads a drafter the restart path
-                // wouldn't, and only one of the two would be reproducible.
-                let drafterPath: String? = serverOptions.drafterPath.isEmpty ? nil : serverOptions.drafterPath
                 let mgr = server
                 // Tracked so `useModelAndAwaitReady` can await this exact
                 // switch — hot-switch never moves `server.status` off
@@ -70,11 +62,13 @@ class AppState: ObservableObject {
                 pendingModelLoadTask = Task { @MainActor in
                     defer { if self.modelSwitchGeneration == generation { self.loadingModelPath = nil } }
                     do {
-                        _ = try await mgr.loadModel(id: id, drafterPath: drafterPath, setDefault: true)
+                        _ = try await mgr.loadModel(id: id, setDefault: true)
                     } catch {
                         // Register-by-path failed (unsupported arch, partial
                         // download) or the load 503'd (memory) — a full
                         // restart with only the new model is the net.
+                        // A later switch, or a remote pick since, owns the server now.
+                        guard self.modelSwitchGeneration == generation, mgr.lanChatModelId == nil else { return }
                         print("[AppState] hot-switch failed (\(error)) — falling back to restart")
                         mgr.stop()
                         mgr.start(modelPath: self.selectedModelPath, options: self.serverOptions)
@@ -156,22 +150,60 @@ class AppState: ObservableObject {
     /// Sandbox terminals (pi / hermes / shell in the guest): rows of the
     /// Chats section, owned here so closing the chat window ends nothing.
     lazy var terminals = TerminalSessionStore(server: server,
-                                              options: { [unowned self] in self.serverOptions })
-    /// The sidebar's dragged order over conversations and terminals (ids in
-    /// visual order). Empty = newest first. Persisted; terminals' ids drop out
-    /// at quit like the terminals do.
-    @Published var sidebarOrder: [UUID] = (UserDefaults.standard.stringArray(forKey: "sidebarRowOrder") ?? [])
-        .compactMap(UUID.init) {
-        didSet {
-            UserDefaults.standard.set(sidebarOrder.map(\.uuidString), forKey: "sidebarRowOrder")
-        }
+                                              options: { [unowned self] in self.serverOptions },
+                                              store: sidebarStore)
+
+    /// The sidebar's user-made groups (Move to Group). Each row names its own
+    /// group; a change that moves rows goes through the doors below.
+    @Published var sidebarGroups = SidebarGroups() {
+        didSet { sidebarStore?.saveGroups(sidebarGroups) }
     }
 
-    /// Drag-to-reorder: `visible` is the whole panel in its current visual
-    /// order, so the result is a complete order and stale ids self-prune.
+    /// Conversations and terminals in sidebar order, before the split into groups.
+    var sidebarRows: [SidebarChatRows.Row] {
+        SidebarChatRows.merge(chats: visibleChatSessions, terminals: terminals.sessions.sessions)
+    }
+
+    func sidebarGroup(of row: UUID) -> UUID? {
+        chatSessions.first { $0.id == row }?.groupId ?? terminals.sessions.session(row)?.groupId
+    }
+
+    /// Drag-to-reorder: `visible` is the whole panel in its current visual order.
     func moveSidebarRow(_ id: UUID, onto target: UUID, visible: [UUID]) {
-        let next = SidebarChatRows.moved(id, onto: target, in: visible)
-        if next != visible { sidebarOrder = next }
+        let rows = Dictionary(uniqueKeysWithValues: sidebarRows.map { ($0.id, $0) })
+        setSidebarPlacements(SidebarChatRows.dropped(id, onto: target, in: visible.compactMap { rows[$0] }))
+    }
+
+    /// Move to Group, a drop on a group's heading, nil = out of every group.
+    /// The rows land among the group's undragged ones, by date.
+    func moveToSidebarGroup(_ ids: some Sequence<UUID>, group: UUID?) {
+        let moving = Set(ids).filter { sidebarGroup(of: $0) != group }
+        setSidebarPlacements(Dictionary(uniqueKeysWithValues: moving.map { ($0, .init(group: group, position: nil)) }))
+    }
+
+    func createSidebarGroup(named name: String, with ids: some Sequence<UUID>) {
+        guard let group = sidebarGroups.create(name) else { return }
+        moveToSidebarGroup(ids, group: group)
+    }
+
+    /// Its rows and subgroups move up to its parent; nothing in it is deleted.
+    func deleteSidebarGroup(_ id: UUID) {
+        let parent = sidebarGroups.parent(of: id)
+        setSidebarPlacements(SidebarChatRows.dissolving(id, into: parent, rows: sidebarRows))
+        sidebarGroups.delete(id)
+    }
+
+    private func setSidebarPlacements(_ placements: [UUID: SidebarChatRows.Placement]) {
+        guard !placements.isEmpty else { return }
+        var changed = false
+        for i in chatSessions.indices {
+            guard let p = placements[chatSessions[i].id] else { continue }
+            chatSessions[i].groupId = p.group
+            chatSessions[i].sidebarPosition = p.position
+            changed = true
+        }
+        if changed { saveChatHistory() }
+        terminals.setPlacements(placements)
     }
 
     /// "Rename…" on a sidebar row (a chat or a terminal): the sidebar's one
@@ -227,13 +259,22 @@ class AppState: ObservableObject {
     @Published var documentIndexes: [UUID: DocumentIndex] = [:]
     let testServer = TestServer()
     lazy var imageGen = ImageGenService()
+    /// `mlx-serve worker` while Settings ▸ Cluster makes this Mac a worker.
+    let clusterWorker = ClusterWorker()
     lazy var videoGen = VideoGenService()
     lazy var audioGen = AudioGenService()
-    lazy var musicGen = MusicGenService()
+    lazy var musicGen: MusicGenService = {
+        let service = MusicGenService()
+        MusicTransport.shared.attach(service)
+        return service
+    }()
+    lazy var soundGen = SoundGenService()
     lazy var model3dGen = Model3DGenService()
-    @Published var autoStartServer: Bool {
-        didSet { UserDefaults.standard.set(autoStartServer, forKey: "autoStartServer") }
-    }
+    /// Create ▸ Quick Create: the run in progress survives the pane unmounting.
+    lazy var templates = TemplateRunner()
+    lazy var cast = CastStore()
+    /// The server always starts with the app; tests that build an AppState opt out.
+    private let startServerAtLaunch: Bool
     /// Whether launch loads a model with the server (`StartupModelChoice.launch`).
     /// Default OFF, with no migration: auto-start alone must not read a checkpoint.
     @Published var loadModelAtStart: Bool {
@@ -262,6 +303,7 @@ class AppState: ObservableObject {
     @Published var serverOptions: ServerOptions {
         didSet {
             serverOptions.save()
+            clusterWorker.reconcile(serverOptions)
             // Reconcile the Telegram bridge whenever options change (cheap no-op
             // unless the bot token / enabled flag actually moved).
             telegramBridge.reconcile()
@@ -345,6 +387,15 @@ class AppState: ObservableObject {
     /// the thing that opens it is a menu command with no view to talk to.
     @Published var modelPalettePresented = false
 
+    /// Is the usage dashboard up? A sheet on the chat window like the palette, opened from the status strip's speed line.
+    @Published var usageDashboardPresented = false
+
+    /// Refused while the welcome sheet is up, for the one-sheet rule.
+    func showUsageDashboard() {
+        guard !showWelcome else { return }
+        usageDashboardPresented = true
+    }
+
     /// Open the model switcher — the ONE way in, same shape as `showModels()`:
     /// it must both raise the picker AND bring the chat window forward, or ⌘L
     /// from the tray opens a sheet on a window nobody is looking at.
@@ -379,8 +430,21 @@ class AppState: ObservableObject {
     }
 
     /// Show the model browser — the ONE way in.
-    func showModels(_ section: ModelBrowserSection = .recommended) {
-        chatWorkspace = .models(section)
+    /// The fix a voice setup notice offers: the microphone's privacy pane, or Qwen3-ASR's download.
+    func fixVoiceSetup(_ issue: VoicePreflight.Issue) {
+        if let s = VoicePreflight.settingsURLString(for: issue), let url = URL(string: s) {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        downloads.start(repoId: VoiceASR.repo) { [weak self] in
+            self?.refreshModels()
+            self?.server.rescanModels()
+        }
+        showModels(.downloads)
+    }
+
+    func showModels(_ section: ModelBrowserSection? = nil) {
+        chatWorkspace = .modelBrowserEntry(section: section, localModels: localModels)
         pendingChatOpenTick += 1
     }
 
@@ -390,7 +454,7 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
-    /// The checkpoint dir the Laya Decisions window shows.
+    /// The checkpoint dir the Decisions window shows.
     @Published var decisionsModelPath: String?
 
     /// Show a sandbox terminal — the one way in, same shape as `showTasks()`.
@@ -403,24 +467,28 @@ class AppState: ObservableObject {
     /// hot-mounted into the guest. A coding agent asks which folder it works
     /// in; a plain shell opens on click in the Settings folder.
     /// The ONE door for every "… in Sandbox" entry (tray, chip, sidebar).
-    func startTerminal(agentId: String?) {
+    func startTerminal(agentId: String?, group: UUID? = nil) {
         let agent = SandboxAgentRegistry.all.first { $0.id == agentId }
         // Every caller is a MENU item. A modal panel run inside the menu's own
         // click handler races the menu's dismissal and sometimes never shows,
         // so the picker opens one run-loop turn later, once the menu is gone.
         DispatchQueue.main.async { [self] in
             guard let workspace = terminalWorkspace(askingFor: agent?.displayName) else { return }
-            showTerminal(terminals.start(agent: agent, workspace: workspace))
+            let id = terminals.start(agent: agent, workspace: workspace)
+            moveToSidebarGroup([id], group: group)
+            showTerminal(id)
         }
     }
 
     /// A host CLI (Claude Code, opencode, …) or a plain shell in a terminal
     /// row of the chat window — the same door shape as the sandbox one;
     /// Terminal.app is no longer involved.
-    func startTerminal(hostCLI cli: LauncherCLI) {
+    func startTerminal(hostCLI cli: LauncherCLI, group: UUID? = nil) {
         DispatchQueue.main.async { [self] in
             guard let workspace = terminalWorkspace(askingFor: cli == .shell ? nil : cli.displayName) else { return }
-            showTerminal(terminals.startHost(cli: cli, workspace: workspace))
+            let id = terminals.startHost(cli: cli, workspace: workspace)
+            moveToSidebarGroup([id], group: group)
+            showTerminal(id)
         }
     }
 
@@ -445,6 +513,23 @@ class AppState: ObservableObject {
         terminals.close(id)
         pendingTerminalClose = nil
         if chatWorkspace == .terminal(id) { showConversation() }
+    }
+
+    /// Stop a live terminal session (freeing the VM when no sandbox session
+    /// remains active) while keeping the row so the user can resume it later.
+    func suspendTerminal(_ id: UUID) {
+        guard let s = terminals.sessions.session(id), s.canSuspend else { return }
+        terminals.suspend(id)
+        pendingTerminalClose = nil
+        if chatWorkspace == .terminal(id) { showConversation() }
+        if s.kind == .sandbox && !terminals.sessions.hasActiveSandboxSession && processRegistry.hasAliveSandboxed {
+            Task {
+                await processRegistry.reapExitedSandboxed()
+                if !terminals.sessions.hasActiveSandboxSession {
+                    AgentSandbox.shared.teardownIfUnpinned()
+                }
+            }
+        }
     }
 
     /// Show the Agents pane. The standalone Agents window still exists for the
@@ -486,21 +571,6 @@ class AppState: ObservableObject {
         chatWorkspace = .create(experiment)
     }
 
-    /// "Send to Chat" on a Create-pane result: open a NEW conversation holding
-    /// it, and switch to Chats so the user SEES where it went.
-    @discardableResult
-    func sendGeneratedMediaToNewChat(path: String, prompt: String,
-                                     kind: ChatMediaRef.Kind) -> UUID {
-        let sessionId = newChatSession(agentId: defaultAgentId)
-        if let idx = chatSessions.firstIndex(where: { $0.id == sessionId }) {
-            chatSessions[idx].messages.append(
-                GeneratedMediaHandoff.message(path: path, prompt: prompt, kind: kind))
-            saveChatHistory()
-        }
-        showConversation()
-        return sessionId
-    }
-
     /// Back to the transcript. Selecting a conversation does this too — the
     /// sidebar's mode switcher is the visible version of it.
     func showConversation() {
@@ -533,6 +603,8 @@ class AppState: ObservableObject {
     /// Runs unattended scheduled/on-demand agent tasks (the "claw" spine). Lazily
     /// created so it only spins up the first time the Tasks window is opened.
     lazy var taskScheduler = TaskScheduler(appState: self)
+    /// Asks to join a Mac on the network that waits for a Thunderbolt pair.
+    let pairInvites = PairInvites()
 
     /// The persistent, window-independent voice assistant. Owned here (not in a
     /// view) so it survives chat-window open/close and runs from the menu-bar
@@ -543,20 +615,29 @@ class AppState: ObservableObject {
         return controller
     }()
 
-    private let historyPath: String = {
-        let dir = NSString(string: "~/.mlx-serve").expandingTildeInPath
-        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-        return (dir as NSString).appendingPathComponent("chat-history.json")
+    /// The chat window's voice (the composer button and orb): its own instance, so turning it on or off never
+    /// touches the tray's. While it is on, the tray keeps its toggle but leaves the microphone to it.
+    lazy var chatVoice: VoiceModeController = {
+        let controller = VoiceModeController(server: server, chatMode: true)
+        controller.bind(appState: self)
+        controller.$isActive.removeDuplicates().sink { [weak self] on in self?.voice.yieldMicrophone(on) }
+            .store(in: &cancellables)
+        return controller
     }()
 
-    init() {
+    /// The chats on disk (`~/.mlx-serve/mlx-serve.db`). Nil when the file could
+    /// not be opened: nothing is then written over it.
+    private var chatStore: ChatStore?
+    private var sidebarStore: SidebarStore?
+
+    init(startServerAtLaunch: Bool = true) {
+        self.startServerAtLaunch = startServerAtLaunch
         // Defaults to ON when the key is absent — `UserDefaults.bool` would
         // read a never-set key as false, which is why a fresh install used to
         // download a model and then sit there with the server stopped. Safe with
         // no model on disk: the launch gate below starts headless unless told to
         // load. No migration: existing users who never touched the toggle get
         // it turned on, which is the intent.
-        self.autoStartServer = UserDefaults.standard.object(forKey: "autoStartServer") as? Bool ?? true
         self.loadModelAtStart = UserDefaults.standard.bool(forKey: "loadModelAtStart")
         self.startupModelMode = UserDefaults.standard.string(forKey: "startupModelMode")
             .flatMap(StartupModelChoice.Mode.init(rawValue:)) ?? .default
@@ -566,6 +647,10 @@ class AppState: ObservableObject {
         // (`maxTokens`, `contextSize`) into it on first run if the dedicated
         // ServerOptions blob hasn't been written yet. After that the bridges
         // above (var maxTokens / var contextSize) keep them in sync.
+        // Held until the first model scan: the save below drops these keys.
+        if let legacy = ServerOptions.legacyDrafter() {
+            UserDefaults.standard.set(["path": legacy.path, "optedOut": legacy.optedOut], forKey: Self.pendingDrafterMigrationKey)
+        }
         var opts = ServerOptions.load()
         if UserDefaults.standard.object(forKey: "serverOptions") == nil {
             let storedMax = UserDefaults.standard.integer(forKey: "maxTokens")
@@ -574,13 +659,26 @@ class AppState: ObservableObject {
             if storedCtx > 0 { opts.ctxSize = storedCtx }
             opts.save()
         }
+        opts.migrateLegacyPrefixCacheMem()
+        opts.save()
         self.serverOptions = opts
         self.mcpMode = UserDefaults.standard.bool(forKey: "mcpMode")
         self.defaultAgentId = UserDefaults.standard.string(forKey: "defaultAgentId")
             .flatMap(UUID.init(uuidString:))
         self.quickLauncherEnabled = UserDefaults.standard.bool(forKey: "quickLauncherEnabled")
+        clusterWorker.reconcile(opts)
         server.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        // An outside plugin's decision pack is told apart only by the server's row for it.
+        server.$allModels
+            .sink { [weak self] rows in
+                guard let self else { return }
+                let marked = LocalModel.withServedModalities(self.scannedModels, rows: rows)
+                guard marked != self.localModels else { return }
+                self.localModels = marked
+                self.repairModelSelection()
+            }
             .store(in: &cancellables)
         // Same forwarding for the agent store: the chat chip and the tray picker
         // observe AppState, not the store, so a newly created or renamed agent
@@ -589,7 +687,13 @@ class AppState: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
-        refreshModels()
+        // The launch plan below reads `localModels`, so the first scan is awaited
+        // instead of fired: the walk is off-main, and a plan resolved against an
+        // empty library would silently stop preloading the pinned model.
+        Task { [weak self] in
+            guard let self else { return }
+            await self.refreshModelsBeforeLaunch()
+        }
         // A Finder-launched bundle has no shell environment, so HF_HOME /
         // HF_HUB_CACHE / XDG_CACHE_HOME are invisible until we ask the login
         // shell. Off-main (it spawns one), and rescan only if the cache moved.
@@ -604,6 +708,7 @@ class AppState: ObservableObject {
         // route back here to resume paused runs / deep-link into the Tasks window.
         TaskNotifier.shared.appState = self
         taskScheduler.start()
+        if Bundle.main.bundleURL.pathExtension == "app" { pairInvites.start(appState: self) }
         if ProcessInfo.processInfo.environment["TESTING_MODE"] != nil {
             testServer.start(appState: self)
         }
@@ -619,6 +724,11 @@ class AppState: ObservableObject {
 
         // And the quick launcher's global ⌃Space hotkey.
         if quickLauncherEnabled { quickLauncher.setEnabled(true) }
+
+        // The tray transcript starts with the camera, stops after a silence and
+        // picks up a recording left behind, without the tray open.
+        TrayTranscript.shared.attach(self)
+        VoiceASR.app = self
 
         // The app-level agent's voice, applied once at launch (didSet doesn't
         // fire for the init assignment above). Everything else it owns is
@@ -636,32 +746,39 @@ class AppState: ObservableObject {
         // ⌘Tab-selectable; menu-bar-only → back to accessory.
         ActivationPolicyManager.shared.start()
 
-        // The welcome screen is the app's intro / quick-start screen and hosts
-        // the CLI install button, so it shows on every launch — unless the user
-        // ticked "Don't show this again", in which case the launch goes
-        // straight to Chat (`LaunchDecision`).
+        // The welcome screen is the app's intro / quick-start screen, carries
+        // this release's notes and hosts the CLI install button, so it shows on
+        // every launch — unless the user hid it for this release, in which case
+        // the launch goes straight to Chat until the next update (`LaunchDecision`).
         //
         // The chat window opens in BOTH branches: the welcome is a SHEET on it,
         // and a sheet with no host window is a screen nobody can see. That is
         // also why the user can no longer end up in front of nothing — whatever
         // dismisses the sheet, a composer is what was already behind it.
-        let suppressed = UserDefaults.standard.bool(forKey: LaunchDecision.suppressDefaultsKey)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self else { return }
-            let hasChat = self.localModels.contains(where: \.isChatPickable)
-            let decision = LaunchDecision.resolve(welcomeSuppressed: suppressed,
-                                                  hasChatModels: hasChat)
-            if decision.opensChatWindow { self.pendingChatOpenTick += 1 }
-            if decision.presentsWelcome {
-                self.welcomeHasChatModels = hasChat
-                self.showWelcome = true
-            }
+    }
+
+    /// Fills the library once, then decides what the launch does with it.
+    ///
+    /// Both the welcome-vs-chat decision and the preload gate read `localModels`,
+    /// which the scan publishes — awaiting it is what keeps them from resolving
+    /// against an empty list on every launch.
+    private func refreshModelsBeforeLaunch() async {
+        adoptDiscoveredModels(await libraryRefresher.scan(inputs: downloads.scanInputs()))
+
+        let hasChat = localModels.contains(where: \.isChatPickable)
+        let decision = LaunchDecision.resolve(
+            hiddenForVersion: UserDefaults.standard.string(forKey: LaunchDecision.hiddenForVersionKey),
+            currentVersion: updates.currentVersion, hasChatModels: hasChat)
+        if decision.opensChatWindow { pendingChatOpenTick += 1 }
+        if decision.presentsWelcome {
+            welcomeHasChatModels = hasChat
+            showWelcome = true
         }
 
-        // Auto-start is headless unless "Preload the model when the server starts" resolves an installed
-        // model (`refreshModels()` above fills the library the gate checks).
+        guard startServerAtLaunch else { return }
+        // The server starts headless unless "Preload the model when the server starts" resolves an
+        // installed model.
         let launchPlan = StartupModelChoice.launch(
-            autoStart: autoStartServer,
             loadModelAtStart: loadModelAtStart,
             mode: startupModelMode,
             pinnedPath: startupModelPinnedPath,
@@ -669,11 +786,16 @@ class AppState: ObservableObject {
             installedPaths: localModels.filter(\.isChatPickable).map(\.path)
         )
         switch launchPlan {
-        case .doNothing:
-            break
         case .headless:
             server.startHeadless(modelsDir: ServerManager.modelsRoot, options: serverOptions)
         case .load(let path):
+            // Before the start: the server is still stopped, so the pick's
+            // didSet only records it (`.leaveStopped`) and loads nothing.
+            if let pick = StartupModelChoice.chatPickAfterLaunch(plan: launchPlan,
+                                                                lanChatModelId: server.lanChatModelId,
+                                                                apple: useAppleModel) {
+                selectedModelPath = pick
+            }
             server.start(modelPath: path, options: serverOptions)
         }
         // LAN sharing/discovery lives in the server process — with either
@@ -684,17 +806,15 @@ class AppState: ObservableObject {
         }
 
         // Fallback health detection — runs detached to avoid blocking MainActor
-        if autoStartServer {
-            let checkPort = server.port
-            let mgr = server
-            Task.detached {
-                let api = APIClient()
-                for _ in 0..<120 {
-                    try? await Task.sleep(nanoseconds: 1_000_000_000)
-                    if let ok = try? await api.checkHealth(port: checkPort), ok {
-                        await mgr.forceRunning()
-                        return
-                    }
+        let checkPort = server.port
+        let mgr = server
+        Task.detached {
+            let api = APIClient()
+            for _ in 0..<120 {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if let ok = try? await api.checkHealth(port: checkPort), ok {
+                    await mgr.forceRunning()
+                    return
                 }
             }
         }
@@ -713,7 +833,7 @@ class AppState: ObservableObject {
     /// LAN), else headless over the models root. Launch passes its plan's choice.
     func ensureServerForLan(modelPath: String? = nil) {
         guard server.status != .running, server.status != .starting else { return }
-        let path = modelPath ?? selectedModelPath
+        let path = modelPath ?? server.localChatLoadPath(selectedPath: selectedModelPath) ?? ""
         if !path.isEmpty {
             server.start(modelPath: path, options: serverOptions)
         } else {
@@ -727,8 +847,7 @@ class AppState: ObservableObject {
     func startServer(loadingSelection: Bool) {
         guard server.status != .running, server.status != .starting else { return }
         server.startHeadless(modelsDir: ServerManager.modelsRoot, options: serverOptions)
-        guard loadingSelection, !selectedModelPath.isEmpty else { return }
-        let path = selectedModelPath
+        guard loadingSelection, let path = server.localChatLoadPath(selectedPath: selectedModelPath) else { return }
         let mgr = server
         modelSwitchGeneration += 1
         let generation = modelSwitchGeneration
@@ -740,6 +859,13 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Stop and start again, reloading the chat model only if one was loaded: what applies a launch-time change.
+    func restartServer() {
+        let reload = !server.currentModelPath.isEmpty
+        server.stop()
+        startServer(loadingSelection: reload)
+    }
+
     /// Freshen the network-model list for a picker that is about to show it.
     /// No-op when discovery is off; boots the server (headless) when needed.
     func refreshLanModels() async {
@@ -749,42 +875,55 @@ class AppState: ObservableObject {
         await server.refreshModels()
     }
 
+    /// Rescan the model library without blocking the caller: the walk reads every
+    /// served root, and this is reached from UI actions. Callers that need the
+    /// list caught up observe `localModels`.
     func refreshModels() {
-        localModels = downloads.discoverLocalModels()
-        // Auto-select a base model if none selected or the current selection is
-        // invalid. Drafters and media / non-chat models never get auto-picked —
-        // they aren't loadable as the primary chat model (must match the tray
-        // picker's filter, or the selection points at a hidden row).
+        libraryRefresher.refresh(inputs: downloads.scanInputs()) { [weak self] models in
+            self?.adoptDiscoveredModels(models)
+        }
+    }
+
+    private func adoptDiscoveredModels(_ models: [LocalModel]) {
+        scannedModels = models
+        localModels = LocalModel.withServedModalities(models, rows: server.allModels)
+        repairModelSelection()
+        migrateGlobalDrafter()
+        Task { await downloads.checkPackUpdates(models: models) }
+    }
+
+    /// Auto-select a base model if none selected or the current selection is
+    /// invalid. Drafters and media / non-chat models never get auto-picked —
+    /// they aren't loadable as the primary chat model (must match the tray
+    /// picker's filter, or the selection points at a hidden row).
+    private func repairModelSelection() {
         let baseModels = localModels.filter { $0.isChatPickable }
         let repaired = reconciledModelSelection(current: selectedModelPath,
                                                 pickablePaths: baseModels.map(\.path))
         if repaired != selectedModelPath { selectedModelPath = repaired }
-        adoptNewlyAvailableDrafter()
     }
 
-    // MARK: - Drafter pairing
+    // MARK: - Drafter migration
 
-    /// Re-decide the drafter for the selected model. Called on every model
-    /// change — it both pairs and UNPAIRS, because a drafter carried onto the
-    /// wrong Gemma 4 size is `DrafterTargetMismatch` at server start.
-    private func syncDrafterPairing() {
-        let paired = DrafterPairing.decide(
-            modelPath: selectedModelPath,
-            optedOut: serverOptions.drafterOptOut,
-            onDiskPath: downloads.recommendedDrafterFromPath(selectedModelPath)?.url.path)
-        if serverOptions.drafterPath != paired { serverOptions.drafterPath = paired }
-    }
+    private static let pendingDrafterMigrationKey = "pendingDrafterMigration"
 
-    /// The model list changed (a download landed): fill in a pairing that
-    /// wasn't possible a moment ago — downloading a Gemma 4 fetches its drafter
-    /// too, and it finishes after the model is already selected.
-    private func adoptNewlyAvailableDrafter() {
-        guard serverOptions.drafterPath.isEmpty, !serverOptions.drafterOptOut else { return }
-        let paired = DrafterPairing.decide(
-            modelPath: selectedModelPath,
-            optedOut: false,
-            onDiskPath: downloads.recommendedDrafterFromPath(selectedModelPath)?.url.path)
-        if !paired.isEmpty { serverOptions.drafterPath = paired }
+    /// Once: the old global drafter becomes per-model `drafter` entries (every
+    /// Gemma with its paired drafter on disk, plus the selected model).
+    private func migrateGlobalDrafter() {
+        guard let pending = UserDefaults.standard.dictionary(forKey: Self.pendingDrafterMigrationKey) else { return }
+        UserDefaults.standard.removeObject(forKey: Self.pendingDrafterMigrationKey)
+        var pairs: [String: String] = [:]
+        for m in localModels where m.isChatPickable {
+            let gems = DrafterGems.gems(forRepoId: m.name, packFiles: nil, localDrafter: false, mtpAvailable: false)
+            guard gems.contains(where: { $0.kind == .gemmaAssistant }),
+                  let d = downloads.recommendedDrafterFromPath(m.path) else { continue }
+            pairs[m.path] = d.url.path
+        }
+        var file = ModelSettingsFile.load()
+        DrafterMigration.migrate(&file, pairs: pairs, selected: selectedModelPath,
+                                 globalPath: pending["path"] as? String ?? "",
+                                 optedOut: pending["optedOut"] as? Bool ?? false)
+        try? file.save()
     }
 
     /// What `useModelAndAwaitReady` must do once `selectedModelPath`'s
@@ -847,16 +986,20 @@ class AppState: ObservableObject {
     }
     var visibleChatSessions: [ChatSession] { Self.sidebarSessions(from: chatSessions) }
 
-    func newChatSession(agentId: UUID? = nil) -> UUID {
+    @discardableResult
+    func newChatSession(agentId: UUID? = nil, group: UUID? = nil) -> UUID {
         // An agent's thread is called "New agent" until it has something to be
         // named after — the sidebar lists it under Agents, where "New Chat"
         // would describe the wrong thing.
         var session = ChatSession(title: ChatSessionTitle.placeholder(hasAgent: agentId != nil))
-        // Seed the new tab's MCP toggle from the global default so a user who
-        // generally runs with MCP on keeps it; Think/Tools start off. Each tab
-        // then remembers its own choice (ChatSession.useMCP/enableThinking).
-        session.useMCP = mcpMode
+        // Seed the new tab's Think/Tools/MCP from the switches the last message
+        // was sent with (`NewChatToggles`); before any is recorded, MCP follows
+        // the global default and Think/Tools start off. Each tab then remembers
+        // its own choice (ChatSession.mode/useMCP/enableThinking).
         session.agentId = agentId
+        NewChatToggles.seed(&session, last: NewChatToggles.last(), globalMCP: mcpMode,
+                            toolsOnlyWhenAsked: serverOptions.toolsOnlyWhenAsked)
+        session.groupId = group
         chatSessions.insert(session, at: 0)
         activeChatId = session.id
         saveChatHistory()
@@ -1185,6 +1328,16 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Remove a transient message (the reply placeholder shown while a turn
+    /// prepares) without the delete path's bookkeeping: it owns no files and
+    /// was never part of the conversation.
+    func discardTransientMessage(in sessionId: UUID, messageId: UUID) {
+        guard let sIdx = chatSessions.firstIndex(where: { $0.id == sessionId }),
+              let mIdx = chatSessions[sIdx].messages.firstIndex(where: { $0.id == messageId })
+        else { return }
+        chatSessions[sIdx].messages.remove(at: mIdx)
+    }
+
     /// Drop one message from a conversation.
     func deleteMessage(in sessionId: UUID, messageId: UUID) {
         guard let sIdx = chatSessions.firstIndex(where: { $0.id == sessionId }),
@@ -1301,24 +1454,24 @@ class AppState: ObservableObject {
 
     // MARK: - Persistence
 
+    /// Writes what changed since the last save. Task-run and bridge sessions are
+    /// never written: their transcripts live elsewhere (`ChatStore.save`).
     func saveChatHistory() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = .prettyPrinted
-        // Transient task-run sessions live in `chatSessions` only while their run is
-        // in flight (the agent loop reads/appends through AppState). They are never
-        // persisted here — their transcript is saved out of line by TaskScheduler.
-        let persisted = chatSessions.filter { $0.taskRunId == nil && !$0.isExternalBridge }
-        guard let data = try? encoder.encode(persisted) else { return }
-        try? data.write(to: URL(fileURLWithPath: historyPath))
+        sidebarStore?.retryUnsavedGroups()
+        chatStore?.save(chatSessions)
     }
 
     private func loadChatHistory() {
-        guard FileManager.default.fileExists(atPath: historyPath),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: historyPath)) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        chatSessions = (try? decoder.decode([ChatSession].self, from: data)) ?? []
+        do {
+            let store = try ChatStore(legacySidebar: LegacySidebar(defaults: .standard))
+            chatStore = store
+            sidebarStore = SidebarStore(database: store.database)
+            LegacySidebar.retire(from: .standard, backupPath: LegacySidebar.backupPath)
+        } catch {
+            NSLog("[chats] %@", "could not open \(ChatStore.defaultPath): \(error)")
+        }
+        chatSessions = chatStore?.load() ?? []
+        sidebarGroups = sidebarStore?.loadGroups() ?? SidebarGroups()
         activeChatId = chatSessions.first?.id
     }
 

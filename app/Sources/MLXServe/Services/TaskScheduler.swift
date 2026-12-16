@@ -414,14 +414,20 @@ final class TaskScheduler: ObservableObject {
     /// Run a (possibly resumed) session to completion, observing the dedicated
     /// engine's generation flag, then harvest the transcript. If a tool call paused
     /// the run, persist it as `needsApproval` instead of finishing.
+    /// - Parameter userText: the task's prompt; nil resumes a transcript that ends on a tool result.
     private func driveRun(run: TaskRun, task: ScheduledTask, sessionId: UUID,
-                          resolved: ResolvedAgentSettings, userText: String) async {
+                          resolved: ResolvedAgentSettings, userText: String?) async {
         var run = run
         let approval = makeApproval(runId: run.id, autonomy: task.autonomy,
                                     workDir: resolved.workingDirectory)
-        let config = ChatTurnEngine.TurnConfig.from(resolved)
-        runEngine.runTurn(sessionId: sessionId, userText: userText,
-                          images: nil, audio: nil, config: config, approval: approval)
+        var config = ChatTurnEngine.TurnConfig.from(resolved)
+        config.modelPath = resolved.modelPath
+        if let userText {
+            runEngine.runTurn(sessionId: sessionId, userText: userText,
+                              images: nil, videos: nil, audio: nil, config: config, approval: approval)
+        } else {
+            runEngine.resumeTurn(sessionId: sessionId, config: config, approval: approval)
+        }
         if runEngine.isGenerating {
             for await generating in runEngine.$isGenerating.values where !generating { break }
         }
@@ -543,7 +549,7 @@ final class TaskScheduler: ObservableObject {
                 tc, workingDirectory: &wd, repetition: repetition, iteration: 0,
                 agentMemory: appState.agentMemory, mcpRouter: appState.mcpManager,
                 mcpEnabled: task.useMCP,
-                allowedTools: resolved.tools)
+                allowedTools: ChatTurnEngine.TurnConfig.from(resolved).dispatchTools)
             appendToolResult(sessionId: sessionId, id: result.id, name: result.name,
                              display: "**\(result.name)** → \(String(result.output.prefix(500)))",
                              content: AgentEngine.truncateWithOverflow(result.output, toolCallId: result.id, toolName: result.name))
@@ -553,8 +559,7 @@ final class TaskScheduler: ObservableObject {
                              content: "Error: user denied this tool call. Do not retry; try a different approach or stop.")
         }
 
-        await driveRun(run: run, task: task, sessionId: sessionId, resolved: resolved,
-                       userText: "Continue. Use the tool result above. If the task is complete, reply with a short plain-text summary — no tool calls.")
+        await driveRun(run: run, task: task, sessionId: sessionId, resolved: resolved, userText: nil)
     }
 
     /// Append a tool result to a run session (display summary + tool-role message),
@@ -633,14 +638,7 @@ final class TaskScheduler: ObservableObject {
     private func switchModel(to path: String) async -> Bool {
         if case .hotSwitch(let id) = AppState.modelSwitchAction(forStatus: appState.server.status, path: path) {
             do {
-                // Through DrafterPairing like the picker's own switch — a raw
-                // disk read here would re-enable a drafter the user turned off.
-                let drafter = DrafterPairing.decide(
-                    modelPath: path,
-                    optedOut: appState.serverOptions.drafterOptOut,
-                    onDiskPath: appState.downloads.recommendedDrafterFromPath(path)?.url.path)
-                _ = try await appState.server.loadModel(
-                    id: id, drafterPath: drafter.isEmpty ? nil : drafter, setDefault: true)
+                _ = try await appState.server.loadModel(id: id, setDefault: true)
                 return true
             } catch {
                 // Hot-swap failed (unsupported arch, memory 503) — restart.

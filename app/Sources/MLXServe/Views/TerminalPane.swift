@@ -21,7 +21,7 @@ struct TerminalPane: View {
                 Divider()
                 HStack(spacing: 8) {
                     Label(L10n.text(session.workspace), systemImage: "folder")
-                        .font(.caption2).foregroundStyle(.secondary)
+                        .font(.app(.caption2)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
                     Spacer()
                     if session.kind == .sandbox { sshConnectRow }
@@ -33,15 +33,37 @@ struct TerminalPane: View {
         }
     }
 
+    enum SuspendedPaneAction: Equatable {
+        case resume
+        case dismiss
+    }
+
+    /// A pop-out window whose session was paused in this run (`pausedByUser`
+    /// set and `isInOwnWindow` cleared by `suspend`) must dismiss instead of
+    /// resuming; a relaunch-restored pop-out window (`pausedByUser == false`)
+    /// or one opened via Move Tab to New Window (`isInOwnWindow == true`) resumes.
+    static func suspendedAction(isPopOut: Bool, pausedByUser: Bool, isInOwnWindow: Bool) -> SuspendedPaneAction {
+        (isPopOut && pausedByUser && !isInOwnWindow) ? .dismiss : .resume
+    }
+
     @ViewBuilder
     private func content(_ session: TerminalSessionList.Session) -> some View {
         switch session.phase {
+        case .suspended:
+            switch Self.suspendedAction(isPopOut: onGone != nil,
+                                        pausedByUser: session.pausedByUser,
+                                        isInOwnWindow: session.isInOwnWindow) {
+            case .resume:
+                Color.clear.onAppear { terminals.retry(session.id) }
+            case .dismiss:
+                Color.clear.onAppear { (onGone ?? appState.showConversation)() }
+            }
         case .preparing:
             notice {
                 ProgressView()
-                Text("Starting \(session.displayName) session…").font(.headline)
+                Text("Starting \(session.displayName) session…").font(.app(.headline))
                 Text("Boots the guest and prepares configs. First-run installs stream into the terminal once it opens.")
-                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .font(.app(.caption)).foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
         case .live:
             if let handle = terminals.handle(for: session.id) {
@@ -53,36 +75,41 @@ struct TerminalPane: View {
                 Divider()
                 HStack(spacing: 8) {
                     Text(terminals.sessions.exitNotice(session.id) ?? "session ended")
-                        .font(.callout).foregroundStyle(.secondary)
+                        .font(.app(.callout)).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Close") { appState.closeTerminal(session.id) }
+                    Button { appState.closeTerminal(session.id) } label: { Text("Close")
+                        .font(.app(.body)) }
                 }
                 .controlSize(.small)
                 .padding(.horizontal, 14).padding(.vertical, 8)
             } else {
                 notice {
                     Text(terminals.sessions.exitNotice(session.id) ?? "session ended")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Button("Close") { appState.closeTerminal(session.id) }
+                        .font(.app(.callout)).foregroundStyle(.secondary)
+                    Button { appState.closeTerminal(session.id) } label: { Text("Close")
+                        .font(.app(.body)) }
                         .controlSize(.small)
                 }
             }
         case .failed(let message):
             notice {
-                Image(systemName: "exclamationmark.triangle").font(.largeTitle).foregroundStyle(.orange)
-                Text("The \(session.displayName) session could not start").font(.headline)
+                Image(systemName: "exclamationmark.triangle").font(.app(.largeTitle)).foregroundStyle(.orange)
+                Text("The \(session.displayName) session could not start").font(.app(.headline))
                 Text(message)
-                    .font(.callout).foregroundStyle(.secondary)
+                    .font(.app(.callout)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 480)
                     .textSelection(.enabled)
                 HStack {
                     if let fix = TerminalFailureFix.for(message: message) {
-                        Button(L10n.text(fix.title)) { apply(fix, to: session.id) }
+                        Button { apply(fix, to: session.id) } label: { Text(L10n.text(fix.title))
+                            .font(.app(.body)) }
                             .keyboardShortcut(.defaultAction)
                     }
-                    Button("Retry") { terminals.retry(session.id) }
-                    Button("Close") { appState.closeTerminal(session.id) }
+                    Button { terminals.retry(session.id) } label: { Text("Retry")
+                        .font(.app(.body)) }
+                    Button { appState.closeTerminal(session.id) } label: { Text("Close")
+                        .font(.app(.body)) }
                 }
                 .controlSize(.small)
             }
@@ -130,9 +157,9 @@ struct TerminalPane: View {
         if let cmd = sandbox.sshDisplayCommand {
             HStack(spacing: 6) {
                 Text("Connect from your terminal:")
-                    .font(.caption2).foregroundStyle(.secondary)
+                    .font(.app(.caption2)).foregroundStyle(.secondary)
                 Text(L10n.text(cmd))
-                    .font(.caption2.monospaced())
+                    .font(.app(.caption2).monospaced())
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
@@ -144,7 +171,7 @@ struct TerminalPane: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedSsh = false }
                 } label: {
                     Label(L10n.text(copiedSsh ? "Copied" : "Copy"), systemImage: copiedSsh ? "checkmark" : "doc.on.doc")
-                        .labelStyle(.iconOnly)
+                        .labelStyle(.iconOnly).font(.app(.body))
                 }
                 .buttonStyle(.borderless)
                 .help("Copy the ssh command — opens another session into the same guest")

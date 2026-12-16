@@ -39,7 +39,17 @@ die() { echo "[build-mlx] ERROR: $*" >&2; exit 1; }
 
 MLX_SHA="$(git -C "$MLX_SRC" rev-parse --short=12 HEAD)"
 MLXC_SHA="$(git -C "$MLXC_SRC" rev-parse --short=12 HEAD)"
-WANT="mlx=$MLX_SHA mlxc=$MLXC_SHA target=$DEPLOYMENT_TARGET"
+# The patches are part of the build: an edited, added or dropped patch must rebuild.
+PATCH_DIRS=()
+PATCH_FILES=()
+while read -r dir patch || [ -n "$dir" ]; do
+  case "$dir" in ''|\#*) continue ;; esac
+  PATCH_DIRS+=("$REPO_ROOT/$dir")
+  PATCH_FILES+=("$REPO_ROOT/$patch")
+done < "$SCRIPT_DIR/build-mlx-patches.txt"
+# An empty list hashes nothing: unguarded, bash 3.2 dies on the unset array and a newer one leaves `cat` on stdin.
+PATCH_SHA="$(cat /dev/null ${PATCH_FILES[@]+"${PATCH_FILES[@]}"} | shasum | cut -c1-12)"
+WANT="mlx=$MLX_SHA mlxc=$MLXC_SHA patch=$PATCH_SHA target=$DEPLOYMENT_TARGET"
 
 # Idempotent: skip when the staged build already matches the pinned SHAs.
 if [ -f "$STAMP" ] && [ -f "$STAGE/lib/libmlx.dylib" ] \
@@ -59,9 +69,20 @@ xcrun -sdk macosx metal --version >/dev/null 2>&1 \
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 SDK_MAJOR="${SDK_VERSION%%.*}"
 SDK_MINOR="$(echo "$SDK_VERSION" | cut -d. -f2)"
+# macOS 15 Sequoia target skips NAX kernels intentionally (M5-only hardware gate).
 echo "[build-mlx] SDK $SDK_VERSION, deployment target $DEPLOYMENT_TARGET, $WANT"
 
 NCPU="$(sysctl -n hw.ncpu)"
+
+# Every file a patch touches is reset before any patch applies, so an edited patch replaces the old one and a later
+# patch may build on an earlier one's file; local edits anywhere else in the submodule are kept.
+for i in ${PATCH_FILES[@]+"${!PATCH_FILES[@]}"}; do
+  src="${PATCH_DIRS[$i]}" patch="${PATCH_FILES[$i]}"
+  git -C "$src" checkout -- $(git -C "$src" apply --numstat -p1 "$patch" | cut -f3)
+done
+for i in ${PATCH_FILES[@]+"${!PATCH_FILES[@]}"}; do
+  git -C "${PATCH_DIRS[$i]}" apply -p1 "${PATCH_FILES[$i]}"
+done
 
 # ── mlx (C++ core + metallib) ────────────────────────────────────────────────
 cmake -S "$MLX_SRC" -B "$BUILD_ROOT/mlx" \
@@ -91,10 +112,11 @@ METALLIB="$STAGE/lib/mlx.metallib"
 [ -f "$METALLIB" ] || die "mlx.metallib not at $METALLIB — mlx changed its install layout"
 
 NAX_COUNT="$(strings "$METALLIB" | grep -c "_nax" || true)"
+
 MINOS="$(otool -l "$STAGE/lib/libmlx.dylib" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
 case "$MINOS" in
   15.*|26.*|2[7-9]*|[3-9]*) ;;
-  *) die "libmlx.dylib minos '$MINOS' not supported — deployment target did not take" ;;
+  *) die "libmlx.dylib minos '$MINOS' unexpected — deployment target did not take" ;;
 esac
 
 [ -f "$STAGE/lib/libmlxc.dylib" ] || die "libmlxc.dylib missing from stage"

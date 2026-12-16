@@ -14,6 +14,15 @@ struct WelcomeView: View {
     /// in a chat, not in a closed window.
     let onOpenChat: () -> Void
 
+    init(onDismiss: @escaping () -> Void, hasChatModels: Bool,
+         onOpenModelBrowser: @escaping () -> Void, onOpenChat: @escaping () -> Void) {
+        self.onDismiss = onDismiss
+        self.hasChatModels = hasChatModels
+        self.onOpenModelBrowser = onOpenModelBrowser
+        self.onOpenChat = onOpenChat
+        _selected = State(initialValue: .initial(hasChatModels: hasChatModels))
+    }
+
     /// Injected AT THE SHEET (see the chat scene) — a sheet does not inherit
     /// the environment of the view it hangs on.
     @EnvironmentObject var appState: AppState
@@ -21,11 +30,21 @@ struct WelcomeView: View {
     @EnvironmentObject var server: ServerManager
 
     /// Which left-column bullet is selected — drives the right column.
-    @State private var selected: WelcomeFeature = .default
+    @State private var selected: WelcomeFeature
     @State private var appeared = false
-    /// UserDefaults-backed: when set, the next launch skips this window and
-    /// opens Chat directly (`LaunchDecision.resolve`).
-    @AppStorage(LaunchDecision.suppressDefaultsKey) private var suppressWelcome = false
+    /// The version the user hid this window for: launches of that version open
+    /// Chat directly, the next release shows it again (`LaunchDecision.resolve`).
+    @AppStorage(LaunchDecision.hiddenForVersionKey) private var hiddenForVersion = ""
+    /// This release's notes; nil until fetched, or when GitHub can't be reached.
+    @State private var notes: ReleaseNotes?
+    @State private var notesFetched = false
+
+    private var currentVersion: String { appState.updates.currentVersion }
+
+    private var hiddenForThisVersion: Binding<Bool> {
+        Binding(get: { hiddenForVersion == currentVersion },
+                set: { hiddenForVersion = $0 ? currentVersion : "" })
+    }
 
     // CLI install row state. nil probe = still checking (the probe spawns the
     // user's login shell to read the real PATH, so it runs off-main).
@@ -118,9 +137,9 @@ struct WelcomeView: View {
             logoTile
             VStack(alignment: .leading, spacing: 2) {
                 Text("MLX-Serve")
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.app(.title, weight: .semibold))
                 Text("Local AI on Apple Silicon")
-                    .font(.subheadline)
+                    .font(.app(.subheadline))
                     .foregroundStyle(.secondary)
             }
 
@@ -134,11 +153,11 @@ struct WelcomeView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "star.fill")
-                        .font(.system(size: 11))
+                        .font(.app(.subheadline))
                         .foregroundStyle(.yellow)
                     Text("Star on GitHub")
                 }
-                .font(.subheadline)
+                .font(.app(.subheadline))
             }
             .buttonStyle(.bordered)
             .controlSize(.large)
@@ -165,7 +184,7 @@ struct WelcomeView: View {
     private var featureCards: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("GET STARTED")
-                .font(.caption2.weight(.semibold))
+                .font(.app(.caption2).weight(.semibold))
                 .tracking(0.7)
                 .foregroundStyle(.tertiary)
                 .padding(.leading, 2)
@@ -227,6 +246,8 @@ struct WelcomeView: View {
     @ViewBuilder
     private func panelContent(for panel: WelcomeRightPanel) -> some View {
         switch panel {
+        case .releaseNotes:
+            releaseNotesPanel
         case .modelDownload:
             runModelsPanel
         case .surfaces:
@@ -234,6 +255,48 @@ struct WelcomeView: View {
         case .toolsDemo:
             toolsDemoPanel
         }
+    }
+
+    // MARK: - Release notes panel
+
+    private var releaseNotesPanel: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("What's new in v\(notes?.version ?? currentVersion)")
+                .font(.app(.headline))
+            if let notes, !notes.items.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(notes.items.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(verbatim: "•").foregroundStyle(.secondary)
+                                Text(Self.inlineMarkdown(item))
+                                    .font(.app(.subheadline))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if let page = notes.page {
+                    Link("Full release notes on GitHub", destination: page)
+                        .font(.app(.subheadline))
+                }
+            } else {
+                Text(notesFetched ? "Couldn't load the release notes." : "Loading the release notes…")
+                    .font(.app(.subheadline))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .task {
+            guard !notesFetched else { return }
+            notes = await ReleaseNotes.fetch(version: currentVersion)
+            notesFetched = true
+        }
+    }
+
+    private static func inlineMarkdown(_ line: String) -> AttributedString {
+        (try? AttributedString(markdown: line, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(line)
     }
 
     // MARK: - Surfaces panel (App / Menu bar / Terminal)
@@ -255,14 +318,14 @@ struct WelcomeView: View {
     private func surfaceRow(_ surface: WelcomeSurface) -> some View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: surface.icon)
-                .font(.system(size: 18))
+                .font(.app(.title2))
                 .foregroundColor(.accentColor)
                 .frame(width: 26, alignment: .center)
             VStack(alignment: .leading, spacing: 2) {
                 Text(L10n.text(surface.title))
-                    .font(.headline)
+                    .font(.app(.headline))
                 Text(L10n.text(caption(for: surface)))
-                    .font(.callout)
+                    .font(.app(.callout))
                     .foregroundStyle(captionStyle(for: surface))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
@@ -292,7 +355,7 @@ struct WelcomeView: View {
     /// Stated, not offered: these two are the app itself.
     private var installedBadge: some View {
         Label("Installed", systemImage: "checkmark.circle.fill")
-            .font(.callout.weight(.semibold))
+            .font(.app(.callout).weight(.semibold))
             .foregroundStyle(.green)
             .labelStyle(.titleAndIcon)
     }
@@ -317,7 +380,7 @@ struct WelcomeView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(
                     Text("Demo unavailable in this build.")
-                        .font(.callout)
+                        .font(.app(.callout))
                         .foregroundStyle(.secondary))
         }
     }
@@ -329,7 +392,9 @@ struct WelcomeView: View {
     /// strength and a Get/Use control. The overall recommended pick (the
     /// app-wide `starterPick`) is marked.
     private var runModelsPanel: some View {
-        let picks = WelcomeModelPicks.forMemory(SystemMemoryInfo.current())
+        let memory = SystemMemoryInfo.current()
+        let picks = WelcomeModelPicks.forMemory(memory)
+        let recommendedId = WelcomeModelPicks.recommendedId(in: picks, memory: memory)
         return VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 8) {
                 panelLabel("THIS MAC")
@@ -340,12 +405,10 @@ struct WelcomeView: View {
             VStack(alignment: .leading, spacing: 8) {
                 panelLabel("BEST MODELS FOR YOUR MAC")
 
-                // The first entry (General) is the everyday default — marked as
-                // the suggested starting point.
-                ForEach(Array(picks.enumerated()), id: \.element.id) { index, entry in
+                ForEach(picks) { entry in
                     WelcomeModelRow(
                         entry: entry,
-                        isRecommended: index == 0,
+                        isRecommended: entry.id == recommendedId,
                         onOpenChat: { leave(.useModel) }
                     )
                 }
@@ -356,9 +419,9 @@ struct WelcomeView: View {
                     HStack(spacing: 4) {
                         Text("Browse all models")
                         Image(systemName: "arrow.right")
-                            .font(.caption2.weight(.semibold))
+                            .font(.app(.caption2).weight(.semibold))
                     }
-                    .font(.callout)
+                    .font(.app(.callout))
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(Color.accentColor)
@@ -371,7 +434,7 @@ struct WelcomeView: View {
     /// section headers, so the two surfaces read as one design.
     private func panelLabel(_ text: String) -> some View {
         Text(L10n.text(text))
-            .font(.caption2.weight(.semibold))
+            .font(.app(.caption2).weight(.semibold))
             .tracking(0.6)
             .foregroundStyle(.secondary)
     }
@@ -380,9 +443,9 @@ struct WelcomeView: View {
 
     private var footer: some View {
         HStack(spacing: 16) {
-            Toggle("Don't show again", isOn: $suppressWelcome)
+            Toggle("Don't show until the next update", isOn: hiddenForThisVersion)
                 .toggleStyle(.checkbox)
-                .font(.subheadline)
+                .font(.app(.subheadline))
                 .foregroundStyle(.secondary)
 
             Spacer(minLength: 0)
@@ -394,7 +457,7 @@ struct WelcomeView: View {
                 leave(.startChatting)
             } label: {
                 Text(L10n.text(hasChatModels ? "Start Chatting" : "Continue"))
-                    .font(.headline)
+                    .font(.app(.headline))
                     .frame(minWidth: 150)
                     .padding(.vertical, 4)
             }
@@ -425,7 +488,7 @@ struct WelcomeView: View {
             ProgressView().controlSize(.small)
         case .installed:
             Label("Installed", systemImage: "checkmark.circle.fill")
-                .font(.callout.weight(.semibold))
+                .font(.app(.callout).weight(.semibold))
                 .foregroundStyle(.green)
                 .labelStyle(.titleAndIcon)
         case .binaryMissing:
@@ -435,7 +498,7 @@ struct WelcomeView: View {
                 installCLI(target: target)
             } label: {
                 Text(L10n.text(cliInstalling ? "Installing…" : "Install"))
-                    .font(.callout.weight(.semibold))
+                    .font(.app(.callout).weight(.semibold))
             }
             .controlSize(.large)
             .disabled(cliInstalling)
@@ -516,16 +579,16 @@ private struct WelcomeFeatureCard: View {
         Button(action: onTap) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: feature.icon)
-                    .font(.system(size: 17))
+                    .font(.app(.title2))
                     .foregroundColor(isSelected ? .accentColor : .secondary)
                     .frame(width: 24, alignment: .center)
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(L10n.text(feature.title))
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.app(.headline, weight: .semibold))
                         .foregroundColor(.primary)
                     Text(L10n.text(feature.description))
-                        .font(.caption)
+                        .font(.app(.caption))
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -585,22 +648,22 @@ private struct WelcomeModelRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(L10n.text(entry.category))
-                        .font(.caption2.weight(.semibold))
+                        .font(.app(.caption2).weight(.semibold))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.secondary.opacity(0.15)))
                         .foregroundStyle(.secondary)
                     Text(pick.name)
-                        .font(.callout.weight(.medium))
+                        .font(.app(.callout).weight(.medium))
                     if isRecommended {
                         Image(systemName: "sparkles")
-                            .font(.caption2)
+                            .font(.app(.caption2))
                             .foregroundStyle(.tint)
                             .help("Recommended for your Mac")
                     }
                 }
                 Text(L10n.text(entry.strength))
-                    .font(.caption)
+                    .font(.app(.caption))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -619,7 +682,7 @@ private struct WelcomeModelRow: View {
             Button {
                 useAndChat()
             } label: {
-                Text("Use").font(.caption.weight(.semibold))
+                Text("Use").font(.app(.caption).weight(.semibold))
             }
             .controlSize(.small)
             .buttonStyle(.borderedProminent)
@@ -627,7 +690,7 @@ private struct WelcomeModelRow: View {
             VStack(spacing: 2) {
                 ProgressView(value: state.progress).frame(width: 58)
                 Text(state.percentFormatted)
-                    .font(.system(size: 9).monospacedDigit())
+                    .font(.app(.caption2).monospacedDigit())
                     .foregroundStyle(.secondary)
             }
         } else {
@@ -635,7 +698,7 @@ private struct WelcomeModelRow: View {
                 startDownload()
             } label: {
                 Text(L10n.text(downloads.hasPartialDownload(pick.repoId) ? "Resume" : "Get"))
-                    .font(.caption.weight(.semibold))
+                    .font(.app(.caption).weight(.semibold))
             }
             .controlSize(.small)
             .buttonStyle(.bordered)

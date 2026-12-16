@@ -14,10 +14,12 @@
 #
 # Usage: ./tests/test_oom_preflight.sh [model_dir] [port]
 #   Needs any loadable model dir for CPU-side setup (config.json + tokenizer).
+source "$(dirname "$0")/lib/server.sh"
+source "$(dirname "$0")/_lib_models.sh"
 
 set -u
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e2b-it-8bit}"
+MODEL="${1:-$(find_model mlx-community/gemma-4-e2b-it-8bit || echo "$HOME/.mlx-serve/models/mlx-community/gemma-4-e2b-it-8bit")}"
 PORT="${2:-11293}"
 BINARY="${BINARY:-./zig-out/bin/mlx-serve}"
 FAKE="/tmp/test_oom_preflight_model"
@@ -41,7 +43,7 @@ if [ ! -x "$BINARY" ]; then
     exit 0
 fi
 
-pkill -f "mlx-serve.*--port $PORT" 2>/dev/null || true
+srv_preclean "$PORT"
 sleep 1
 
 # Build the fake-OOM model: symlink the real (small) files so CPU-side setup

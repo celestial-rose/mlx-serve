@@ -24,6 +24,26 @@ final class ProvidersConfigTests: XCTestCase {
         XCTAssertTrue(back[0].enabled, "absent enabled reads as true")
     }
 
+    /// The app writes providers.json whole, so a key it does not model — one the
+    /// server gained, or a note the user left — must survive an edit-and-save.
+    func testKeysTheAppDoesNotModelSurviveASave() throws {
+        let tmp = NSTemporaryDirectory().appending("providers-extra-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(atPath: tmp) }
+        let source = #"""
+        [{"name":"local","url":"http://127.0.0.1:1234/v1","timeout_seconds":30,"notes":"hand-written"}]
+        """#
+        try source.data(using: .utf8)!.write(to: URL(fileURLWithPath: tmp))
+
+        let entries = ProvidersFile.load(path: tmp)
+        try ProvidersFile.save(entries, path: tmp)
+
+        let data = try Data(contentsOf: URL(fileURLWithPath: tmp))
+        let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: Any]])
+        XCTAssertEqual(raw.first?["name"] as? String, "local")
+        XCTAssertEqual(raw.first?["timeout_seconds"] as? Int, 30)
+        XCTAssertEqual(raw.first?["notes"] as? String, "hand-written")
+    }
+
     func testDecodeAcceptsTheWrapperFormAndToleratesMissingKeys() {
         let wrapped = Data("{\"providers\":[{\"name\":\"a\",\"url\":\"http://a/v1\"}]}".utf8)
         XCTAssertEqual(ProvidersFile.decode(wrapped).map(\.name), ["a"])
@@ -88,5 +108,41 @@ final class ProvidersConfigTests: XCTestCase {
                        ["https://openrouter.ai/api/v1/models"])
         XCTAssertEqual(ProviderEntry.modelsURLs(for: "http://box:1234").map(\.absoluteString),
                        ["http://box:1234/models", "http://box:1234/v1/models"])
+    }
+}
+
+final class SettingsFormStateProviderTests: XCTestCase {
+    /// Delete removes exactly the named row and its field text, whichever row it is.
+    func testRemovingAProviderKeepsTheOthersAndTheirText() {
+        let form = SettingsFormState()
+        let rows = ["a", "b", "c"].map { name -> ProviderEntry in
+            var e = ProviderEntry()
+            e.name = name
+            return e
+        }
+        form.providerEntries = rows
+        for row in rows { form.providerModelText[row.id] = row.name }
+
+        form.removeProvider(id: rows[2].id) // the last row: its index is gone after the removal
+        XCTAssertEqual(form.providerEntries.map(\.name), ["a", "b"])
+        form.removeProvider(id: rows[0].id)
+        XCTAssertEqual(form.providerEntries.map(\.name), ["b"])
+        XCTAssertEqual(form.providerModelText, [rows[1].id: "b"])
+    }
+
+    /// A provider that does not answer says why (#1088): "Unreachable" alone read like a bad key.
+    func testAnUnreachableProviderSaysWhy() {
+        func row(_ down: String?) -> ProviderStatus {
+            var extra = ""
+            if let down { extra = ",\"down\":\"\(down)\"" }
+            let json = "{\"providers\":[{\"name\":\"shim\",\"url\":\"http://127.0.0.1:8080/v1\",\"up\":false,\"probed\":true,\"models\":0\(extra)}]}"
+            return ProviderStatus.decodeList(Data(json.utf8))[0]
+        }
+        XCTAssertEqual(row("refused").line, "Unreachable — nothing is listening at 127.0.0.1:8080")
+        XCTAssertEqual(row("dns").line, "Unreachable — 127.0.0.1 does not resolve")
+        XCTAssertEqual(row("timeout").line, "Unreachable — no answer from 127.0.0.1:8080 in time")
+        XCTAssertEqual(row("tls").line, "Unreachable — the secure connection to 127.0.0.1:8080 failed")
+        XCTAssertEqual(row(nil).line, "Unreachable", "an older server sends no reason")
+        XCTAssertEqual(row("other").line, "Unreachable")
     }
 }

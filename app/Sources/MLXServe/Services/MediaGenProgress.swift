@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Live state of an in-chat media generation.
@@ -29,7 +30,7 @@ struct MediaGenProgress: Equatable {
     /// steps to count.
     var detailText: String {
         guard total > 0 else { return message }
-        return "\(message) — step \(step) of \(total)"
+        return L10n.format("%@ — step %lld of %lld", message, Int64(step), Int64(total))
     }
 
     /// `m:ss` since the generation started. Never negative: a startedAt in the
@@ -45,13 +46,13 @@ struct MediaGenProgress: Equatable {
 enum MediaGenError: LocalizedError {
     case emptyInput(String)
     case notDownloaded(String)
-    case server(String)
+    case server(String, code: String? = nil)
 
     var errorDescription: String? {
         switch self {
         case .emptyInput(let what):  return "\(what) is empty."
         case .notDownloaded(let n):  return "\(n) is not downloaded."
-        case .server(let m):         return m
+        case .server(let m, _):      return m
         }
     }
 }
@@ -76,13 +77,13 @@ enum MediaSSE {
         case "progress":
             return .progress(step: ev["step"] as? Int ?? 0,
                              total: ev["total"] as? Int ?? 0,
-                             stage: ev["stage"] as? String ?? "Generating")
+                             stage: ev["stage"] as? String ?? L10n.text("Generating"))
         case "complete":
             return .complete
         case "error":
             // A typed error with no message is still an error — never silently
             // ignored, or the stream just ends and the caller reports "no data".
-            return .failed(ev["message"] as? String ?? "Generation failed.")
+            return .failed(ev["message"] as? String ?? L10n.text("Generation failed."))
         default:
             return .ignored
         }
@@ -97,6 +98,11 @@ enum MediaSSE {
         return Data(base64Encoded: b64)
     }
 
+    static func previewImage(_ ev: [String: Any]) -> NSImage? {
+        guard let data = previewJPEG(ev) else { return nil }
+        return NSImage(data: data)
+    }
+
     /// Readable label for the stage names the engines emit. An unknown stage is
     /// passed through verbatim — inventing a translation would mislabel it.
     static func stageLabel(_ stage: String) -> String {
@@ -106,6 +112,9 @@ enum MediaSSE {
         case "frames":  return "Composing frames"
         case "diffuse": return "Composing"
         case "decode":  return "Rendering audio"
+        case "abc":      return "Writing the score"
+        case "semantic", "song": return "Composing"
+        case "nar":      return "Rendering"
         default:        return stage
         }
     }

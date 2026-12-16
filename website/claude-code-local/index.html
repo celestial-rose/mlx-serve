@@ -73,7 +73,7 @@
   <nav>
     <a href="../" class="nav-logo">
       <img src="../appiconb.png" alt="MLX-Serve" class="nav-logo-img">
-      <span>mlx-serve</span>
+      <span>MLX-Serve</span>
       <span class="nav-ver"></span>
     </a>
     <input type="checkbox" id="nav-toggle" class="nav-toggle-input">
@@ -151,6 +151,7 @@
         <div class="code-body">
 <pre><span class="comment"># 1. Install and serve a model (Ollama-style, resumable download)</span>
 <span class="cmd">brew tap</span> ddalcu/mlx-serve https://github.com/ddalcu/mlx-serve
+<span class="cmd">brew trust</span> ddalcu/mlx-serve
 <span class="cmd">brew install</span> mlx-serve
 <span class="cmd">mlx-serve run</span> <span class="string">qwen3.6:27b</span>   <span class="comment"># or gemma4 — any MLX or GGUF model</span>
 
@@ -281,7 +282,7 @@
       <div class="mini-card reveal">
         <span class="mini-k">96 GB+ Macs</span>
         <h4>DeepSeek V4 Flash</h4>
-        <p>The 284B flagship through the embedded <a class="prose-link" href="https://github.com/antirez/ds4" target="_blank" rel="noopener">antirez/ds4</a> engine. Agent mode and tools work on it too.</p>
+        <p>The 284B flagship on mlx-serve's own MLX engine. Agent mode and tools work on it too.</p>
       </div>
       <div class="mini-card reveal">
         <span class="mini-k">Anything else</span>

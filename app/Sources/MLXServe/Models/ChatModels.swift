@@ -24,12 +24,12 @@ struct ChatSession: Identifiable, Codable {
     var attachedFolderPath: String?
     /// Non-nil marks this session as the transient vehicle for an unattended task
     /// run (see TaskScheduler). Such sessions are filtered out of the chat sidebar
-    /// and never persisted to chat-history.json — their transcript lives under
+    /// and never persisted by `ChatStore` — their transcript lives under
     /// ~/.mlx-serve/tasks/<taskId>/<runId>/transcript.json instead.
     var taskRunId: UUID?
     /// True marks this as a transient vehicle for an external messaging bridge
     /// (e.g. the Telegram bot). Like task-run sessions these are kept out of the
-    /// chat sidebar and never persisted to chat-history.json — the conversation
+    /// chat sidebar and never persisted by `ChatStore` — the conversation
     /// lives on the messaging platform, not in the app's chat list.
     var isExternalBridge: Bool
     /// Per-session toolbar toggles. Persisted here (not as view `@State` or the
@@ -50,6 +50,9 @@ struct ChatSession: Identifiable, Codable {
     var agentId: UUID?
     /// Tools this chat has switched OFF in the Tools menu, by wire name.
     var disabledTools: [String]
+    /// Its sidebar group (nil = the root) and dragged position (`SidebarChatRows.Placement`).
+    var groupId: UUID?
+    var sidebarPosition: Int?
 
     init(title: String = "New Chat") {
         self.id = UUID()
@@ -67,6 +70,8 @@ struct ChatSession: Identifiable, Codable {
         self.useMCP = false
         self.agentId = nil
         self.disabledTools = []
+        self.groupId = nil
+        self.sidebarPosition = nil
     }
 
     /// Resolve stored names to tools, silently dropping any this build no longer
@@ -75,10 +80,11 @@ struct ChatSession: Identifiable, Codable {
         Set(names.compactMap(AgentToolKind.init(rawValue:)))
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case id, title, messages, createdAt, updatedAt, mode, workingDirectory, attachedFolderPath, taskRunId, isExternalBridge, enableThinking, useMCP, agentId
         case disabledTools
         case reasoningEffort
+        case groupId, sidebarPosition
     }
 
     init(from decoder: Decoder) throws {
@@ -111,6 +117,8 @@ struct ChatSession: Identifiable, Codable {
         // Absent (every session saved before the Tools menu) → nothing disabled,
         // i.e. exactly the behaviour that build had.
         disabledTools = try c.decodeIfPresent([String].self, forKey: .disabledTools) ?? []
+        groupId = try c.decodeIfPresent(UUID.self, forKey: .groupId)
+        sidebarPosition = try c.decodeIfPresent(Int.self, forKey: .sidebarPosition)
     }
 
     /// Shared default cwd for all chat sessions — a SETTING since 2026-07-20
@@ -178,8 +186,7 @@ struct ChatImage: Identifiable, Codable, Equatable {
     /// Optional so a history written before attachments moved to disk still
     /// DECODES: its `data` key is simply unknown here and `path` is absent, so
     /// the record survives and only its picture is gone. A required field would
-    /// throw instead, and `loadChatHistory`'s `?? []` turns one throw into an
-    /// EMPTY history — the whole file, not one image.
+    /// throw instead, and `ChatStore` would leave the whole message out.
     ///
     /// Also nil for bytes that were never meant to outlive the turn: a Telegram
     /// photo, whose session is never persisted at all, and a `browse`
@@ -293,18 +300,32 @@ struct ChatAudio: Identifiable, Codable, Equatable {
 struct ChatVideo: Identifiable, Codable, Equatable {
     let id: UUID
     let name: String // original filename, for the attachment chip
-    let frames: [Data] // JPEG bytes, one per sampled frame
+    /// The folder of frame JPEGs under `~/.mlx-serve/attachments/`, when there is one.
+    var path: String?
+    var frames: [Data] // JPEG bytes, one per sampled frame; empty when the folder is gone
 
-    init(name: String, frames: [Data]) {
+    enum CodingKeys: String, CodingKey { case id, name, path }
+
+    init(name: String, frames: [Data], path: String? = nil) {
         self.id = UUID()
         self.name = name
         self.frames = frames
+        self.path = path
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        path = try c.decodeIfPresent(String.self, forKey: .path)
+        frames = path.map { AttachmentStore.videoFrames(at: $0) } ?? []
     }
 
     var frameCount: Int { frames.count }
 }
 
 struct ChatMessage: Identifiable, Codable, Equatable {
+    var contextCheckpoint: ContextCheckpoint? = nil
     let id: UUID
     var role: Role
     var content: String
@@ -354,6 +375,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
     /// reader keep reading `content` and never learn this field exists.
     var revisions: [MessageRevision] = []
     var activeRevision: Int = 0
+    var isLegacyFailure: Bool { role == .assistant && content.contains("couldn't generate a response") }
 
     enum Role: String, Codable {
         case system, user, assistant
@@ -373,6 +395,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case id, role, content, reasoningContent, isStreaming, timestamp
+        case contextCheckpoint
         case agentPlan, toolResults, isAgentSummary
         case promptTokens, completionTokens, tokensPerSecond, thinkingSeconds
         case toolCallId, toolName, toolCalls, images, videos, audio, failedRetry, processHandles
@@ -383,6 +406,7 @@ struct ChatMessage: Identifiable, Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         role = try c.decode(Role.self, forKey: .role)
+        contextCheckpoint = try c.decodeIfPresent(ContextCheckpoint.self, forKey: .contextCheckpoint)
         content = try c.decode(String.self, forKey: .content)
         reasoningContent = try c.decodeIfPresent(String.self, forKey: .reasoningContent)
         isStreaming = try c.decode(Bool.self, forKey: .isStreaming)
@@ -427,11 +451,16 @@ struct ModelInfo {
     /// only by what the architecture supports. Stable across server restarts;
     /// use this for UI like the "Model max" pill in Settings.
     var modelMaxTokens: Int
+    /// The rope recipe the serving plugin advertises for this model (`meta.yarn`): the JSON document to merge as
+    /// the model's `config_overrides`, and the context it resolves to. Only a loaded model carries it, and only
+    /// the plugin knows which arch scales and how far — the app renders it and invents nothing.
+    var yarnOverrides: String? = nil
+    var yarnWindow: Int = 0
     /// `model_type` from config.json — "gemma4", "qwen3_5_moe", "llama", etc.
     /// Empty string when talking to a pre-drafter-UX server build.
     var architecture: String = ""
     /// Which backend serves this entry, as the server reports it
-    /// (`meta.engine`: "mlx" | "llama" | "ds4" | "gguf" — "gguf" is an
+    /// (`meta.engine`: "mlx" | "llama" | "gguf" — "gguf" is an
     /// unloaded GGUF stub whose engine is only decided at load). Empty on
     /// servers that pre-date the field → `engine` falls back to inferring
     /// from `architecture`.
@@ -458,6 +487,11 @@ struct ModelInfo {
     /// only BERT entries, loaded or stub). DocumentIndex uses this to pick a
     /// GPU embedder for folder indexing.
     var supportsEmbeddings: Bool = false
+    /// True when the model answers in speech itself (`output_modalities` holds `audio`: LFM3-Audio, Omni). Voice
+    /// mode then sends what the user said and plays what the model says, instead of dictation + a system voice.
+    var speaks: Bool = false
+    /// The voices a model that speaks answers in (`<language>-<female|male>`), as its row lists them.
+    var voices: [String] = []
     /// Raw `capabilities` array as the server sent it ("chat", "vision",
     /// "image", "video", "audio", "embeddings", …). `slotKind` classifies a
     /// registry entry into a tray slot from these.
@@ -468,12 +502,17 @@ struct ModelInfo {
     /// Absolute path passed to `--drafter` at startup. nil when the server
     /// has no drafter loaded.
     var drafterPath: String? = nil
+    /// The loaded drafter's kind, read from its `config.json` (nil: none, or not on this Mac).
+    var drafterStone: GemStone? = nil
     /// True when the model dir shipped an `mtp/weights.safetensors` sidecar and
     /// the server loaded the native multi-token-prediction head. Drives the
     /// "+MTP" speedup badge under the model name in the tray.
     var mtpLoaded: Bool = false
+    var qwen4Prefill: Qwen4Prefill?
     /// `meta.mtp_available`: the checkpoint ships an MTP head. nil on older servers.
     var mtpAvailable: Bool? = nil
+    /// `meta.spec_exact`: drafted output is byte-identical to serial decoding. nil on older servers.
+    var specExact: Bool? = nil
     /// `meta.kv_quant`: "off" | "4" | "8" | … — the width THIS model stores at. Empty on older servers.
     var kvQuant: String = ""
     /// Plan 05 Phase G — multi-model fields. All optional so older
@@ -505,16 +544,25 @@ struct ModelInfo {
     /// `<model>@<peer>` and requests are proxied to that host). nil = local.
     var lanPeer: String? = nil
     /// Set when this entry is a configured upstream provider (`provider`
-    /// badge, `src/providers.zig`). Routing is identical to a LAN peer — the
+    /// badge, `src/host/api/providers.zig`). Routing is identical to a LAN peer — the
     /// id is `<model>@<name>` and the server proxies — so `lanPeer` is set
     /// too; this field only decides the picker heading and the label.
     var provider: String? = nil
+    /// `agent_budget`: what an agent CLI declares for this model, as the server
+    /// computes it (`src/host/launch/budget.zig`). nil on a non-chat row or an older server.
+    var agentBudget: AgentBudget.Budget? = nil
+    /// `modality`: a media row's create pane ("image", "speech", "music", "sound",
+    /// "video", "3d", "decisions", "diarization"); nil for a language model.
+    var modality: String? = nil
+    /// `engines`: what can serve this pack ("mlx", "ane", "llama") — the
+    /// Model Settings engine picker's choices. Empty on older servers.
+    var engines: [String] = []
 
     /// Whether this LAN-mirrored entry serves `capability` — the tray
     /// empty-state and the "On Your Network" pickers count through this, not
     /// raw `capabilities`. Empty capabilities on a LAN entry means a peer
     /// running pre-26.7.11: those servers rendered a loaded GGUF (embedded
-    /// ds4/llama engine, no chat_template in the header) with
+    /// engine, no chat_template in the header) with
     /// capabilities:[], so the tray said "No models yet" while the user was
     /// chatting on the peer's model. Media entries always advertise their
     /// modality, so empty counts as chat and nothing else.
@@ -522,7 +570,7 @@ struct ModelInfo {
         guard lanPeer != nil else { return false }
         // "audio" is the MODALITY, and the server advertises a music backend
         // ADDITIVELY as ["audio","music"] on both the ready and stub paths
-        // (src/server.zig) — so a peer running ACE-Step or MiniMax Music 3
+        // (src/host/http/server.zig) — so a peer running ACE-Step or MiniMax Music 3
         // matched the Voice pane's "audio" ask and offered itself as a TTS
         // voice. Speech is audio-and-not-music; the Music pane's own "music"
         // ask was already exact, because no TTS backend advertises it.
@@ -544,33 +592,48 @@ struct ModelInfo {
     /// so toggles that don't apply (e.g. MLX `--kv-quant` on a GGUF target)
     /// are hidden instead of silently no-op'ing. The server's own
     /// `meta.engine` report wins; the `architecture` inference is the legacy
-    /// fallback for servers that pre-date the field, where it stays correct
-    /// (those builds serve deepseek_v4 ONLY via the embedded ds4 engine —
-    /// the NATIVE deepseek_v4 arch ships with the same release that added
-    /// `meta.engine`, and the two report the SAME architecture string).
+    /// fallback for servers that pre-date the field.
     var engine: ServerEngine {
         switch engineName {
         case "mlx": return .mlx
-        case "ds4": return .dsv4
+        case "mlx-gguf": return .mlxGguf
         case "llama", "gguf": return .llama
         default: break // pre-field server or unknown future value → infer
         }
         switch architecture {
         case "gguf": return .llama
-        case "deepseek_v4": return .dsv4
         default: return .mlx
         }
     }
 
     /// Short "speedup active" badge for the tray under the model name, or nil
-    /// when no speculative-decoding head is loaded. MTP takes priority over the
-    /// drafter (mirrors server dispatch: MTP > drafter > PLD), so at most one
-    /// shows. PLD is intentionally NOT badged — it's content-adaptive (gated off
-    /// on novel prompts) rather than a loaded asset.
+    /// when no speculative-decoding head is loaded. Mirrors server dispatch:
+    /// DFlash-family drafter > MTP > Gemma assistant, so at most one shows.
+    /// PLD is not badged: it is content-adaptive, not a loaded asset.
     var specDecodeBadge: String? {
+        if let stone = drafterStone, stone != .ruby { return stone.badge }
         if mtpLoaded { return "+MTP" }
         if drafterLoaded { return "+Drafter" }
         return nil
+    }
+
+    /// The engine serving it, for the tray's badge.
+    var engineBadge: String {
+        switch engineName {
+        case "ane": return "ANE"
+        case "plugin": return "Plugin"
+        default: break
+        }
+        switch engine {
+        case .mlx: return "MLX"
+        case .llama: return "GGUF"
+        case .mlxGguf: return "MLX GGUF"
+        }
+    }
+
+    /// "KV4" / "KV8" while this model stores a quantized KV cache.
+    var kvBadge: String? {
+        kvQuant == "4" || kvQuant == "8" ? "KV\(kvQuant)" : nil
     }
 
     /// Whether this entry can answer a chat request at all. A generator
@@ -623,7 +686,7 @@ enum ModelSlotKind {
 
 /// Which embedded engine is serving the active model. The mlx-serve binary
 /// picks this at load time based on the model file/dir layout (`.gguf` →
-/// llama.cpp or ds4; `.safetensors` dir → MLX), so the Swift app reads
+/// llama.cpp; `.safetensors` dir → MLX), so the Swift app reads
 /// `ModelInfo.engine` to decide which knobs are relevant. The Settings UI
 /// uses this to show MLX-only sections (PLD/drafter/KV-quant) only when
 /// they actually do something, and to surface a GGUF-specific section
@@ -631,19 +694,14 @@ enum ModelSlotKind {
 enum ServerEngine: String, CaseIterable {
     /// MLX safetensors path (default).
     case mlx
-    /// Embedded llama.cpp engine (any `.gguf` except DSV4-Flash).
+    /// Embedded llama.cpp engine (any `.gguf`).
     case llama
-    /// Embedded ds4 engine (DeepSeek-V4-Flash GGUF).
-    case dsv4
+    /// A `.gguf` served on the MLX path by lib/mlx-serve-gguf (`--mlx-gguf`).
+    case mlxGguf
 
-    /// Short human label for the running-model badge / section headings.
-    var label: String {
-        switch self {
-        case .mlx:   return "MLX"
-        case .llama: return "llama.cpp (GGUF)"
-        case .dsv4:  return "ds4 (DSV4-Flash)"
-        }
-    }
+    /// The MLX forward, whatever the weights' container: MLX-only knobs
+    /// (spec decode, kv-quant, prefix cache) apply here.
+    var isMlxPath: Bool { self == .mlx || self == .mlxGguf }
 }
 
 /// The `/props` "batching" object: does the loaded model share one decode
@@ -711,13 +769,9 @@ struct SpecCostInfo: Equatable {
 struct MemoryInfo {
     var activeBytes: Int64
     var peakBytes: Int64
-    /// RAM available for a new allocation, computed server-side with the SAME
-    /// formula as the model-load pre-flight (`status.getAvailableMemBytes` =
-    /// total − wired − compressor). This is reclaimable-available, not unused:
-    /// it counts file cache and pageable memory that macOS evicts under
-    /// allocation pressure, so it's typically much larger than "free". 0 when the
-    /// server build predates the field — the tray hides the line then. Distinct
-    /// axis from `activeBytes` (the MLX GPU-allocator footprint).
+    /// RAM available for a new allocation — the server's pre-flight number
+    /// (`status.getAvailableMemBytes`): reclaimable, not "free". 0 on older
+    /// server builds (tray hides the line); distinct axis from `activeBytes`.
     var availableBytes: Int64
     var maxSafeContext: Int
     /// MLX's reclaimable buffer pool — memory the server process HOLDS but is
@@ -727,6 +781,29 @@ struct MemoryInfo {
     /// 81.4 GB in Activity Monitor, with the other 61 GB parked here. 0 when the
     /// server build predates the field — the suffix is hidden then.
     var cacheBytes: Int64 = 0
+    /// The weights of every loaded model (the server's residency bill, the
+    /// on-disk size) and the KV cache (prefix cache + live requests). 0 on a
+    /// server that predates them.
+    var weightsBytes: Int64 = 0
+    var kvCacheBytes: Int64 = 0
+    /// The GPU working-set cap, read app-side (`SystemMetrics.gpuMemoryLimitBytes`)
+    /// on the same poll; nil = unknown.
+    var gpuLimitBytes: Int64? = nil
+
+    struct GpuBreakdown: Equatable {
+        let model: Int64, kvCache: Int64, working: Int64
+    }
+
+    /// `activeBytes` split into weights, the KV cache and the rest (activations).
+    /// The KV is measured and comes off first; the weights figure is an estimate
+    /// that can read above MLX's own counter, so it takes only what is left.
+    var gpuBreakdown: GpuBreakdown? {
+        guard weightsBytes > 0 else { return nil }
+        let active = max(0, activeBytes)
+        let kv = min(max(0, kvCacheBytes), active)
+        let model = min(weightsBytes, active - kv)
+        return GpuBreakdown(model: model, kvCache: kv, working: active - kv - model)
+    }
 
     var activeFormatted: String { Self.format(activeBytes) }
     var peakFormatted: String { Self.format(peakBytes) }
@@ -769,7 +846,9 @@ struct MemoryInfo {
             peakBytes: mem["peak_bytes"] as? Int64 ?? 0,
             availableBytes: mem["available_bytes"] as? Int64 ?? 0,
             maxSafeContext: mem["max_safe_context"] as? Int ?? 0,
-            cacheBytes: mem["cache_bytes"] as? Int64 ?? 0
+            cacheBytes: mem["cache_bytes"] as? Int64 ?? 0,
+            weightsBytes: mem["weights_bytes"] as? Int64 ?? 0,
+            kvCacheBytes: mem["kv_cache_bytes"] as? Int64 ?? 0
         )
     }
 
@@ -874,20 +953,16 @@ enum ModelKind: String, Codable, Hashable {
 
 /// Which embedded engine serves a model. Mirrors the server's auto-routing:
 /// safetensors dirs run on the native MLX path; `.gguf` files route to the
-/// embedded llama.cpp engine, except DeepSeek-V4-Flash which routes to ds4
-/// (`model_discovery.isDs4GgufBasename`, surfaced client-side as
-/// `DownloadManager.ggufModelType` → `deepseek_v4`).
+/// embedded llama.cpp engine.
 enum ModelEngine: String, Hashable {
     case mlx
     case llamaCpp
-    case ds4
 
     /// Compact tag for picker-row disambiguation.
     var shortLabel: String {
         switch self {
         case .mlx: "MLX-Serve"
         case .llamaCpp: "GGUF"
-        case .ds4: "DS4"
         }
     }
 
@@ -898,7 +973,6 @@ enum ModelEngine: String, Hashable {
         switch self {
         case .mlx: "MLX"
         case .llamaCpp: "GGUF"
-        case .ds4: "GGUF·DS4"
         }
     }
 
@@ -907,7 +981,6 @@ enum ModelEngine: String, Hashable {
         switch self {
         case .mlx: "MLX-Serve"
         case .llamaCpp: "GGUF · llama.cpp"
-        case .ds4: "GGUF · DS4"
         }
     }
 }
@@ -981,6 +1054,7 @@ struct LocalModel: Identifiable, Hashable {
     var numExperts: Int? = nil
     /// Active MoE experts per token (`num_experts_per_tok`).
     var activeExperts: Int? = nil
+    var supportsQwen4Prefill = false
     /// The dir ships an MTP head (`DownloadManager.dirHasMtpHead`).
     var hasMtpHead: Bool = false
     /// The `.gguf` basename this model IS, when it's one quant of a GGUF repo.
@@ -993,13 +1067,30 @@ struct LocalModel: Identifiable, Hashable {
     /// tell two builds of one scheme apart. nil ⇒ derive it from the filename.
     var quantLabel: String? = nil
 
+    /// The files' size on disk, which `sizeFormatted` prints.
+    var sizeBytes: Int64 = 0
+
     /// Non-nil when this directory cannot serve as a model. See `ModelDefect`.
     /// A defective row is listed so you can see and remove it, and is excluded
     /// from every picker.
     var defect: ModelDefect? = nil
+    /// The destination of a live transfer: listed, never picked.
+    var isDownloading: Bool = false
+    /// Its config declares a marker-claimed media type (`mediaTypeMarkers`) without the markers.
+    var lacksMediaMarkers: Bool = false
+    /// What the running server serves this pack as (its row's `modality`; nil for a language model). An outside
+    /// plugin's decision pack names only the trunk it rides in config.json, so the scan alone reads it as chat.
+    var servedModality: String? = nil
+
+    /// A typed-decision pack: a built-in family by its type, or one the server serves as `decisions`.
+    var isDecisionPack: Bool { isDecisionModelType(modelType) || servedModality == "decisions" }
+
+    /// The type the media tables classify: empty for a pack that lacks its type's markers.
+    var mediaModelType: String { lacksMediaMarkers ? "" : modelType }
 
     var isSupportedArchitecture: Bool {
-        supportedModelTypes.contains(modelType) || isMediaModelType(modelType)
+        supportedModelTypes.contains(modelType) || isMediaModelType(mediaModelType)
+            || OutsidePlugins.served.chat.contains(modelType) || OutsidePlugins.served.media.contains(modelType)
     }
 
     /// True only for models physically in `~/.mlx-serve/models` (source
@@ -1036,14 +1127,27 @@ struct LocalModel: Identifiable, Hashable {
     /// a base checkpoint whose architecture serves chat completions. Excludes
     /// drafters, media models (LTX "AudioVideo", FLUX/Krea, Qwen3-TTS,
     /// Hunyuan3D, AceStep), image classifiers ("vit"), and
-    /// embeddings-only "bert" encoders — those live under ~/.mlx-serve/models
+    /// embeddings-only "bert" and "embedding_gemma2" encoders — those live under ~/.mlx-serve/models
     /// as gen-pane / doc-RAG dependencies and load by path, never as the
     /// tray's primary model. The Model Browser's Downloaded tab still lists
     /// them (size + delete) and, since they ARE supported architectures,
     /// no longer flags them "Unsupported".
+    /// True when the folder is complete on disk and not currently downloading.
+    var isUsable: Bool { defect == nil && !isDownloading }
+
     var isChatPickable: Bool {
-        guard defect == nil else { return false }
-        return kind == .base && isSupportedArchitecture && modelType != "bert" && !isMediaModelType(modelType)
+        guard isUsable else { return false }
+        return kind == .base && isSupportedArchitecture && modelType != "bert" && modelType != "embedding_gemma2" && modelType != "qwen3_asr" && modelType != "qwen3_forced_aligner" && !isMediaModelType(modelType)
+            && !OutsidePlugins.served.media.contains(modelType) && servedModality == nil
+    }
+
+    /// `models` with what the server serves each one as, from its rows.
+    static func withServedModalities(_ models: [LocalModel], rows: [ModelInfo]) -> [LocalModel] {
+        models.map { m in
+            var m = m
+            m.servedModality = ModelSettingsApply.row(for: m.path, in: rows)?.modality
+            return m
+        }
     }
 
     /// Likely tool/function-calling support (name heuristic, shared with the
@@ -1104,8 +1208,7 @@ struct LocalModel: Identifiable, Hashable {
     /// Defaults to `.mlx` (MLX-Serve) whenever the engine can't be
     /// positively determined — only a `.gguf` path routes elsewhere.
     var engine: ModelEngine {
-        guard path.lowercased().hasSuffix(".gguf") else { return .mlx }
-        return modelType == "deepseek_v4" ? .ds4 : .llamaCpp
+        path.lowercased().hasSuffix(".gguf") ? .llamaCpp : .mlx
     }
 
     /// What every picker and list row shows. For a GGUF quant that's the repo
@@ -1155,6 +1258,16 @@ enum GemmaVariant: String, CaseIterable, Hashable {
         "mlx-community/gemma-4-\(rawValue)-it-assistant-bf16"
     }
 
+    /// Safetensors size of the drafter repo (HF listing, 2026-09).
+    var drafterSizeGB: Double {
+        switch self {
+        case .E2B, .E4B: 0.16
+        case .gemma12B: 0.85
+        case .moe26B: 0.84
+        case .gemma31B: 0.94
+        }
+    }
+
     /// Last path component of the drafter repo — also the on-disk dir name
     /// the discoverer matches against.
     var drafterDirName: String {
@@ -1177,18 +1290,15 @@ struct GemmaModelOption: Identifiable {
     let sizeEstimate: String
     /// Optional explicit GGUF filename within `repoId`. When non-nil the
     /// downloader resolves a single `.gguf` artifact and the server loads it
-    /// through the embedded ds4 engine instead of the MLX/safetensors path.
+    /// through the embedded llama.cpp engine instead of the MLX/safetensors path.
     let ggufFilename: String?
-    /// Minimum host RAM (bytes) before this entry is surfaced in the UI. 0 = no gate.
-    let minHostRamBytes: UInt64
 
-    init(id: String, displayName: String, repoId: String, sizeEstimate: String, ggufFilename: String? = nil, minHostRamBytes: UInt64 = 0) {
+    init(id: String, displayName: String, repoId: String, sizeEstimate: String, ggufFilename: String? = nil) {
         self.id = id
         self.displayName = displayName
         self.repoId = repoId
         self.sizeEstimate = sizeEstimate
         self.ggufFilename = ggufFilename
-        self.minHostRamBytes = minHostRamBytes
     }
 }
 
@@ -1217,37 +1327,13 @@ let gemmaModelOptions: [GemmaModelOption] = [
     // speculative decode (26 -> 75 tok/s on code, M4 Max). Supersedes the
     // Qwen 3.6 27B MTP entry: same geometry, newer weights, images too.
     GemmaModelOption(id: "qwen38-27b-4bit", displayName: "Qwen 3.8 27B (4-bit, MTP)", repoId: "ddalcu/Qwen3.8-27B-MLX-Serve-4bit", sizeEstimate: "~18.2 GB, needs 24 GB+ RAM"),
-    // DeepSeek-V4-Flash on the NATIVE deepseek_v4 MLX arch — 128 GB Macs only.
-    GemmaModelOption(
-        id: "dsv4-flash-mlx",
-        displayName: "DeepSeek-V4-Flash (iQ-MLX 3.3 bpw)",
-        repoId: "ddalcu/DeepSeek-V4-Flash-0731-iQ-MLX-3.3bpw",
-        sizeEstimate: "~130 GB, needs 128 GB RAM",
-        minHostRamBytes: 128 * (UInt64(1) << 30)
-    ),
-    // Tencent Hunyuan 3 (hy_v3): 295B-A21B MoE, 256K context, Apache 2.0.
-    GemmaModelOption(
-        id: "hy3-oq2e",
-        displayName: "Hunyuan 3 295B-A21B (2-bit)",
-        repoId: "mlx-community/Hy3-oQ2e",
-        sizeEstimate: "~84 GB, needs 128 GB RAM",
-        minHostRamBytes: 128 * (UInt64(1) << 30)
-    ),
 ]
 
 /// Subset of `gemmaModelOptions` surfaced in the menu-bar Download Models
 /// popover. 4-bit quants are the default tray choice — they fit the widest
 /// range of Macs (the 4-bit 31B is ~18 GB vs 33 GB at 8-bit) so most users
 /// can install something useful without bouncing into the full Model Browser.
-/// DSV4 has only the one GGUF, so it rides along unconditionally.
 /// Excludes Gemma 3/4 12B and E2B since they're available in the model browser.
 let gemmaModelOptionsTrayMenu = gemmaModelOptions.filter {
-    !$0.id.contains("12b") && !$0.id.contains("e2b") && ($0.id.contains("4bit") || $0.id.contains("dsv4"))
-}
-
-/// Subset of `gemmaModelOptions` visible on the current host. Hides entries
-/// whose `minHostRamBytes` exceeds the system RAM.
-var availableGemmaModelOptions: [GemmaModelOption] {
-    let ram = ProcessInfo.processInfo.physicalMemory
-    return gemmaModelOptions.filter { $0.minHostRamBytes <= ram }
+    !$0.id.contains("12b") && !$0.id.contains("e2b") && $0.id.contains("4bit")
 }

@@ -7,7 +7,7 @@ import Foundation
 /// reads. This lets each download pull EXACTLY what's needed — no more.
 struct FileSelection: Equatable {
     /// Descend into subdirectories (FLUX/TTS). When false, only top-level files
-    /// + the `mtp/` sidecar are kept (the chat-model default).
+    /// + the `mtp/` and `drafter/` sidecars are kept (the chat-model default).
     var recursive: Bool = false
     /// Skip any file whose path contains one of these (belt-and-suspenders for
     /// junk a recursive scan would otherwise grab).
@@ -22,9 +22,19 @@ struct FileSelection: Equatable {
     /// per quant subfolder (see `MlxVariant`); each is fetched into its own
     /// model dir, so the prefix must come off on the way to disk.
     var subfolder: String? = nil
+    /// When set, pull ONLY this subfolder's files and KEEP the prefix: a pack's
+    /// `drafter/` lands at `<model_dir>/drafter/`, where the server finds it.
+    var packFolder: String? = nil
 
-    /// Chat-model default: top-level files + `mtp/`, all needed extensions.
+    /// Chat-model default: the whole pack, as `mlx-serve pull` fetches it —
+    /// top-level files + `mtp/` + `drafter/`, all needed extensions.
     static let chatDefault = FileSelection()
+    /// The pack without its `drafter/` (a drafter socket switched off).
+    static let chatWithoutDrafter = FileSelection(excludeSubstrings: [DrafterGems.packFolder + "/"])
+
+    static func packFolder(_ folder: String) -> FileSelection {
+        FileSelection(packFolder: folder)
+    }
 
     /// One quant subfolder of a multi-variant MLX repo.
     static func mlxVariant(_ folder: String) -> FileSelection {
@@ -146,6 +156,25 @@ extension MediaBundle {
         )
     }
 
+    /// Ming-3.0-tts: one `model.safetensors`, bf16 or quantized. `dense` is a generic
+    /// `model_type`, so the markers also ask for what this model alone ships:
+    /// `campplus.safetensors`, the speaker encoder cloning needs. The inclusionAI repo
+    /// has only `campplus.onnx`, which a download does not fetch, so it fails too.
+    static func ming(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "ming:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true),
+                    readyMarkers: ["config.json", "model.safetensors", "tokenizer.json", "campplus.safetensors"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     /// Kokoro: top-level weights + the `g2p/` dictionary subdir, so the download
     /// must be RECURSIVE.
     ///
@@ -171,20 +200,16 @@ extension MediaBundle {
         )
     }
 
-    /// Laya typed decisions (`POST /v1/decisions`): one small repo, no root
-    /// config.json. Markers are the two configs discovery keys on plus the
-    /// weights and the tokenizer the encoder cannot run without.
-    static func laya(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+    static func clef(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
         MediaBundle(
-            id: "laya:\(repo)",
+            id: "clef:\(repo)",
             displayName: displayName,
-            components: [
-                MediaComponent(
-                    repo: repo,
-                    selection: FileSelection(recursive: true),
-                    readyMarkers: ["rl_agent_config.json", "encoder/config.json", "model.safetensors", "tokenizer/tokenizer.json"]
-                ),
-            ],
+            components: [MediaComponent(
+                repo: repo,
+                selection: FileSelection(recursive: true),
+                readyMarkers: ["joint_head_config.json", "joint_head.safetensors", "config.json",
+                               "model.safetensors.index.json", "tokenizer.json"]
+            )],
             sizeEstimateGB: sizeGB
         )
     }
@@ -324,7 +349,8 @@ extension MediaBundle {
     /// gated base repo); ready when the transformer file + three subdirs + config
     /// are present. Unlike FLUX the transformer is a top-level FILE, not a
     /// `transformer/` subdir — hence its own readyMarkers.
-    static func krea(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+    static func krea(repo: String, displayName: String, sizeGB: Double,
+                     transformer: String = "transformer_mixed_4_8.safetensors") -> MediaBundle {
         MediaBundle(
             id: "krea:\(repo)",
             displayName: displayName,
@@ -332,7 +358,7 @@ extension MediaBundle {
                 MediaComponent(
                     repo: repo,
                     selection: FileSelection(recursive: true),
-                    readyMarkers: ["config.json", "transformer_mixed_4_8.safetensors", "vae", "text_encoder", "tokenizer"]
+                    readyMarkers: ["config.json", transformer, "vae", "text_encoder", "tokenizer"]
                 ),
             ],
             sizeEstimateGB: sizeGB
@@ -372,6 +398,66 @@ extension MediaBundle {
                         "paint/vae.safetensors",
                         "unirig/config.json", "unirig/skeleton.safetensors",
                     ]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// The 1024 cascade's flows and both decoders, the same files in TRELLIS.2 and Pixal3D packs. The 512 texture
+    /// flow (TRELLIS.2) and the `_mv` flows (Pixal3D's multi-view) are not fetched: a pack without them serves
+    /// 1024 and 1536 from one photo.
+    private static let trellisCascade = [
+        "ss_flow_img_dit_1_3B_64_bf16", "slat_flow_img2shape_dit_1_3B_512_bf16",
+        "slat_flow_img2shape_dit_1_3B_1024_bf16", "slat_flow_imgshape2tex_dit_1_3B_1024_bf16",
+        "shape_dec_next_dc_f16c32_fp16", "tex_dec_next_dc_f16c32_fp16",
+    ].map { "ckpts/\($0).safetensors" }
+
+    /// TRELLIS.2-4B: `pipeline.json` plus the cascade, the sparse-structure decoder from the older TRELLIS repo and
+    /// the DINOv3 encoder, all under the paths the server reads them from.
+    static func trellis2(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        cascade3D(kind: "trellis2", repo: repo, displayName: displayName, sizeGB: sizeGB, files: trellisCascade + [
+            "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors", "dinov3/model.safetensors",
+        ])
+    }
+
+    /// Pixal3D: the same cascade with its sparse-structure decoder in `ckpts/` and NAF's upsampler beside DINOv3.
+    static func pixal3d(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        cascade3D(kind: "pixal3d", repo: repo, displayName: displayName, sizeGB: sizeGB, files: trellisCascade + [
+            "ckpts/ss_dec_conv3d_16l8_fp16.safetensors", "dinov3/model.safetensors", "naf/model.safetensors",
+        ])
+    }
+
+    /// Idol: the three transformers, BiRefNet, and the two image encoders (DINOv3 and the FLUX.2 VAE) it reads, all
+    /// under the paths the server loads them from (`tests/convert_idol_weights.py` writes this layout).
+    static func idol(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        let files = [
+            "denoiser.safetensors", "decoder.safetensors", "decoder_gs.safetensors", "birefnet.safetensors",
+            "dinov3/model.safetensors", "vae/model.safetensors",
+        ]
+        return MediaBundle(
+            id: "idol:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: Set(files.map { ($0 as NSString).lastPathComponent })),
+                    readyMarkers: ["config.json", "dinov3/config.json"] + files
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    private static func cascade3D(kind: String, repo: String, displayName: String, sizeGB: Double, files: [String]) -> MediaBundle {
+        MediaBundle(
+            id: "\(kind):\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: Set(files.map { ($0 as NSString).lastPathComponent })),
+                    readyMarkers: ["pipeline.json"] + files
                 ),
             ],
             sizeEstimateGB: sizeGB
@@ -436,6 +522,97 @@ extension MediaBundle {
         )
     }
 
+    /// YuE2: a flat converted dir — the 3B trunk and the Oobleck VAE decoder
+    /// folded in beside it (`model.safetensors` + `vae.safetensors`), their
+    /// configs and the tiktoken ranks. `vae.safetensors` is the completeness
+    /// marker the server checks too: the upstream repo ships no decoder.
+    static func yue2(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "yue2:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: [
+                        "model.safetensors", "vae.safetensors",
+                    ]),
+                    readyMarkers: [
+                        "config.json", "model.safetensors", "vae.safetensors",
+                        "vae_config.json", "qwen.tiktoken",
+                    ]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// HeartMuLa: a flat converted dir — the LM (`model.safetensors`) and the
+    /// HeartCodec decoder (`codec.safetensors`, the completeness marker the
+    /// converter writes last) beside config.json and the Llama-3 tokenizer.
+    static func heartmula(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "heartmula:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: [
+                        "model.safetensors", "codec.safetensors",
+                    ]),
+                    readyMarkers: ["config.json", "model.safetensors", "codec.safetensors", "tokenizer.json"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// ACE-Music-V1-Flash, ACE Music's repo as published: `lm/` (bf16, quantized
+    /// at load), `dit/`, `decoder/`, the `drafter/` the LM drafts music with, and
+    /// the root config.json the server claims it by. The repo's other LM exports
+    /// and the card's pictures stay behind. `dit/weights.safetensors` is the
+    /// server's completion marker, so a pack without the drafter still loads.
+    static func acemusic(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "acemusic:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, excludeSubstrings: [
+                        "lm-fp8/", "lm-int4/", "lm-int8/", "lm-mxfp8/", "assets/",
+                    ]),
+                    readyMarkers: [
+                        "config.json", "lm/model.safetensors", "lm/loop/weights.safetensors",
+                        "lm/tokenizer.json", "dit/weights.safetensors", "dit/tokenizer/tokenizer.json",
+                        "decoder/weights.safetensors",
+                    ]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// Stable Audio 3, Stability's own repo as published: `model_config.json`
+    /// (no `config.json`), `model.safetensors`, and T5Gemma in a subdir that
+    /// is also the server's completion marker. The thumbnail stays behind.
+    static func sound(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "sound:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, excludeSubstrings: [".png"]),
+                    readyMarkers: [
+                        "model_config.json", "model.safetensors",
+                        "t5gemma-b-b-ul2/model.safetensors", "t5gemma-b-b-ul2/tokenizer.json",
+                    ]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     /// Mage-Flow (diffusers layout): one repo with weight subdirs
     /// (`transformer/`, `vae/`, `text_encoder/`, `scheduler/`) and NO root
     /// config.json — detection keys on `model_index.json`. Recursive download
@@ -456,8 +633,9 @@ extension MediaBundle {
         )
     }
 
-    /// Qwen-Image-2.1 (mlx-serve pack): the diffusers layout plus the root
-    /// `config.json` our converter writes LAST, which is what names the backend.
+    /// Qwen-Image-2.1: the diffusers layout. Our packs add a root `config.json`;
+    /// the official and mlx-community trees have only `model_index.json`, which
+    /// every pack carries and the server classifies them by.
     static func qwenImage(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
         MediaBundle(
             id: "qwenimage:\(repo)",
@@ -466,7 +644,61 @@ extension MediaBundle {
                 MediaComponent(
                     repo: repo,
                     selection: FileSelection(recursive: true),
-                    readyMarkers: ["config.json", "transformer", "vae", "text_encoder", "processor"]
+                    readyMarkers: ["model_index.json", "transformer", "vae", "text_encoder", "processor"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// MOSS-Image: the release's diffusers tree as published (model_index.json
+    /// names the pipeline; the tokenizer has its own subdir).
+    static func mossImage(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "mossimage:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, excludeSubstrings: ["assets/"]),
+                    readyMarkers: ["model_index.json", "transformer", "vae", "text_encoder", "tokenizer", "scheduler"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// Ming-Image: the release's component tree (`assets/` stays on the hub).
+    static func mingImage(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "mingimage:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, excludeSubstrings: ["assets/"]),
+                    readyMarkers: ["config.json", "mllm", "connector", "mlp", "transformer", "vae", "scheduler"]
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
+    /// A MiniMax-H3-Image pack: the three weight files at the root beside config + tokenizer (`assets/` stays on the hub).
+    static func minimaxH3Image(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        MediaBundle(
+            id: "minimax-h3-image:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(keepSafetensors: [
+                        "transformer.safetensors", "text_encoder.safetensors", "image_vae.safetensors",
+                    ]),
+                    readyMarkers: [
+                        "config.json", "transformer.safetensors", "text_encoder.safetensors",
+                        "image_vae.safetensors", "tokenizer.json",
+                    ]
                 ),
             ],
             sizeEstimateGB: sizeGB
@@ -496,10 +728,19 @@ extension ImageModelPreset {
         switch variant {
         case .krea2Turbo:
             return .krea(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
+        case .krea2Raw:
+            // A Raw pack is Krea's bf16 DiT beside a Turbo pack's encoder, VAE and tokenizer.
+            return .krea(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB), transformer: "transformer_bf16.safetensors")
         case .mageFlowTurbo, .mageFlowEditTurbo:
             return .mageFlow(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
-        case .qwenImage21:
+        case .qwenImage21, .qwenImage21Turbo:
             return .qwenImage(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
+        case .mossImage:
+            return .mossImage(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
+        case .minimaxH3Image:
+            return .minimaxH3Image(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
+        case .mingImage:
+            return .mingImage(repo: repo, displayName: name, sizeGB: Double(approxDownloadGB))
         case .flux2Klein9B, .flux2Klein9BBase:
             // The MLX conversions of klein 9B — distilled and base alike —
             // ship no root config.json.
@@ -511,11 +752,12 @@ extension ImageModelPreset {
 }
 
 extension AudioModelPreset {
-    /// The `.audio` slot hosts TWO architectures with different repo shapes, so
-    /// this dispatches instead of assuming Qwen3-TTS. `supportsCloning` is the
-    /// discriminator the preset already declares.
+    /// The `.audio` slot hosts THREE architectures with different repo shapes, so
+    /// this dispatches instead of assuming Qwen3-TTS. `isMing` and `supportsCloning`
+    /// are the discriminators the preset declares.
     var bundle: MediaBundle {
-        supportsCloning
+        if isMing { return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB) }
+        return supportsCloning
             ? .tts(repo: repo, displayName: name, sizeGB: approxDownloadGB)
             : .kokoro(repo: repo, displayName: name, sizeGB: approxDownloadGB)
     }
@@ -537,7 +779,12 @@ extension VideoModelPreset {
 
 extension Model3DModelPreset {
     var bundle: MediaBundle {
-        .model3d(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        switch family {
+        case .hunyuan3d: return .model3d(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .trellis2: return .trellis2(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .pixal3d: return .pixal3d(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .idol: return .idol(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        }
     }
 }
 
@@ -546,21 +793,21 @@ extension MusicModelPreset {
         switch family {
         case .acestep: return .music(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .minimaxMusic3: return .music3(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .yue2: return .yue2(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .heartmula: return .heartmula(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .acemusic: return .acemusic(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         }
     }
 }
 
+extension SoundModelPreset {
+    var bundle: MediaBundle { .sound(repo: repo, displayName: name, sizeGB: approxDownloadGB) }
+}
+
 // MARK: - Media pane generic surface
 
-/// Common surface every media-gen preset (image/audio/video/music) exposes to
-/// the Model Browser's Media tab, so ONE generic row renders all four
-/// modalities instead of four near-duplicate views. `Model3DModelPreset`
-/// deliberately does NOT conform — the Media tab covers exactly the four
-/// modalities the user asked for; 3D stays its own thing for now.
-/// What every media preset — INCLUDING 3D — can say about its cost. Split out
-/// of `MediaModelPreset` so a Create pane's picker can rank all five catalogues
-/// (`MediaModelPicks`) without dragging 3D into the Model Browser's Media tab,
-/// which is what conforming it to the fuller protocol below would do.
+/// What every media preset can say about its cost: all a Create pane's picker
+/// (`MediaModelPicks`) needs to rank a catalogue.
 protocol MediaModelSizing: Identifiable where ID == String {
     var name: String { get }
     /// Peak unified-memory footprint, GB — already the full RAM-needed
@@ -570,15 +817,20 @@ protocol MediaModelSizing: Identifiable where ID == String {
 }
 
 extension MediaModelSizing {
-    /// Whether this Mac's physical RAM covers what the model needs. A soft
-    /// signal for the UI (show a warning, never a download/use gate) — same
-    /// "warn, don't block" policy as `RecommendedModelPick.meetsSystemRequirements`
-    /// and `ImageGenView`'s oversized-model alert.
-    func meetsSystemRequirements(physicalMemoryBytes: UInt64) -> Bool {
-        physicalMemoryBytes >= UInt64(approxRAMGB) * 1_073_741_824
+    /// Whether what this Mac can give a model (the GPU's usable budget, not
+    /// physical RAM) covers what the model needs. A soft signal for the UI
+    /// (show a warning, never a download/use gate) — same "warn, don't block"
+    /// policy as `RecommendedModelPick.meetsSystemRequirements` and
+    /// `ImageGenView`'s oversized-model alert.
+    func meetsSystemRequirements(memory: SystemMemoryInfo) -> Bool {
+        memory.fit(neededGB: Double(approxRAMGB)).fitsAtAll
     }
 }
 
+/// Common surface every media-gen preset exposes to the Model Browser's Media
+/// tab, so ONE generic row renders every modality instead of near-duplicate
+/// views. The tab lists each modality's whole catalogue except 3D's, where it
+/// lists `Model3DModelPreset.modelBrowserCatalog` alone.
 protocol MediaModelPreset: MediaModelSizing, Hashable {
     var bundle: MediaBundle { get }
     /// Plain-English explanation shown under the model in the Media pane —
@@ -590,5 +842,18 @@ extension ImageModelPreset: MediaModelPreset {}
 extension AudioModelPreset: MediaModelPreset {}
 extension VideoModelPreset: MediaModelPreset {}
 extension MusicModelPreset: MediaModelPreset {}
-// Sizing only — see `MediaModelSizing`: 3D stays out of the Media tab.
-extension Model3DModelPreset: MediaModelSizing {}
+extension SoundModelPreset: MediaModelPreset {}
+extension Model3DModelPreset: MediaModelPreset {}
+
+/// ACE-Music's `drafter/`, part of the bundle since the server learned to draft
+/// with it; older installs fetch it on demand.
+enum AceMusicDrafter {
+    static func gem(repo: String) -> DrafterGem {
+        DrafterGem(kind: .packDrafter, repo: repo, subfolder: "drafter", sizeGB: 3.1)
+    }
+
+    /// The weights are what the server checks for; they land last.
+    static func missing(packDir: String) -> Bool {
+        !FileManager.default.fileExists(atPath: (packDir as NSString).appendingPathComponent("drafter/model.safetensors"))
+    }
+}

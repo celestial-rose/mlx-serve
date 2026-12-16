@@ -134,6 +134,9 @@ final class MusicGenControlsTests: XCTestCase {
         s.instrumental = true
         s.showAdvanced = true
         s.keepResident = true
+        s.cfgScale = 2.5
+        s.temperature = 0.8
+        s.topK = 30
 
         let data = try! JSONEncoder().encode(s)
         let back = try! JSONDecoder().decode(MusicGenSettings.self, from: data)
@@ -174,7 +177,7 @@ final class AudioPaneGapTests: XCTestCase {
 
     func testAPeersMusicModelIsNotOfferedAsASpeechVoice() {
         // The server advertises a music backend ADDITIVELY as ["audio","music"]
-        // (src/server.zig, ready and stub paths alike), so "audio" is the
+        // (src/host/http/server.zig, ready and stub paths alike), so "audio" is the
         // MODALITY and not a speech tag. Asking for "audio" in the Voice pane
         // put a peer's ACE-Step / MiniMax Music 3 in the voice picker.
         let music = APIClient.parseModelInfo([

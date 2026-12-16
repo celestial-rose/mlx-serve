@@ -7,7 +7,8 @@ distribution-exact relative to the target model.
 
 * **Typical** (`--mtp-typical 0.2`): for each drafted token `x`, compute the
   target-row entropy `H(p)` and accept iff `p(x) > min(eps, delta*exp(-H(p)))`,
-  with `eps=1`. This is deterministic and consumes no acceptance uniform. On
+  with `eps=1` (no cap) unless a served drafter's default pair
+  (`NativeDrafter.default_typical`) names one. This is deterministic and consumes no acceptance uniform. On
   the first rejection, sample directly from `p` at that position. The full
   accept bonus samples from the final target row.
 * **TokenV3** (`--mtp-tokenv3 0.95`): let
@@ -54,28 +55,15 @@ the 164-task Python HumanEval quality gate remains open. llmprobe's standard
 conformance/capability/fidelity scores are largely outside its creative-sampling
 benchmark path.
 
-## Paired routed gate/up kernel
+## Greedy tail (`--mtp-greedy-tail`)
 
-`MLX_SERVE_MOE_VERIFY_PAIRED_GU=1` installs an opt-in physical-S=4 routed
-gate/up kernel at model load. It is limited to the Qwen3.8 Flash-Next pack with
-48 MoE layers, hidden width 2560, expert width 640, 512 experts, top-10 routing,
-separate contiguous affine q4/group-64 gate and up banks, and an M5-class GPU
-(`verifySharedHardware`). A pack or chip outside that contract declines with a
-`[mtp-verify] paired routed gate/up declined:` line and loads on the stock
-route. A matching pack is bit-compared per layer against the stock sorted gather
-plus fused SwiGLU path before generation; a self-check failure stops the load.
-
-The kernel adapts MTPLX's paired routed producer to this checkpoint's split
-banks and group size. In a two-order, six-pair 16K serving A/B on the same
-binary, with exact MTP acceptance, sampled depth-3 drafts, KV8, creative
-sampling, thinking xhigh, and identical request seeds, mean decode speed rose
-from 70.377 to 70.914 tok/s (+0.76%). Total wall time fell from 109.077 to
-108.675 seconds (0.37% shorter). All paired completion lengths, answer
-digests, and reasoning digests matched. This is a measured 16K-cell result;
-long-context and full state/cache parity remain separate gates.
-
-The complete unchanged-control comparison, quality sanity screen, and 1K-1M
-timing and memory charts are in the
-[benchmark record](benchmarks/qwen38-mtp-port/README.md). The high-context cells are
-explicitly statistics-only and should not be read as long-context quality or
-recurrent-state parity evidence.
+Opt-in, off by default; a model's `mtp_greedy_tail` in model-settings.json
+outranks the flag. A sampled request draws depth 0 from the draft sampler and
+takes the head's argmax at every later depth, and the verify reads a one-hot q
+for those depths, so `exact` stays distribution-exact and `typical` judges the
+argmax against its entropy floor. It pays with `--mtp-typical` only: under exact
+acceptance an argmax draft is accepted with its target probability. Apple M5 Max,
+Vontra Flash-Next 4-bit pack, T=1.0, code and prose at 1K/4K/16K, two seeds,
+A B B A on one binary: typical 0.2 decoded 86.7 tok/s, typical 0.2 plus the tail
+99.4 tok/s (2.96 to 3.36 tokens per round). Greedy output is byte-identical with
+the tail on.

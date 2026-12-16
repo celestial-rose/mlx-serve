@@ -311,12 +311,36 @@ struct ShellHandler: ToolHandler {
                 let outPipe = process.standardOutput as! Pipe
                 let errPipe = process.standardError as! Pipe
 
-                // Read both pipes incrementally so a kill never blocks on
-                // `readDataToEndOfFile` waiting for orphaned grandchildren
-                // (e.g. node spawned by npx) to release the write end.
+                // Read both pipes incrementally and synchronize on EOF (`d.isEmpty`)
+                // via `pipeGroup` so a clean exit never snapshots `cap` before the
+                // final readability callback commits, while an orphaned grandchild
+                // holding a pipe open cannot hang past the bounded wait.
                 let cap = ShellCapture()
-                outPipe.fileHandleForReading.readabilityHandler = { h in cap.appendOut(h.availableData) }
-                errPipe.fileHandleForReading.readabilityHandler = { h in cap.appendErr(h.availableData) }
+                let pipeGroup = DispatchGroup()
+                pipeGroup.enter()
+                pipeGroup.enter()
+                let outDone = ManagedAtomicFlag()
+                let errDone = ManagedAtomicFlag()
+                let finishOut: @Sendable () -> Void = { if outDone.testAndSet() { pipeGroup.leave() } }
+                let finishErr: @Sendable () -> Void = { if errDone.testAndSet() { pipeGroup.leave() } }
+                outPipe.fileHandleForReading.readabilityHandler = { h in
+                    let d = h.availableData
+                    if d.isEmpty {
+                        h.readabilityHandler = nil
+                        finishOut()
+                    } else {
+                        cap.appendOut(d)
+                    }
+                }
+                errPipe.fileHandleForReading.readabilityHandler = { h in
+                    let d = h.availableData
+                    if d.isEmpty {
+                        h.readabilityHandler = nil
+                        finishErr()
+                    } else {
+                        cap.appendErr(d)
+                    }
+                }
 
                 // Signal exit via terminationHandler + a bounded semaphore wait
                 // (NOT waitUntilExit) so a never-exiting server releases this
@@ -327,6 +351,10 @@ struct ShellHandler: ToolHandler {
                 do {
                     try process.run()
                 } catch {
+                    outPipe.fileHandleForReading.readabilityHandler = nil
+                    errPipe.fileHandleForReading.readabilityHandler = nil
+                    finishOut()
+                    finishErr()
                     continuation.resume(throwing: error)
                     return
                 }
@@ -347,6 +375,8 @@ struct ShellHandler: ToolHandler {
                 if timedOut && process.isRunning {
                     outPipe.fileHandleForReading.readabilityHandler = nil
                     errPipe.fileHandleForReading.readabilityHandler = nil
+                    finishOut()
+                    finishErr()
                     if let registry {
                         let prior = cap.combined()
                         Task { @MainActor in
@@ -366,14 +396,14 @@ struct ShellHandler: ToolHandler {
                     return
                 }
 
-                // Clean exit (or raced exit at the deadline).
+                // Clean exit (or raced exit at the deadline): wait for both
+                // pipe readability handlers to observe EOF before reading `cap`.
                 process.terminationHandler = nil
+                _ = pipeGroup.wait(timeout: .now() + 2.0)
                 outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                // On a clean exit the pipe EOFs promptly, so drain any final
-                // chunk the handler hadn't delivered yet.
-                cap.appendOut(try? outPipe.fileHandleForReading.readToEnd())
-                cap.appendErr(try? errPipe.fileHandleForReading.readToEnd())
+                finishOut()
+                finishErr()
 
                 finish(ShellMessages.completed(cwd: cwd, body: cap.foregroundBody(),
                                                exitCode: process.terminationStatus))
@@ -478,6 +508,8 @@ final class ManagedAtomicFlag: @unchecked Sendable {
 
 struct ReadFileHandler: ToolHandler {
     var gate = FileToolSandboxGate()
+    /// Read-only roots outside the workspace: skill folders the model loads on demand.
+    var readableRoots: [String] = [SkillManager.defaultSkillsDir]
 
     func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
         try gate.check(workingDirectory: workingDirectory)
@@ -485,13 +517,13 @@ struct ReadFileHandler: ToolHandler {
             throw ToolError.missingParameter("path")
         }
 
-        let fullPath = try resolveAndConfine(path, workingDirectory: workingDirectory)
+        let fullPath = try resolveAndConfine(path, workingDirectory: workingDirectory, readableRoots: readableRoots)
         guard let data = FileManager.default.contents(atPath: fullPath),
               let content = String(data: data, encoding: .utf8) else {
             throw ToolError.executionFailed("Cannot read file: \(fullPath)")
         }
 
-        let lines = content.components(separatedBy: "\n")
+        let lines = TextLines(content).lines
         let totalLines = lines.count
         let startLine = Int(parameters["startLine"] ?? "1") ?? 1
         let endLine = Int(parameters["endLine"] ?? "\(totalLines)") ?? totalLines
@@ -519,6 +551,33 @@ struct ReadFileHandler: ToolHandler {
         }
 
         return numbered
+    }
+}
+
+/// A text file's lines as an editor numbers them: LF, CRLF and CR each end one.
+/// `breaks[i]` follows `lines[i]`, so `joined` gives back the file's own bytes.
+struct TextLines {
+    var lines: [String] = []
+    var breaks: [String] = []
+
+    init(_ content: String) {
+        var start = content.startIndex
+        var i = start
+        while i < content.endIndex {
+            let ch = content[i]
+            let next = content.index(after: i)
+            if ch == "\n" || ch == "\r" || ch == "\r\n" {
+                lines.append(String(content[start..<i]))
+                breaks.append(String(ch))
+                start = next
+            }
+            i = next
+        }
+        lines.append(String(content[start...]))
+    }
+
+    var joined: String {
+        zip(lines, breaks + [""]).map { $0 + $1 }.joined()
     }
 }
 
@@ -593,21 +652,21 @@ struct EditFileHandler: ToolHandler {
             guard let replace = parameters["replace"] else {
                 throw ToolError.executionFailed("editFile with startLine/endLine requires 'replace' parameter. You sent startLine=\(startStr) but no replace content. Example: {\"path\": \"file.js\", \"startLine\": \"5\", \"endLine\": \"8\", \"replace\": \"new code\"}")
             }
-            let lines = content.components(separatedBy: "\n")
+            var text = TextLines(content)
             let endLine = Self.parseLineNumber(parameters["endLine"]) ?? startLine
             let actualStart = max(1, startLine)
-            let actualEnd = min(lines.count, endLine)
+            let actualEnd = min(text.lines.count, endLine)
 
             guard actualStart <= actualEnd else {
-                throw ToolError.executionFailed("Invalid line range: \(startLine)-\(endLine) (file has \(lines.count) lines)")
+                throw ToolError.executionFailed("Invalid line range: \(startLine)-\(endLine) (file has \(text.lines.count) lines)")
             }
 
-            var newLines = Array(lines[0..<(actualStart - 1)])
-            newLines.append(contentsOf: replace.components(separatedBy: "\n"))
-            if actualEnd < lines.count {
-                newLines.append(contentsOf: lines[actualEnd...])
-            }
-            content = newLines.joined(separator: "\n")
+            // The replacement takes the file's own line break; the one after the range stays.
+            let newLines = TextLines(replace).lines
+            text.lines.replaceSubrange((actualStart - 1)..<actualEnd, with: newLines)
+            text.breaks.replaceSubrange((actualStart - 1)..<(actualEnd - 1),
+                                        with: repeatElement(text.breaks.first ?? "\n", count: newLines.count - 1))
+            content = text.joined
             try content.write(toFile: fullPath, atomically: true, encoding: .utf8)
             return "Edited \(path) (replaced lines \(actualStart)-\(actualEnd))"
         }
@@ -626,7 +685,7 @@ struct EditFileHandler: ToolHandler {
 
         guard content.contains(find) else {
             // Show nearby content to help the model correct its find pattern
-            let lines = content.components(separatedBy: "\n")
+            let lines = TextLines(content).lines
             let preview = lines.prefix(10).enumerated()
                 .map { "\($0.offset + 1)| \($0.element)" }.joined(separator: "\n")
             throw ToolError.executionFailed(
@@ -918,7 +977,7 @@ let workspaceRequiredMessage = "no working folder is set for this session — th
 /// Resolve a path and verify it stays within the working directory.
 /// Returns the resolved absolute path, or throws if it escapes the workspace
 /// — or when no workspace is set at all (never unconfined).
-private func resolveAndConfine(_ path: String, workingDirectory: String?) throws -> String {
+private func resolveAndConfine(_ path: String, workingDirectory: String?, readableRoots: [String] = []) throws -> String {
     guard let wd = workingDirectory else {
         throw ToolError.executionFailed(workspaceRequiredMessage)
     }
@@ -933,7 +992,8 @@ private func resolveAndConfine(_ path: String, workingDirectory: String?) throws
     let normalizedResolved = (resolved as NSString).standardizingPath
     let normalizedWd = (wd as NSString).standardizingPath
 
-    guard normalizedResolved == normalizedWd || normalizedResolved.hasPrefix(normalizedWd + "/") else {
+    let within = { (root: String) in normalizedResolved == root || normalizedResolved.hasPrefix(root + "/") }
+    guard within(normalizedWd) || readableRoots.contains(where: { within(($0 as NSString).standardizingPath) }) else {
         throw ToolError.executionFailed("Access denied: path '\(path)' resolves to '\(normalizedResolved)' which is outside the workspace '\(normalizedWd)'")
     }
 

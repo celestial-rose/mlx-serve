@@ -15,13 +15,14 @@
 //! same flow the macOS app uses — and lets a chat LM and a TTS model be
 //! resident together (voice clone), bounded by `max_resident`.
 //!
-//! ds4 / llama.cpp GGUF engines are macOS-only and stubbed out for iOS via
+//! The llama.cpp GGUF engine is macOS-only and stubbed out for iOS via
 //! `build_options.ios`; iOS serves MLX safetensors models only.
 //!
 //! `mlxserve_start` blocks for the lifetime of the server (it runs the accept
 //! loop), so call it from a dedicated thread and treat a return as shutdown.
 
 const std = @import("std");
+pub const env = @import("env.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 
@@ -29,18 +30,29 @@ const build_options = @import("build_options");
 // `_dyld_get_image_header_containing_address`, which is a macOS-only libSystem
 // symbol absent from the iOS SDK (link failure). Use the simple panic handler —
 // it prints the message and traps without the dyld-based symbolizer. The stub
-// engine panics (ds4/llama unavailable on iOS) are never reached at runtime
+// engine panics (llama.cpp unavailable on iOS) are never reached at runtime
 // anyway; this only governs how an unexpected panic terminates.
 pub const panic = std.debug.simple_panic;
-const mlx = @import("mlx.zig");
-const model_mod = @import("model.zig");
-const transformer_mod = @import("transformer.zig");
-const model_discovery = @import("model_discovery.zig");
-const model_registry_mod = @import("model_registry.zig");
-const scheduler_mod = @import("scheduler.zig");
-const server_mod = @import("server.zig");
-const gen_mod = @import("gen.zig");
-const log = @import("log.zig");
+pub const mlx = @import("mlx/ffi.zig");
+pub const mlx_state = @import("mlx/state.zig");
+pub const io_util = @import("sdk/util/io_util.zig");
+comptime {
+    // iOS has no units: every plugin compiled in, exporting the tables `plugins/registry.zig` takes by name under -Dunits.
+    _ = @import("plugins/registry_full.zig");
+}
+const model_mod = @import("sdk/config/model.zig");
+const transformer_mod = @import("engines/mlx/transformer.zig");
+const model_discovery = @import("host/registry/discovery.zig");
+const model_registry_mod = @import("host/registry/registry.zig");
+const scheduler_mod = @import("engines/mlx/scheduler.zig");
+const server_mod = @import("host/http/server.zig");
+const gen_mod = @import("host/media_jobs/gen.zig");
+pub const log = @import("sdk/util/log.zig");
+
+comptime {
+    // One compile unit: the MLX engine's table is exported from here.
+    _ = @import("engines/mlx/api.zig");
+}
 
 /// Returns the engine version string (NUL-terminated, static lifetime).
 export fn mlxserve_version() [*:0]const u8 {
@@ -94,7 +106,7 @@ fn run(models_dir: []const u8, host: []const u8, port: u16, ctx_size: u32, max_r
     // can't run MLX's kernels. CPU needs no metallib.
     var metal_avail: bool = false;
     try mlx.check(mlx.mlx_metal_is_available(&metal_avail));
-    const force_cpu = if (std.c.getenv("MLXSERVE_DEVICE")) |d| std.mem.eql(u8, std.mem.sliceTo(d, 0), "cpu") else false;
+    const force_cpu = if (env.get(.MLXSERVE_DEVICE)) |d| std.mem.eql(u8, std.mem.sliceTo(d, 0), "cpu") else false;
     log.info("[ios] Metal GPU available: {}, force_cpu: {}\n", .{ metal_avail, force_cpu });
     if (force_cpu) {
         const cpu_dev = mlx.mlx_device_new_type(.cpu, 0);
@@ -120,6 +132,7 @@ fn run(models_dir: []const u8, host: []const u8, port: u16, ctx_size: u32, max_r
     var old_cache_limit: usize = 0;
     _ = mlx.mlx_set_cache_limit(&old_cache_limit, 384 * 1024 * 1024);
     log.info("[ios] mlx cache limit: 384 MB (was {d} MB)\n", .{old_cache_limit / (1024 * 1024)});
+    mlx_state.applyMlxInt8Pin();
 
     // Discover models under the app's models root (empty/missing dir → none;
     // the app can still load by absolute path).
@@ -219,6 +232,6 @@ fn run(models_dir: []const u8, host: []const u8, port: u16, ctx_size: u32, max_r
         .default_enable_pld = true,
         .default_pld_draft_len = 5,
         .default_pld_key_len = 3,
-        .default_kv_attn_fused = false,
+        .kv_attn_mode = .dense,
     });
 }

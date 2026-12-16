@@ -47,10 +47,25 @@ final class ChatWorkspaceTests: XCTestCase {
             "Cancel still wins — it is the sheet's one door")
     }
 
-    func testEntryLandsOnTheRecommendedSection() {
-        XCTAssertEqual(ChatWorkspace.defaultEntry, .models(.recommended))
-        XCTAssertTrue(ChatWorkspace.defaultEntry.isModels)
+    func testDefaultBrowserEntryDependsOnLocalLibrary() {
+        XCTAssertEqual(ChatWorkspace.modelBrowserEntry(localModels: []), .models(.recommended))
+        let model = LocalModel(id: "local", name: "Qwen", path: "/fixture/Qwen", sizeFormatted: "1 GB",
+                               modelType: "qwen3", source: .mlxServe, kind: .base)
+        XCTAssertEqual(ChatWorkspace.modelBrowserEntry(localModels: [model]), .models(.myModels))
         XCTAssertEqual(ChatWorkspace.conversation.section, nil)
+    }
+
+    func testMediaOnlyLibraryOpensRecommended() {
+        let model = LocalModel(id: "image", name: "FLUX", path: "/fixture/FLUX", sizeFormatted: "1 GB",
+                               modelType: "flux", source: .mlxServe, kind: .base)
+        XCTAssertFalse(model.isChatPickable)
+        XCTAssertEqual(ChatWorkspace.modelBrowserEntry(localModels: [model]), .models(.recommended))
+    }
+
+    func testExplicitBrowserDestinationsArePreserved() {
+        for section in ModelBrowserSection.allCases {
+            XCTAssertEqual(ChatWorkspace.modelBrowserEntry(section: section, localModels: []), .models(section))
+        }
     }
 
     // MARK: - One chokepoint in
@@ -159,7 +174,10 @@ final class ChatWorkspaceTests: XCTestCase {
                       // trap the Tasks columns hit, invisible to this audit for
                       // exactly as long as the file was missing from this list.
                       "Sources/MLXServe/Views/AgentsWindow.swift",
-                      "Sources/MLXServe/Views/TerminalPane.swift"]
+                      // Models ▸ Plugins reads the download manager for its pack rows.
+                      "Sources/MLXServe/Views/PluginsPane.swift",
+                      "Sources/MLXServe/Views/TerminalPane.swift",
+                      "Sources/MLXServe/Views/TemplatesPane.swift"]
         let pattern = try NSRegularExpression(pattern: #"@EnvironmentObject\s+var\s+\w+\s*:\s*(\w+)"#)
         var types = Set<String>()
         for path in hosted {
@@ -501,14 +519,14 @@ final class ChatWorkspaceTests: XCTestCase {
         // launcher list under it. Neither is a destination row any more.
         XCTAssertFalse(chat.contains("destinationRow(\"New Chat\""), "New Chat is the Sessions + now")
         XCTAssertFalse(chat.contains("destinationLabel(\"Code\""), "Code is the Sessions + now")
-        guard let menu = SourceScan.declarationBody(from: "private var newSessionMenu", in: chat) else {
+        guard let menu = SourceScan.declarationBody(from: "private func newSessionMenu", in: chat) else {
             return XCTFail("the Sessions + menu is gone")
         }
         XCTAssertTrue(menu.contains("\"New Chat\""), "the + offers a new chat first")
         XCTAssertTrue(menu.contains("CLILauncherMenuItems("), "the + offers the shared CLI list")
         XCTAssertLessThan(menu.range(of: "\"New Chat\"")!.lowerBound,
                           menu.range(of: "CLILauncherMenuItems(")!.lowerBound)
-        XCTAssertTrue(chat.contains("sectionHeader(\"Sessions\") { newSessionMenu }"),
+        XCTAssertTrue(chat.contains("sectionHeader(\"Sessions\") { newSessionMenu() }"),
                       "the + sits on the Sessions heading")
         // Two section headings now, and the Agents one renders only when it has
         // rows — a heading with nothing under it promises content that is not
@@ -519,14 +537,14 @@ final class ChatWorkspaceTests: XCTestCase {
                       "agent threads get their own section above the chats")
         XCTAssertFalse(chat.contains("Text(\"Recent\")"),
                        "\"Recent\" was renamed to \"Sessions\"")
-        XCTAssertTrue(chat.contains("if !agentRows.isEmpty"),
+        XCTAssertTrue(chat.contains("if !rows.agents.isEmpty"),
                       "the Agents section must be hidden when empty")
-        // Pinned above the list, so no destination scrolls away.
-        guard let inset = chat.range(of: "safeAreaInset(edge: .top)"),
-              let rows = chat.range(of: "destinationRow(", range: inset.upperBound..<chat.endIndex) else {
-            return XCTFail("the destinations must ride the sidebar's top inset")
+        // Outside the scrolling list, so no destination scrolls away.
+        guard let block = chat.range(of: "private var destinations: some View {"),
+              let rows = chat.range(of: "destinationRow(", range: block.upperBound..<chat.endIndex) else {
+            return XCTFail("the destinations must be their own block above the list")
         }
-        XCTAssertLessThan(inset.lowerBound, rows.lowerBound)
+        XCTAssertLessThan(block.lowerBound, rows.lowerBound)
         // The Create section: rows for the generators, from the SAME catalogue
         // the chips and the Tools menu iterate (`sidebarCreateItems`, pinned in
         // ChatEmptyStateTests) — a hand list here is where the three surfaces
@@ -584,10 +602,10 @@ final class ChatWorkspaceTests: XCTestCase {
     /// would switch the window to a blank column.
     func testEveryGeneratorStillHasAPage() throws {
         let chat = try source("Sources/MLXServe/Views/ChatView.swift")
-        for view in ["ImageGenView()", "VideoGenView()", "AudioGenView()", "Model3DGenView()"] {
+        for view in ["TemplatesPane(", "ImageGenView()", "VideoGenView()", "AudioGenView()", "Model3DGenView()"] {
             XCTAssertTrue(chat.contains(view), "create mode must host \(view)")
         }
-        XCTAssertEqual(GenExperiment.allCases.count, 4,
-                       "a fifth generator needs a case in ChatDetailView.createPane")
+        XCTAssertEqual(GenExperiment.allCases.count, 5,
+                       "a sixth generator needs a case in ChatDetailView.createPane")
     }
 }

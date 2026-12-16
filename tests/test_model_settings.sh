@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Per-model settings (`~/.mlx-serve/model-settings.json`, issue #269): a model's
-# `ctx_size` / `kv_quant` follow the MODEL, apply on its load (boot AND cold
-# load), and a second model in the same process keeps the globals.
+# `ctx_size` / `kv_quant` / `mtp_greedy_tail` / `config_overrides` follow the MODEL, apply on its load
+# (boot AND cold load), and a second model in the same process keeps the globals.
 #
 # Runs under a private HOME so the real settings file is never touched.
 # NEEDS REAL MODELS: skips when the two small defaults are absent.
 #
 # Usage: ./tests/test_model_settings.sh [port]
 set -uo pipefail
+source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11384}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/zig-out/bin/mlx-serve"
@@ -35,39 +36,46 @@ LOG="$FAKE_HOME/server.log"
 SRV=""
 cleanup() {
     [ -n "$SRV" ] && kill "$SRV" 2>/dev/null
-    pkill -f "mlx-serve.*--port $PORT" 2>/dev/null
+    srv_preclean "$PORT"
     rm -rf "$FAKE_HOME"
 }
 trap cleanup EXIT
-pkill -f "mlx-serve.*--port $PORT" 2>/dev/null
+srv_preclean "$PORT"
 sleep 0.5
 
 write_settings() { # write_settings <ctx> <kv>  — override for MODEL_A only
     cat >"$SETTINGS" <<JSON
-{ "$MODEL_A/": { "ctx_size": $1, "kv_quant": "$2", "mtp_acceptance": "typical" }, "not-a-model": 1 }
+{ "$MODEL_A/": { "ctx_size": $1, "kv_quant": "$2", "mtp_acceptance": "typical", "mtp_greedy_tail": false }, "not-a-model": 1 }
 JSON
 }
 write_settings 4096 8
 
-HOME="$FAKE_HOME" "$BIN" --serve --model "$MODEL_A" --model-dir "$MODELS_ROOT" --ctx-size 16384 --port "$PORT" --log-file off >"$LOG" 2>&1 &
+HOME="$FAKE_HOME" "$BIN" --serve --model "$MODEL_A" --model-dir "$MODELS_ROOT" --ctx-size 16384 --mtp-greedy-tail --port "$PORT" --log-file off >"$LOG" 2>&1 &
 SRV=$!
 UP=0
-for _ in $(seq 1 240); do
-    curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && { UP=1; break; }
-    kill -0 "$SRV" 2>/dev/null || break
-    sleep 0.5
-done
+srv_wait_health "http://127.0.0.1:$PORT" 240 0.5 "$SRV" && UP=1
 [ "$UP" = "1" ] || { echo "FAIL: server never became healthy"; tail -5 "$LOG"; exit 1; }
 
-row() { # row <model path> <field> — top-level context_length or meta.kv_quant of the READY row
+row() { # row <model path> <field> — context_length, meta.kv_quant or meta.model_max_tokens of the READY row
     curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -c "
 import sys, json
 want = sys.argv[1].rstrip('/')
 for m in json.load(sys.stdin)['data']:
     if want.endswith('/' + m['id']):
-        print(m['context_length'] if sys.argv[2] == 'ctx' else m['meta'].get('kv_quant'))
+        f = sys.argv[2]
+        print(m['context_length'] if f == 'ctx' else m['meta'].get('kv_quant' if f == 'kv' else 'model_max_tokens'))
         break
 " "$1" "$2"
+}
+props_tail() { # props_tail <model path> — /props settings.mtp.greedy_tail
+    local id
+    id="$(curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -c "
+import sys, json
+want = sys.argv[1].rstrip('/')
+print(next(m['id'] for m in json.load(sys.stdin)['data'] if want.endswith('/' + m['id'])))
+" "$1")"
+    curl -s --get --data-urlencode "model=$id" "http://127.0.0.1:$PORT/props" |
+        python3 -c "import sys, json; print(str(json.load(sys.stdin)['settings']['mtp']['greedy_tail']).lower())"
 }
 post() { # post <route> <json>
     curl -s -o /dev/null -w '%{http_code}' --max-time 300 -X POST "http://127.0.0.1:$PORT/v1/$1" \
@@ -79,6 +87,8 @@ check "[1] boot: context_length 4096 from the file (got $(row "$MODEL_A" ctx))" 
 check "[1] boot: meta.kv_quant 8 from the file (got $(row "$MODEL_A" kv))" "$([ "$(row "$MODEL_A" kv)" = "8" ] && echo 1 || echo 0)"
 check "[1] log names the override" "$(grep -q "\[model-settings\] .*ctx=4096 kv=8" "$LOG" && echo 1 || echo 0)"
 check "[1] log names the MTP acceptance mode" "$(grep -q "\[model-settings\] .*accept=typical" "$LOG" && echo 1 || echo 0)"
+check "[1] mtp_greedy_tail:false outranks --mtp-greedy-tail" "$(grep -q "\[mtp\] greedy tail off (model-settings.json)" "$LOG" && echo 1 || echo 0)"
+check "[1] /props greedy_tail false (got $(props_tail "$MODEL_A"))" "$([ "$(props_tail "$MODEL_A")" = "false" ] && echo 1 || echo 0)"
 
 # [2] a second model keeps the globals
 CODE="$(post load-model "{\"model\":\"$MODEL_B\"}")"
@@ -86,6 +96,8 @@ check "[2] cold load of model B -> 200 (got $CODE)" "$([ "$CODE" = "200" ] && ec
 check "[2] model B keeps --ctx-size 16384 (got $(row "$MODEL_B" ctx))" "$([ "$(row "$MODEL_B" ctx)" = "16384" ] && echo 1 || echo 0)"
 check "[2] model B keeps kv off (got $(row "$MODEL_B" kv))" "$([ "$(row "$MODEL_B" kv)" = "off" ] && echo 1 || echo 0)"
 check "[2] model A still 4096 (got $(row "$MODEL_A" ctx))" "$([ "$(row "$MODEL_A" ctx)" = "4096" ] && echo 1 || echo 0)"
+check "[2] model B keeps --mtp-greedy-tail" "$(grep -q "\[mtp\] greedy tail on (--mtp-greedy-tail)" "$LOG" && echo 1 || echo 0)"
+check "[2] /props greedy_tail true for B (got $(props_tail "$MODEL_B"))" "$([ "$(props_tail "$MODEL_B")" = "true" ] && echo 1 || echo 0)"
 
 # [3] edit + unload + load applies the new values, no restart
 write_settings 8192 4
@@ -104,6 +116,59 @@ CODE="$(post load-model "{\"model\":\"$MODEL_A\"}")"
 check "[4] malformed file: load -> 200 (got $CODE), globals apply (ctx $(row "$MODEL_A" ctx))" \
     "$([ "$CODE" = "200" ] && [ "$(row "$MODEL_A" ctx)" = "16384" ] && echo 1 || echo 0)"
 check "[4] malformed file logged" "$(grep -q "\[model-settings\] .*malformed" "$LOG" && echo 1 || echo 0)"
+
+# [5] the per-model drafter: "off" silences a pack's own drafter/, "auto" brings it back
+source "$(dirname "$0")/_lib_models.sh"
+DRAFT_MODEL="${DRAFT_MODEL:-$(find_model mlx-community/LFM2.5-2.6B-8bit)}"
+if [ -f "$DRAFT_MODEL/drafter/config.json" ]; then
+    drafter_loaded() {
+        curl -s "http://127.0.0.1:$PORT/v1/models" | python3 -c "
+import sys, json
+want = sys.argv[1].rstrip('/')
+print(next((m['meta'].get('drafter_loaded') for m in json.load(sys.stdin)['data'] if want.endswith('/' + m['id'])), None))
+" "$DRAFT_MODEL"
+    }
+    for want in off:False auto:True; do
+        printf '{ "%s": { "drafter": "%s" } }' "$DRAFT_MODEL" "${want%%:*}" >"$SETTINGS"
+        post unload-model "{\"model\":\"$DRAFT_MODEL\"}" >/dev/null
+        CODE="$(post load-model "{\"model\":\"$DRAFT_MODEL\"}")"
+        GOT="$(drafter_loaded)"
+        check "[5] drafter ${want%%:*}: load -> $CODE, drafter_loaded $GOT" \
+            "$([ "$CODE" = "200" ] && [ "$GOT" = "${want##*:}" ] && echo 1 || echo 0)"
+    done
+else
+    echo "  SKIP [5]: no pack with a drafter/ (DRAFT_MODEL=$DRAFT_MODEL)"
+fi
+
+# [6] config_overrides: the pack's config.json is merged per model before it is parsed, so the window
+# the model loads with follows the FILE and not only the pack. MODEL_A is a flat qwen3_5 pack, where
+# `max_position_embeddings` sits at the root of its config.json. The row's `context_length` stays
+# `--ctx-size` here (the manual context outranks the window); the merged document shows in
+# `meta.model_max_tokens`.
+NATIVE="$(row "$MODEL_A" maxtok)"
+# The block goes where THIS pack states its window (a nested pack reads `text_config` first, per field).
+MPK="$(python3 -c "
+import json,sys
+d = json.load(open(sys.argv[1] + '/config.json'))
+print('text_config' if isinstance(d.get('text_config'), dict) and d['text_config'].get('max_position_embeddings') else 'root')" "$MODEL_A")"
+if [ "$MPK" = "text_config" ]; then
+    OV='{ "text_config": { "max_position_embeddings": 4096 } }'
+else
+    OV='{ "max_position_embeddings": 4096 }'
+fi
+printf '{ "%s": { "config_overrides": %s } }' "$MODEL_A" "$OV" >"$SETTINGS"
+post unload-model "{\"model\":\"$MODEL_A\"}" >/dev/null
+CODE="$(post load-model "{\"model\":\"$MODEL_A\"}")"
+check "[6] config_overrides load -> 200 (got $CODE)" "$([ "$CODE" = "200" ] && echo 1 || echo 0)"
+check "[6] config_overrides moves the loaded window to 4096 (pack native $NATIVE at $MPK, got $(row "$MODEL_A" maxtok))" \
+    "$([ "$(row "$MODEL_A" maxtok)" = "4096" ] && echo 1 || echo 0)"
+check "[6] the load line names cfg" "$(grep -q "\[model-settings\].*cfg={.*4096" "$LOG" && echo 1 || echo 0)"
+# A non-object is not the key: the pack loads on its own config.
+printf '{ "%s": { "config_overrides": "yarn" } }' "$MODEL_A" >"$SETTINGS"
+post unload-model "{\"model\":\"$MODEL_A\"}" >/dev/null
+CODE="$(post load-model "{\"model\":\"$MODEL_A\"}")"
+check "[6] a non-object config_overrides is ignored (load $CODE, maxtok $(row "$MODEL_A" maxtok), pack native $NATIVE)" \
+    "$([ "$CODE" = "200" ] && [ "$(row "$MODEL_A" maxtok)" = "$NATIVE" ] && echo 1 || echo 0)"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = "0" ]

@@ -1,26 +1,22 @@
 #!/bin/bash
-# test_logprobs.sh — the logprobs wire contract, on every surface that serves it.
+# test_logprobs.sh — the logprobs wire contract on every surface that serves it. [1-3] at temp 0 rank 1 of
+# top_logprobs IS the emitted token, its logprob does not move between temp 0 and 2 (the model's distribution, not
+# the sampler's), no saturation to 0.0, and /v1/completions answers the legacy shape. [4][5] STREAMING carries them and
+# agrees with non-streaming token and value for value; legacy text_offset ascends across chunks. [4b] with a stop
+# string the entries never run ahead of the delivered content. [6] the entries reconstruct message.content on a
+# thinking request and number fewer than completion_tokens (they describe the answer, not the stripped thought);
+# streaming is held to its own deltas. [7] every body is valid UTF-8. [7b] completions `echo`: one entry per prompt
+# and generated token, the first null, a warm repeat returns every row, echo + stream a named 400.
 #
-# Three defects fixed 2026-08-05 (temperature-scaled logits, float-equality id
-# recovery, a one-token offset) all reduce to ONE observable bar: at temp 0 the
-# emitted token IS the argmax, so rank 1 of top_logprobs must equal it. A broken
-# instrument is worse than none — an early "-0.004, therefore 99.6% confident"
-# read off this field sent a quantization hunt down the wrong path for a day.
+#   LOGPROBS_TEST_MODEL=<dir> ./tests/test_logprobs.sh [port]   # any chat model; default LFM2.5-2.6B-8bit, SKIP without
 #
-# Section [4] pins the class those three did NOT cover: STREAMING chat accepted
-# `logprobs`, disabled speculation to honor it (paying the throughput), had the
-# generator compute every entry — and then dropped them, because the SSE chunk
-# template had no `logprobs` field at all. Silently-ignored-field class. It is
-# invisible to llmprobe (which probes logprobs non-streaming only, and scored
-# this server 100% on `Logprob consistency` while streaming returned nothing),
-# and invisible to any output-equality test, since the deltas are unchanged.
-#
-#   LOGPROBS_TEST_MODEL=<dir> ./tests/test_logprobs.sh [port]
-#
-# Any chat model works; defaults to LFM2.5-2.6B-8bit. SKIPs without one.
-set -uo pipefail
+# Hermetic twins: computeLogprobs, formatCompletionsLogprobs, contentTokenRange, the UTF-8 lossy escape.
+source "$(dirname "$0")/_lib_models.sh"
 
-MODEL="${LOGPROBS_TEST_MODEL:-$HOME/.mlx-serve/models/mlx-community/LFM2.5-2.6B-8bit}"
+set -uo pipefail
+source "$(dirname "$0")/lib/server.sh"
+
+MODEL="${LOGPROBS_TEST_MODEL:-$(find_model mlx-community/LFM2.5-2.6B-8bit || echo "$HOME/.mlx-serve/models/mlx-community/LFM2.5-2.6B-8bit")}"
 PORT="${1:-11293}"
 BIN="${BINARY:-./zig-out/bin/mlx-serve}"
 BASE="http://127.0.0.1:$PORT"
@@ -30,13 +26,12 @@ BASE="http://127.0.0.1:$PORT"
 
 ID="$(basename "$MODEL")"
 LOG="$(mktemp)"
-pkill -f "mlx-serve --serve.*port $PORT" 2>/dev/null; sleep 1
+srv_preclean "$PORT"
 "$BIN" --serve --model "$MODEL" --port "$PORT" >"$LOG" 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null; rm -f "$LOG"' EXIT
 
-for _ in $(seq 1 180); do curl -sf -m 2 "$BASE/health" >/dev/null 2>&1 && break; sleep 1; done
-curl -sf -m 2 "$BASE/health" >/dev/null 2>&1 || { echo "fail: server never came up"; tail -20 "$LOG"; exit 1; }
+srv_wait_health "$BASE" 180 1 || { echo "fail: server never came up"; tail -20 "$LOG"; exit 1; }
 
 python3 - "$BASE" "$ID" <<'PY'
 import json, sys, urllib.request
@@ -70,7 +65,8 @@ def post(path, body, stream=False):
         return json.loads(raw.decode("utf-8", "replace"))
 
 MSG = [{"role": "user", "content": "Count from one to eight in words."}]
-REQ = {"model": MODEL, "messages": MSG, "max_tokens": 48, "temperature": 0,
+# Room for a model that thinks before it answers: entries describe content only.
+REQ = {"model": MODEL, "messages": MSG, "max_tokens": 512, "temperature": 0,
        "logprobs": True, "top_logprobs": 5}
 
 def entries_ok(label, content):
@@ -87,9 +83,10 @@ def entries_ok(label, content):
            for e in content))
     ck(f"[{label}] every entry carries bytes", all("bytes" in e for e in content))
 
-print("── [1/7] chat non-streaming ──")
+print("── [1/8] chat non-streaming ──")
 r = post("/v1/chat/completions", {**REQ, "stream": False})
 ns = (r["choices"][0].get("logprobs") or {}).get("content") or []
+chat_text = r["choices"][0]["message"].get("content") or ""
 ck("[non-stream] logprobs present", bool(ns), f"got {r['choices'][0].get('logprobs')}")
 if ns:
     entries_ok("non-stream", ns)
@@ -105,7 +102,7 @@ if ns:
        len(ns) <= r["usage"]["completion_tokens"],
        f"{len(ns)} entries vs {r['usage']['completion_tokens']} tokens")
 
-print("── [2/7] temperature must not move the model's own distribution ──")
+print("── [2/8] temperature must not move the model's own distribution ──")
 # max_tokens=1 is not enough to guarantee a CONTENT token: a model whose template
 # opens <think> unconditionally spends its first token closing it, and that token
 # has no logprobs.content entry (the field describes message.content). Ask for a
@@ -117,8 +114,8 @@ def first_content_entry(req):
         print("  \033[0;31mFAIL\033[0m  no content logprob entries to compare"); sys.exit(1)
     return ents[0]
 
-a = first_content_entry({**REQ, "max_tokens": 8, "stream": False})
-b = first_content_entry({**REQ, "max_tokens": 8, "temperature": 2.0, "top_k": 1, "stream": False})
+a = first_content_entry({**REQ, "stream": False})
+b = first_content_entry({**REQ, "temperature": 2.0, "top_k": 1, "stream": False})
 ck("same token drawn", a["token"] == b["token"], f"{a['token']!r} vs {b['token']!r}")
 ck("its logprob is temperature-INDEPENDENT", abs(a["logprob"] - b["logprob"]) < 1e-3,
    f"temp0={a['logprob']} temp2={b['logprob']}")
@@ -126,7 +123,7 @@ ck("distribution not saturated to 0.0 at temp 0",
    any(abs(t["logprob"]) > 1e-4 for t in a["top_logprobs"][1:]),
    f"{[round(t['logprob'],6) for t in a['top_logprobs']]}")
 
-print("── [3/7] /v1/completions: integer logprobs, four parallel arrays ──")
+print("── [3/8] /v1/completions: integer logprobs, four parallel arrays ──")
 r = post("/v1/completions", {"model": MODEL, "prompt": "Count from one to five:",
                              "max_tokens": 24, "temperature": 0, "logprobs": 5})
 lp = r["choices"][0].get("logprobs")
@@ -147,7 +144,7 @@ if lp:
                if m and abs(max(m.values()) - v) > 1e-4]
         ck("[completions] emitted token is the max of its map at temp 0", not bad, f"{bad[:3]}")
 
-print("── [4/7] STREAMING chat must carry the same logprobs ──")
+print("── [4/8] STREAMING chat must carry the same logprobs ──")
 resp = post("/v1/chat/completions", {**REQ, "stream": True}, stream=True)
 st = []
 for raw in resp:
@@ -169,7 +166,34 @@ if st:
     lp_mismatch = [i for i in range(n) if abs(st[i]["logprob"] - ns[i]["logprob"]) > 1e-6]
     ck("[stream] logprob VALUES match non-streaming", not lp_mismatch, f"{lp_mismatch[:5]}")
 
-print("── [5/7] STREAMING /v1/completions carries the legacy shape ──")
+print("── [4b] STREAMING + a stop string: entries never run ahead of the delivered content ──")
+# A stop string that spans several tokens makes the stream HOLD a token's tail until the
+# next token decides it; the held token's logprob entry must wait with its bytes.
+if len(chat_text) < 24:
+    ck("[stream+stop] reference answer long enough to carve a stop string from", False, repr(chat_text))
+else:
+    stop = chat_text[len(chat_text) // 3:][:7]
+    resp = post("/v1/chat/completions", {**REQ, "stream": True, "stop": [stop]}, stream=True)
+    text, toks, ahead = "", "", []
+    for raw in resp:
+        line = raw.decode().strip()
+        if not line.startswith("data: ") or line == "data: [DONE]":
+            continue
+        for ch in json.loads(line[6:]).get("choices", []):
+            text += (ch.get("delta") or {}).get("content") or ""
+            toks += "".join(e["token"] for e in ((ch.get("logprobs") or {}).get("content") or []))
+            if not text.startswith(toks):
+                ahead.append((toks[-20:], text[-20:]))
+    ck("[stream+stop] entries never run ahead of the content", not ahead, f"{ahead[:2]}")
+    # The cut lands INSIDE a token: that token's bytes before the cut ship, its entry (for a
+    # token the client never saw whole) does not.
+    ck("[stream+stop] entries describe the delivered content",
+       text.startswith(toks) and len(text.encode()) - len(toks.encode()) <= 16,
+       f"entries {toks[-30:]!r} vs content {text[-30:]!r}")
+    ck("[stream+stop] the stop string never reached the client", stop not in text, repr(stop))
+
+
+print("── [5/8] STREAMING /v1/completions carries the legacy shape ──")
 CREQ = {"model": MODEL, "prompt": "Count from one to five:", "max_tokens": 24,
         "temperature": 0, "logprobs": 5}
 ns = post("/v1/completions", {**CREQ, "stream": False})["choices"][0]
@@ -212,7 +236,7 @@ if toks:
            and all(abs(a - b) < 1e-6 for a, b in zip(tlp, nlp["token_logprobs"])),
            "values differ")
 
-print("── [6/7] logprobs describe message.content, not the reasoning we strip ──")
+print("── [6/8] logprobs describe message.content, not the reasoning we strip ──")
 # OpenAI defines `logprobs.content` as the tokens of the message CONTENT. We
 # built it from the whole generation, so on every model that thinks the array
 # described the reasoning block — text the client never receives — and entry 0
@@ -261,7 +285,104 @@ if sents:
        sjoined.strip() == sc.strip(),
        f"{len(sents)} entries -> {sjoined[:44]!r} vs deltas {sc[:44]!r}")
 
-print("── [7/7] every response body is valid UTF-8 ──")
+print("── [7/8] response_format keeps logprobs ──")
+# Entries are the model's raw distribution, so under a grammar the emitted token
+# need not be rank 1; the bar is that every content token has its own entry.
+SCHEMA = {"type": "json_schema", "json_schema": {"name": "d", "strict": True, "schema": {
+    "type": "object", "properties": {"a": {"type": "string", "enum": ["yes", "no"]}},
+    "required": ["a"], "additionalProperties": False}}}
+FMSG = [{"role": "user", "content": "Answer yes or no in JSON: is water wet?"}]
+FREQ = {"model": MODEL, "messages": FMSG, "max_tokens": 40, "temperature": 0,
+        "logprobs": True, "top_logprobs": 3, "enable_thinking": False}
+
+def format_entries_ok(label, ents, content):
+    if not content.strip():
+        print(f"  \033[33mNOTE\033[0m  [{label}] model produced no content; entry checks skipped")
+        return
+    ck(f"[{label}] logprobs present", bool(ents), "none")
+    if not ents:
+        return
+    # The last token may straddle the payload end (`}` plus a trailing byte), and it keeps its entry.
+    joined, content = "".join(e["token"] for e in ents).lstrip(), content.strip()
+    ck(f"[{label}] entries reconstruct the content",
+       joined.startswith(content) and len(joined) - len(content) < max(1, len(ents[-1]["token"])),
+       f"{joined[:44]!r} vs {content[:44]!r}")
+    unpaired = [i for i, e in enumerate(ents) for t in e.get("top_logprobs") or []
+                if t["token"] == e["token"] and abs(t["logprob"] - e["logprob"]) > 1e-4]
+    ck(f"[{label}] each entry describes its own token", not unpaired, f"{unpaired[:5]}")
+
+fr = {}
+for kind, rf in (("json_schema", SCHEMA), ("json_object", {"type": "json_object"})):
+    ch = post("/v1/chat/completions", {**FREQ, "response_format": rf})["choices"][0]
+    fr[kind] = ch
+    format_entries_ok(f"{kind} non-stream", (ch.get("logprobs") or {}).get("content") or [],
+                      ch["message"].get("content") or "")
+
+fc, fents = "", []
+for raw in post("/v1/chat/completions", {**FREQ, "response_format": SCHEMA, "stream": True}, stream=True):
+    line = raw.decode().strip()
+    if not line.startswith("data: ") or line == "data: [DONE]":
+        continue
+    for ch in json.loads(line[6:]).get("choices", []):
+        fc += (ch.get("delta") or {}).get("content") or ""
+        fents.extend((ch.get("logprobs") or {}).get("content") or [])
+format_entries_ok("json_schema stream", fents, fc)
+nsents = (fr["json_schema"].get("logprobs") or {}).get("content") or []
+ck("[json_schema stream] same tokens as non-streaming",
+   bool(fents) and [e["token"] for e in fents] == [e["token"] for e in nsents], f"{len(fents)} vs {len(nsents)}")
+
+ch = post("/v1/chat/completions", {**FREQ, "response_format": SCHEMA, "enable_thinking": True,
+                                   "max_tokens": 1000})["choices"][0]
+format_entries_ok("json_schema thinking", (ch.get("logprobs") or {}).get("content") or [],
+                  ch["message"].get("content") or "")
+
+print("── [7b] /v1/completions echo: every prompt token carries its logprob ──")
+# lm-eval's loglikelihood reads sum(token_logprobs[ctxlen:-1]); an echo that drops the
+# prompt rows hands it an empty sum it reports as perplexity 1.
+EPROMPT = "Water boils at one hundred degrees Celsius at sea level. At higher altitudes the boiling point drops."
+ids = post("/tokenize", {"content": EPROMPT})["tokens"]
+EREQ = {"model": MODEL, "prompt": ids, "max_tokens": 1, "temperature": 0, "logprobs": 5, "echo": True}
+r = post("/v1/completions", EREQ)
+elp = r["choices"][0]["logprobs"]
+n = r["usage"]["prompt_tokens"] + r["usage"]["completion_tokens"]
+ck("[echo] one entry per prompt and generated token",
+   all(len(elp[k]) == n for k in ("tokens", "token_logprobs", "top_logprobs", "text_offset")),
+   f"{[len(elp[k]) for k in elp]} vs {n}")
+ck("[echo] the first prompt token is unscored", elp["token_logprobs"][0] is None and elp["top_logprobs"][0] is None)
+ck("[echo] every other logprob is <= 0", all(v <= 1e-6 for v in elp["token_logprobs"][1:]))
+unpaired = [i for i, (t, v, m) in enumerate(zip(elp["tokens"], elp["token_logprobs"], elp["top_logprobs"]))
+            if m and t in m and abs(m[t] - v) > 1e-4]
+ck("[echo] each entry describes its own token", not unpaired, f"{unpaired[:5]}")
+plain = post("/v1/completions", {**EREQ, "echo": False})["choices"][0]["logprobs"]
+ck("[echo] the generated token matches the plain request",
+   elp["tokens"][-1] == plain["tokens"][0] and abs(elp["token_logprobs"][-1] - plain["token_logprobs"][0]) < 1e-4,
+   f"{elp['tokens'][-1]!r} {elp['token_logprobs'][-1]} vs {plain['tokens'][0]!r} {plain['token_logprobs'][0]}")
+# Row alignment: row i is the distribution a plain request on ids[:i] samples from, so their
+# rank-1 entries agree. A shifted row picks other tokens; the median absorbs bf16 logit steps.
+same, deltas = 0, []
+for i in range(1, len(ids)):
+    pt, pv = max(post("/v1/completions", {**EREQ, "prompt": ids[:i], "echo": False})["choices"][0]["logprobs"]["top_logprobs"][0].items(), key=lambda kv: kv[1])
+    et, ev = max(elp["top_logprobs"][i].items(), key=lambda kv: kv[1])
+    if pt == et:
+        same += 1
+        deltas.append(abs(pv - ev))
+deltas.sort()
+ck("[echo] prompt rows hold the distribution a plain request on that prefix samples",
+   same >= 0.8 * (len(ids) - 1) and deltas[len(deltas) // 2] < 0.05,
+   f"rank 1 agrees on {same}/{len(ids) - 1}, median |d| {deltas[len(deltas) // 2] if deltas else None}")
+again = post("/v1/completions", EREQ)["choices"][0]["logprobs"]["token_logprobs"]
+ck("[echo] a repeat (prefix cache warm) returns every row again", again == elp["token_logprobs"],
+   f"{len(again)} vs {len(elp['token_logprobs'])}")
+t = post("/v1/completions", {**EREQ, "prompt": EPROMPT, "logprobs": None})["choices"][0]
+ck("[echo] without logprobs the prompt text leads the completion", t["text"].startswith(EPROMPT) and t["logprobs"] is None,
+   repr(t["text"][:60]))
+try:
+    post("/v1/completions", {**EREQ, "stream": True}).read()
+    ck("[echo] echo + stream is refused by name", False, "got 200")
+except urllib.error.HTTPError as e:
+    ck("[echo] echo + stream is refused by name", e.code == 400 and b"echo" in e.read(), str(e.code))
+
+print("── [8/8] every response body is valid UTF-8 ──")
 ck("no response carried a split multi-byte token as raw bytes", not utf8_bad,
    f"{len(utf8_bad)} bodies failed to decode: {utf8_bad[:2]}")
 

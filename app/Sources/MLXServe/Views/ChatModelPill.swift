@@ -57,7 +57,17 @@ struct ChatModelPill: View {
         if appState.useAppleModel { return .green }
         guard server.status == .running else { return .secondary.opacity(0.5) }
         if server.lanChatModelId != nil { return .green }
-        return server.chatModelInfo == nil ? .orange : .green
+        // The pick is what the next message goes to; a DIFFERENT resident
+        // model does not make the chat ready, the pick loads first.
+        return server.chatModelInfo == nil || !pill.isResident ? .orange : .green
+    }
+
+    /// The pick is local and not in memory while the server runs, so the next
+    /// message waits for its load.
+    private func waitsForLoad(_ pill: ChatModelPillState) -> Bool {
+        !pill.isResident && !pill.isLoading && server.status == .running
+            && server.lanChatModelId == nil && !appState.useAppleModel
+            && appState.selectedModelPath.isEmpty == false
     }
 
     private var selection: Binding<String> {
@@ -134,20 +144,20 @@ struct ChatModelPill: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 5) {
                     Image(systemName: "cpu")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.app(.callout, weight: .medium))
                         .foregroundStyle(.secondary)
                     // The READABLE name (`ModelDisplayName`). The repo id it is
                     // built from stays the identity and is still what the menu
                     // rows carry underneath — this is the label, not a rename.
                     Text(ModelDisplayName.pretty(pill.name))
-                        .font(compact ? .callout.weight(.semibold) : .callout.weight(.medium))
+                        .font(compact ? .app(.callout, weight: .semibold) : .app(.callout, weight: .medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .frame(maxWidth: compact ? Self.compactNameWidth : Self.maxNameWidth,
                                alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.app(.caption2, weight: .semibold))
                         .foregroundStyle(.secondary)
                     if pill.isLoading {
                         // A switch in flight. The dot would say GREEN here —
@@ -163,7 +173,7 @@ struct ChatModelPill: View {
                         // say it with the symbol rather than a dot that only
                         // reports.
                         Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 11))
+                            .font(.app(.subheadline))
                             .foregroundStyle(Color.accentColor)
                     } else {
                         Circle()
@@ -171,7 +181,11 @@ struct ChatModelPill: View {
                             .frame(width: 8, height: 8)
                     }
                 }
-                if let active = activeDownload {
+                if pill.isLoading, let path = appState.loadingModelPath {
+                    LoadProgressBar(progress: LoadProgress.lookup(server.loadProgress, path: path))
+                        .frame(height: 3)
+                        .frame(maxWidth: compact ? Self.compactNameWidth : Self.maxNameWidth)
+                } else if let active = activeDownload {
                     // Deliberately wordless: a hairline that fills. The figures
                     // live in the browser; here it only has to say "something is
                     // arriving, that's why it can't answer yet".
@@ -199,8 +213,11 @@ struct ChatModelPill: View {
         .menuIndicator(.hidden)
         .fixedSize()
         .help(pill.isLoading
-              ? L10n.format("Loading %@…", ModelDisplayName.pretty(pill.name))
-              : L10n.text("Chat model. Click to switch — models on this Mac and any shared by other Macs on your network."))
+              ? L10n.format("Loading %@ · %@", ModelDisplayName.pretty(pill.name),
+                            appState.loadingModelPath.flatMap { LoadProgress.lookup(server.loadProgress, path: $0) }?.label ?? L10n.text("Starting"))
+              : waitsForLoad(pill)
+                ? L10n.format("%@ is not loaded yet. Your next message loads it first.", ModelDisplayName.pretty(pill.name))
+                : L10n.text("Chat model. Click to switch — models on this Mac and any shared by other Macs on your network."))
     }
 
     @ViewBuilder
@@ -208,7 +225,7 @@ struct ChatModelPill: View {
         let pickable = pickableModels
         if pickable.isEmpty && lanChatModels.isEmpty {
             if !AppleFoundationChat.availability.isAvailable {
-                Text("No chat models downloaded")
+                Text("No chat models downloaded").font(.app(.body))
             }
         } else {
             // Same duplicate-name suffixing as the tray: a menu keys its
@@ -248,13 +265,14 @@ struct ChatModelPill: View {
             }
         }
         Divider()
-        Button("Manage Models…") {
+        Button {
             // A MODE of this window now, not a window of its own — so the
             // picker's "manage" route lands beside the picker rather than on
             // top of it. AppState.showModels is the one way in, and it is the
             // LAST row: everything above it is a model you can pick right now.
             appState.showModels()
-        }
+        } label: { Text("Manage Models…")
+            .font(.app(.body)) }
     }
 
     private func row(title: String, tag: String) -> some View {
@@ -262,9 +280,9 @@ struct ChatModelPill: View {
             selection.wrappedValue = tag
         } label: {
             if selection.wrappedValue == tag {
-                Label(L10n.text(title), systemImage: "checkmark")
+                Label(L10n.text(title), systemImage: "checkmark").font(.app(.body))
             } else {
-                Text(L10n.text(title))
+                Text(L10n.text(title)).font(.app(.body))
             }
         }
     }

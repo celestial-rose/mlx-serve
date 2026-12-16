@@ -1,8 +1,8 @@
 class MlxServe < Formula
   desc "Native LLM server for Apple Silicon with OpenAI & Anthropic compatible APIs"
   homepage "https://github.com/ddalcu/mlx-serve"
-  version "26.9.2"
-  sha256 "f2dd5f80d4e50e4ebd57b28e70ce79ed95a657337360784975b610cec50400af"
+  version "26.12.3"
+  sha256 "e50c47e6a0929af277bfd253fcca515332a48a55d23217db6aeb691c4347af0e"
   url "https://github.com/ddalcu/mlx-serve/releases/download/v#{version}/mlx-serve-bin-macos-arm64.tar.gz"
 
   depends_on macos: :sonoma
@@ -14,7 +14,7 @@ class MlxServe < Formula
 
     # Apache-2.0 section 4 wants the license text and the NOTICE attributions to
     # reach whoever receives the binary, and the binary links Apache-2.0 Metal
-    # kernels plus jinja.cpp. Guarded so an older tarball still installs.
+    # kernels. Guarded so an older tarball still installs.
     %w[LICENSE LICENSE-APACHE-2.0 NOTICE].each do |f|
       doc.install f if File.exist?(f)
     end
@@ -29,6 +29,12 @@ class MlxServe < Formula
            "@loader_path/libmlx.dylib",
            "#{libexec}/libmlx.dylib",
            "#{libexec}/libmlxc.dylib"
+
+    # The server also links libmlx directly, through rpaths that reach neither bin/ nor libexec/.
+    system "install_name_tool", "-change",
+           "@rpath/libmlx.dylib",
+           "#{libexec}/libmlx.dylib",
+           "#{bin}/mlx-serve"
 
     # libwebp ships bundled with install_name @executable_path/lib/libwebp.dylib;
     # repoint to libexec since Homebrew splits bin/ and libexec/.

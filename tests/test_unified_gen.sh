@@ -11,6 +11,7 @@
 #
 # Usage: FLUX_MODEL=<dir> CHAT_MODEL=<dir> ./tests/test_unified_gen.sh [port]
 set -uo pipefail
+source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11398}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/zig-out/bin/mlx-serve"
@@ -26,11 +27,7 @@ HUB=~/.cache/huggingface/hub
 "$BIN" --serve --model-dir "$HUB" --port "$PORT" >/tmp/test_unified_server.log 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
-for i in $(seq 1 60); do
-  curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break
-  kill -0 $SRV 2>/dev/null || { echo "FAIL: headless server did not start"; tail -5 /tmp/test_unified_server.log; exit 1; }
-  sleep 1
-done
+srv_wait_health "http://127.0.0.1:$PORT" 60 1 "$SRV" || kill -0 "$SRV" 2>/dev/null || { echo "FAIL: headless server did not start"; tail -5 /tmp/test_unified_server.log; exit 1; }
 
 api() { curl -s -m 600 "http://127.0.0.1:$PORT$1" "${@:2}"; }
 
@@ -50,6 +47,12 @@ m=[x for x in d if x["state"]=="ready" and "image" in x.get("capabilities",[])]
 assert m, "FLUX not ready with image cap: "+json.dumps(d)
 print("PASS: load-model by path -> FLUX ready, capabilities", m[0]["capabilities"])
 '
+
+# 2b. A media 400 carries CORS too, or a browser client sees an opaque failure instead of the message.
+HDRS=$(curl -s -i -m 60 "http://127.0.0.1:$PORT/v1/images/generations" -H 'Content-Type: application/json' -d "{\"model\":\"$FLUX_ID\",\"prompt\":\"\"}")
+echo "$HDRS" | head -1 | grep -q " 400 " && echo "$HDRS" | grep -qi "^Access-Control-Allow-Origin: \*" \
+  || { echo "FAIL: media 400 without CORS header: $(echo "$HDRS" | head -c 300)"; exit 1; }
+echo "PASS: media 400 carries Access-Control-Allow-Origin"
 
 # 3. Generate an image -> valid PNG.
 api /v1/images/generations -X POST -H 'Content-Type: application/json' \

@@ -22,11 +22,11 @@ enum SSEEvent {
 /// Surfacing real HTTP errors instead of the cryptic NSURLErrorDomain -1011. The body snippet is
 /// truncated server output (typically a JSON error from mlx-serve, e.g. "Prompt too long").
 enum APIError: LocalizedError {
-    case badStatus(code: Int, detail: String)
+    case badStatus(code: Int, detail: String, errorType: String? = nil)
 
     var errorDescription: String? {
         switch self {
-        case .badStatus(let code, let detail):
+        case .badStatus(let code, let detail, _):
             // Friendly message for the most common failure: combined system prompt + tools blew past the
             // model's context window. Tool-heavy MCP servers can do this on their own.
             if Self.looksLikeContextOverflow(detail) {
@@ -59,6 +59,18 @@ enum APIError: LocalizedError {
         return s.isEmpty ? "stream start failed" : String(s.prefix(300))
     }
 
+    static func errorType(fromBody data: Data) -> String? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let err = obj["error"] as? [String: Any] else { return nil }
+        if let type = err["type"] as? String, !type.isEmpty { return type }
+        if let code = err["code"] as? String, !code.isEmpty { return code }
+        return nil
+    }
+
+    static func fromHTTP(code: Int, body data: Data) -> APIError {
+        .badStatus(code: code, detail: errorDetail(fromBody: data), errorType: errorType(fromBody: data))
+    }
+
     private static func looksLikeContextOverflow(_ detail: String) -> Bool {
         let lower = detail.lowercased()
         return lower.contains("exceeds maximum context length")
@@ -88,6 +100,24 @@ class APIClient {
     /// a server bound to a specific interface address is still reachable;
     /// wide binds stay on loopback (the no-api-key trust boundary).
     var host: String = "127.0.0.1"
+    /// The `--api-key` the app launched its server with. Every request to that server carries it, so
+    /// `--api-key-strict` (and a bind to one interface, reached off loopback) still answers the app.
+    static var localKey: String {
+        get { keyLock.lock(); defer { keyLock.unlock() }; return launchKey }
+        set { keyLock.lock(); launchKey = newValue; keyLock.unlock() }
+    }
+    nonisolated(unsafe) private static var launchKey = ""
+    private static let keyLock = NSLock()
+
+    /// The key a coding agent the app launches sends: the launch key, else a placeholder loopback ignores.
+    static var agentKey: String { localKey.isEmpty ? "mlx-serve" : localKey }
+
+    /// A request to this app's server, carrying `localKey` when one is set.
+    static func request(_ url: URL) -> URLRequest {
+        var r = URLRequest(url: url)
+        if !localKey.isEmpty { r.setValue("Bearer \(localKey)", forHTTPHeaderField: "Authorization") }
+        return r
+    }
 
     private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -96,7 +126,28 @@ class APIClient {
         config.waitsForConnectivity = true
         return URLSession(configuration: config)
     }()
+    /// For a poll that has to fail at once on a server that is not listening yet: a request on `session`, which waits
+    /// for connectivity, stays pending on a closed port and does not recover when the server comes up.
+    private let pollSession = URLSession(configuration: .ephemeral)
     private let decoder = JSONDecoder()
+
+    /// Tokenizes text with the active local tokenizer. This excludes the chat
+    /// template, so callers also reserve envelope/tool overhead and headroom.
+    func contextTokenCount(port: UInt16, text: String) async throws -> Int {
+        var request = URLRequest(url: serverURL(port: port, path: "/tokenize"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("close", forHTTPHeaderField: "Connection")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["content": text])
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw APIError.badStatus(code: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                                     detail: APIError.errorDetail(fromBody: data))
+        }
+        struct Tokens: Decodable { let tokens: [Int] }
+        return try JSONDecoder().decode(Tokens.self, from: data).tokens.count
+    }
 
     /// Build a URL pointing at the server, honouring `host`. The settings
     /// field is free text, so anything that does not form a valid URL falls
@@ -117,7 +168,7 @@ class APIClient {
 
     func checkHealth(port: UInt16) async throws -> Bool {
         let url = serverURL(port: port, path: "/health")
-        let (data, response) = try await session.data(from: url)
+        let (data, response) = try await session.data(for: APIClient.request(url))
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             return false
         }
@@ -139,11 +190,28 @@ class APIClient {
     /// callers prefer this over `fetchModels(port:)` so the picker UI can
     /// show loaded/unloaded badges per model.
     func fetchAllModels(port: UInt16) async throws -> [ModelInfo] {
-        let url = serverURL(port: port, path: "/v1/models")
-        let (data, _) = try await session.data(from: url)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let dataArr = json["data"] as? [[String: Any]] else { return [] }
-        return dataArr.map { Self.parseModelInfo($0) }
+        try await fetchModelList(port: port).models
+    }
+
+    /// `/v1/models` whole: the rows, the LAN peers that refused us for want of a key, and
+    /// every peer's address.
+    func fetchModelList(port: UInt16) async throws -> (models: [ModelInfo], lanNeedsKey: [String], lanPeers: [String: LanPeer]) {
+        let (data, _) = try await session.data(for: APIClient.request(serverURL(port: port, path: "/v1/models")))
+        return Self.parseModelsBody(data)
+    }
+
+    static func parseModelsBody(_ data: Data) -> (models: [ModelInfo], lanNeedsKey: [String], lanPeers: [String: LanPeer]) {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dataArr = json["data"] as? [[String: Any]] else { return ([], [], [:]) }
+        var peers: [String: LanPeer] = [:]
+        for p in json["lan_peers"] as? [[String: Any]] ?? [] {
+            guard let name = p["name"] as? String else { continue }
+            peers[name] = LanPeer(kind: MachineKind(os: p["os"] as? String ?? "", model: p["model"] as? String ?? ""),
+                                  leads: p["leads"] as? String ?? "", joined: p["joined"] as? Bool ?? false,
+                                  url: (p["url"] as? String).flatMap(URL.init(string:)),
+                                  freeBytes: Int64(p["free_mib"] as? Int ?? 0) << 20)
+        }
+        return (dataArr.map { parseModelInfo($0) }, json["lan_needs_key"] as? [String] ?? [], peers)
     }
 
     // Internal (not private) so unit tests can exercise the capability/meta
@@ -176,9 +244,17 @@ class APIClient {
         // never be true without supportsVision, since video piggybacks the
         // same vision tower server-side.
         let supportsVideo = supportsVision && mods.contains("video")
+        // A model that answers in speech itself (LFM3-Audio / Omni): its own voice replaces dictation + TTS.
+        let speaks = (first["output_modalities"] as? [String] ?? []).contains("audio")
         // Encoder-only entries advertise "embeddings" even as unloaded stubs
         // (the server peeks model_type at discovery); architecture is the
         // belt-and-suspenders signal for loaded entries.
+        let yarn = meta["yarn"] as? [String: Any]
+        var yarnJSON: String?
+        if let ov = yarn?["overrides"] as? [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: ov, options: [.sortedKeys]) {
+            yarnJSON = String(data: data, encoding: .utf8)
+        }
         let supportsEmbeddings = caps.contains("embeddings")
             || (meta["architecture"] as? String) == "bert"
         return ModelInfo(
@@ -189,6 +265,8 @@ class APIClient {
             vocabSize: meta["vocab_size"] as? Int ?? 0,
             contextLength: meta["context_length"] as? Int ?? 0,
             modelMaxTokens: meta["model_max_tokens"] as? Int ?? 0,
+            yarnOverrides: yarnJSON,
+            yarnWindow: yarn?["window"] as? Int ?? 0,
             architecture: meta["architecture"] as? String ?? "",
             engineName: meta["engine"] as? String ?? "",
             isMoE: meta["is_moe"] as? Bool ?? false,
@@ -196,11 +274,16 @@ class APIClient {
             supportsVision: supportsVision,
             supportsVideo: supportsVideo,
             supportsEmbeddings: supportsEmbeddings,
+            speaks: speaks,
+            voices: first["voices"] as? [String] ?? [],
             capabilities: caps,
             drafterLoaded: meta["drafter_loaded"] as? Bool ?? false,
             drafterPath: meta["drafter_path"] as? String,
+            drafterStone: (meta["drafter_path"] as? String).flatMap { DrafterGems.readConfig($0) }.flatMap { DrafterGems.stone(drafterConfig: $0) },
             mtpLoaded: meta["mtp_loaded"] as? Bool ?? false,
+            qwen4Prefill: (meta["qwen4_w8a8"] as? String).flatMap(Qwen4Prefill.init(rawValue:)),
             mtpAvailable: meta["mtp_available"] as? Bool,
+            specExact: meta["spec_exact"] as? Bool,
             kvQuant: meta["kv_quant"] as? String ?? "",
             loaded: topLoaded,
             state: topState,
@@ -213,7 +296,10 @@ class APIClient {
             recTopP: meta["gen_top_p"] as? Double,
             recTopK: meta["gen_top_k"] as? Int,
             lanPeer: (first["lan_peer"] as? String) ?? (first["provider"] as? String),
-            provider: first["provider"] as? String
+            provider: first["provider"] as? String,
+            agentBudget: AgentBudget.parse(first["agent_budget"]),
+            modality: first["modality"] as? String,
+            engines: first["engines"] as? [String] ?? []
         )
     }
 
@@ -226,21 +312,20 @@ class APIClient {
     /// side-load must NOT carry it — it loads BESIDE the chat model, and
     /// stealing the default would re-route every aliased chat request to a
     /// model that 400s them.
-    static func loadModelBody(id: String, drafterPath: String?, setDefault: Bool) -> [String: Any] {
+    static func loadModelBody(id: String, setDefault: Bool) -> [String: Any] {
         var body: [String: Any] = ["model": id]
-        if let drafterPath { body["drafter_path"] = drafterPath }
         if setDefault { body["default"] = true }
         return body
     }
 
-    func loadModel(port: UInt16, id: String, drafterPath: String? = nil, setDefault: Bool = false) async throws -> ModelInfo {
+    func loadModel(port: UInt16, id: String, setDefault: Bool = false) async throws -> ModelInfo {
         let url = serverURL(port: port, path: "/v1/load-model")
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // Load can take 10–60 s on a fresh model; raise above the default.
         request.timeoutInterval = 180
-        let body = Self.loadModelBody(id: id, drafterPath: drafterPath, setDefault: setDefault)
+        let body = Self.loadModelBody(id: id, setDefault: setDefault)
         // withoutEscapingSlashes: `id` may be an absolute path (the
         // auto-downloaded encoder registers by path) — keep it readable in
         // logs. The server unescapes either form.
@@ -248,8 +333,7 @@ class APIClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let modelObj = json["model"] as? [String: Any] else {
@@ -266,7 +350,7 @@ class APIClient {
     /// only walks the roots at startup). Add-only and idempotent server-side.
     func reloadProviders(port: UInt16) async throws {
         let url = serverURL(port: port, path: "/v1/providers/reload")
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         let (data, response) = try await session.data(for: request)
@@ -278,7 +362,7 @@ class APIClient {
 
     func providerStatus(port: UInt16) async throws -> [ProviderStatus] {
         let url = serverURL(port: port, path: "/v1/providers")
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.timeoutInterval = 10
         let (data, _) = try await session.data(for: request)
         return ProviderStatus.decodeList(data)
@@ -286,7 +370,7 @@ class APIClient {
 
     func rescanModels(port: UInt16) async throws {
         let url = serverURL(port: port, path: "/v1/models/rescan")
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.timeoutInterval = 30
         let (_, response) = try await session.data(for: request)
@@ -295,18 +379,35 @@ class APIClient {
         }
     }
 
-    func unloadModel(port: UInt16, id: String) async throws {
+    /// `GET /v1/load-progress`: every model mid-load, by path.
+    func loadProgress(port: UInt16) async throws -> [String: LoadProgress] {
+        var request = APIClient.request(serverURL(port: port, path: "/v1/load-progress"))
+        request.timeoutInterval = 5
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw APIError.badStatus(code: (response as? HTTPURLResponse)?.statusCode ?? -1, detail: "")
+        }
+        return LoadProgress.parse(data)
+    }
+
+    static func unloadModelBody(id: String, ifIdle: Bool = false) -> [String: Any] {
+        var body: [String: Any] = ["model": id]
+        if ifIdle { body["if_idle"] = true }
+        return body
+    }
+
+    func unloadModel(port: UInt16, id: String, ifIdle: Bool = false) async throws {
         let url = serverURL(port: port, path: "/v1/unload-model")
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 120
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["model": id], options: [.withoutEscapingSlashes])
+        let body = Self.unloadModelBody(id: id, ifIdle: ifIdle)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
     }
 
@@ -320,7 +421,7 @@ class APIClient {
                 do {
                     var body = json
                     body["stream"] = true
-                    var req = URLRequest(url: serverURL(port: port, path: path))
+                    var req = APIClient.request(serverURL(port: port, path: path))
                     req.httpMethod = "POST"
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -342,7 +443,7 @@ class APIClient {
                             raw.append(b)
                             if raw.count > 2048 { break }
                         }
-                        throw APIError.badStatus(code: code, detail: APIError.errorDetail(fromBody: raw))
+                        throw APIError.fromHTTP(code: code, body: raw)
                     }
                     for try await line in bytes.lines {
                         guard line.hasPrefix("data: ") else { continue }
@@ -366,7 +467,7 @@ class APIClient {
     /// Returns one vector per input, in input order.
     func embeddings(port: UInt16, model: String, input: [String]) async throws -> [[Double]] {
         let url = serverURL(port: port, path: "/v1/embeddings")
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // First call may cold-load the encoder model (seconds, not minutes).
@@ -377,8 +478,7 @@ class APIClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rows = json["data"] as? [[String: Any]] else {
@@ -396,14 +496,19 @@ class APIClient {
         /// tables applied), which the UI reads as "nothing to show".
         let specCost: SpecCostInfo?
         let batching: BatchingInfo?
+        let cluster: ClusterInfo?
+        /// Moves whenever `/v1/models` would read differently; nil from older servers.
+        let registryGeneration: UInt64?
     }
 
     func fetchProps(port: UInt16) async throws -> PropsSnapshot? {
         let url = serverURL(port: port, path: "/props")
-        let (data, _) = try await session.data(from: url)
+        let (data, _) = try await session.data(for: APIClient.request(url))
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let mem = json["memory"] as? [String: Any] else { return nil }
-        return PropsSnapshot(memory: MemoryInfo.parse(mem), specCost: SpecCostInfo.parse(json), batching: BatchingInfo.parse(json))
+        return PropsSnapshot(memory: MemoryInfo.parse(mem), specCost: SpecCostInfo.parse(json), batching: BatchingInfo.parse(json),
+                             cluster: ClusterInfo.parse(json),
+                             registryGeneration: (json["registry_generation"] as? NSNumber)?.uint64Value)
     }
 
     /// The whole `/props` document. Settings are per MODEL and the bare
@@ -416,7 +521,7 @@ class APIClient {
         var components = URLComponents(url: serverURL(port: port, path: "/props"), resolvingAgainstBaseURL: false)
         components?.queryItems = model.map { [URLQueryItem(name: "model", value: $0)] }
         let url = components?.url ?? serverURL(port: port, path: "/props")
-        let (data, _) = try await session.data(from: url)
+        let (data, _) = try await session.data(for: APIClient.request(url))
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
@@ -424,7 +529,7 @@ class APIClient {
     /// `--metrics`, which reads as nil (the tray hides the rows).
     func fetchThroughput(port: UInt16) async throws -> ThroughputSnapshot? {
         let url = serverURL(port: port, path: "/metrics.json")
-        let (data, response) = try await session.data(from: url)
+        let (data, response) = try await pollSession.data(for: APIClient.request(url))
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         return ThroughputSnapshot.parse(json, at: Date().timeIntervalSinceReferenceDate)
@@ -473,7 +578,7 @@ class APIClient {
         timeout: TimeInterval = 900
     ) async throws -> CompletionTimings {
         let url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions")!
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         // A cold load on a large checkpoint is minutes, and a 128-token decode
@@ -497,8 +602,7 @@ class APIClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
-            let snippet = String(data: data, encoding: .utf8)?.prefix(300) ?? ""
-            throw APIError.badStatus(code: code, detail: String(snippet))
+            throw APIError.fromHTTP(code: code, body: data)
         }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw URLError(.cannotParseResponse)
@@ -568,6 +672,28 @@ class APIClient {
         var reasoningBudget: Int? = nil
         var enablePLD: Bool? = nil
         var enableDrafter: Bool? = nil
+        var inheritGeneration = false
+        var temperatureOverride: Double? = nil
+        var maxTokensOverride: Int? = nil
+
+        func applyGeneration(to body: inout [String: Any], maxTokens: Int, temperature: Double,
+                             enableThinking: Bool, effort: String?) {
+            if inheritGeneration {
+                body["temperature"] = temperatureOverride
+                body["max_tokens"] = maxTokensOverride
+                body["top_p"] = topP
+            } else {
+                body["temperature"] = temperature
+                body["top_p"] = topP ?? 0.95
+                if maxTokens > 0 { body["max_tokens"] = maxTokens }
+            }
+            if inheritGeneration || enableThinking { body["enable_thinking"] = enableThinking }
+            body["reasoning_effort"] = effort
+            body["top_k"] = topK
+            body["repeat_penalty"] = repeatPenalty
+            body["presence_penalty"] = presencePenalty
+            body["reasoning_budget_tokens"] = reasoningBudget
+        }
 
         static let none = RequestDefaults()
 
@@ -676,6 +802,30 @@ class APIClient {
         }
     }
 
+    static func chatRequestBody(messages: [[String: Any]], maxTokens: Int, temperature: Double,
+                                enableThinking: Bool, reasoningEffort: String? = nil,
+                                tools: [[String: Any]]? = nil, toolsJSON: String? = nil,
+                                defaults: RequestDefaults = .none, modelId: String? = nil,
+                                continueFinalMessage: Bool = false) throws -> Data {
+        var body: [String: Any] = [
+            "model": modelId ?? "mlx-serve", "messages": messages,
+            "stream": true, "stream_options": ["include_usage": true],
+        ]
+        defaults.applyGeneration(to: &body, maxTokens: maxTokens, temperature: temperature,
+                                 enableThinking: enableThinking, effort: reasoningEffort)
+        if continueFinalMessage { body["continue_final_message"] = true }
+        if let value = defaults.enablePLD { body["enable_pld"] = value }
+        if let value = defaults.enableDrafter { body["enable_drafter"] = value }
+        if toolsJSON == nil, let tools { body["tools"] = tools }
+        let data = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
+        guard let toolsJSON else { return data }
+        // Keep the tool schema's property order while sharing generation fields with plain chat.
+        var spliced = String(decoding: data, as: UTF8.self)
+        spliced.removeLast()
+        spliced += ",\"tools\":\(toolsJSON)}"
+        return Data(spliced.utf8)
+    }
+
     private func performStream(
         port: UInt16,
         messages: [[String: Any]],
@@ -691,78 +841,16 @@ class APIClient {
         continuation: AsyncThrowingStream<SSEEvent, Error>.Continuation
     ) async throws {
         let url = serverURL(port: port, path: "/v1/chat/completions")
-        var request = URLRequest(url: url)
+        var request = APIClient.request(url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("close", forHTTPHeaderField: "Connection")
         request.timeoutInterval = 300
 
-        // Effective top_p: use the user's saved default when set, else 0.95.
-        // (`top_p` is special — it has a sane non-disabled default we want to
-        // keep on every request.)
-        let effectiveTopP = defaults.topP ?? 0.95
-
-        // Plan 05 Phase G — pin the request to the user's selected model
-        // when known. Defaults to "mlx-serve" which the server resolves
-        // to its default loaded model (matches pre-Phase-G behavior).
-        let effectiveModelId = modelId ?? "mlx-serve"
-        if let toolsJSON {
-            // Splice pre-serialized tools JSON to preserve property key order
-            let messagesData = try JSONSerialization.data(withJSONObject: messages)
-            guard let messagesStr = String(data: messagesData, encoding: .utf8) else {
-                continuation.finish(throwing: URLError(.cannotParseResponse))
-                return
-            }
-            let escapedModelId = effectiveModelId
-                .replacingOccurrences(of: "\\", with: "\\\\")
-                .replacingOccurrences(of: "\"", with: "\\\"")
-            var parts = [
-                "\"model\":\"\(escapedModelId)\"",
-                "\"messages\":\(messagesStr)",
-                "\"temperature\":\(temperature)",
-                "\"top_p\":\(effectiveTopP)",
-                "\"stream\":true",
-                "\"stream_options\":{\"include_usage\":true}",
-            ]
-            // maxTokens <= 0 means "Auto": omit the field so the server pegs
-            // generation to the remaining context window.
-            if maxTokens > 0 { parts.append("\"max_tokens\":\(maxTokens)") }
-            if enableThinking { parts.append("\"enable_thinking\":true") }
-            if let v = reasoningEffort { parts.append("\"reasoning_effort\":\"\(v)\"") }
-            if let v = defaults.topK { parts.append("\"top_k\":\(v)") }
-            if let v = defaults.repeatPenalty { parts.append("\"repeat_penalty\":\(v)") }
-            if let v = defaults.presencePenalty { parts.append("\"presence_penalty\":\(v)") }
-            if let v = defaults.reasoningBudget { parts.append("\"reasoning_budget\":\(v)") }
-            if let v = defaults.enablePLD { parts.append("\"enable_pld\":\(v)") }
-            if let v = defaults.enableDrafter { parts.append("\"enable_drafter\":\(v)") }
-            parts.append("\"tools\":\(toolsJSON)")
-            request.httpBody = "{\(parts.joined(separator: ","))}".data(using: .utf8)
-        } else {
-            var body: [String: Any] = [
-                "model": effectiveModelId,
-                "messages": messages,
-                "temperature": temperature,
-                "top_p": effectiveTopP,
-                "stream": true,
-                "stream_options": ["include_usage": true],
-            ]
-            // maxTokens <= 0 means "Auto": omit so the server pegs to context.
-            if maxTokens > 0 { body["max_tokens"] = maxTokens }
-            if enableThinking { body["enable_thinking"] = true }
-            if continueFinalMessage { body["continue_final_message"] = true }
-            if let v = reasoningEffort { body["reasoning_effort"] = v }
-            if let v = defaults.topK { body["top_k"] = v }
-            if let v = defaults.repeatPenalty { body["repeat_penalty"] = v }
-            if let v = defaults.presencePenalty { body["presence_penalty"] = v }
-            if let v = defaults.reasoningBudget { body["reasoning_budget"] = v }
-            if let v = defaults.enablePLD { body["enable_pld"] = v }
-            if let v = defaults.enableDrafter { body["enable_drafter"] = v }
-            if let tools { body["tools"] = tools }
-            // withoutEscapingSlashes: same rationale as loadModel — a LAN model
-            // id ("ddalcu/…@peer") escaped to `\/` misses the peer-table
-            // byte-compare (live 404 "no longer shares this model").
-            request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
-        }
+        request.httpBody = try Self.chatRequestBody(messages: messages, maxTokens: maxTokens,
+            temperature: temperature, enableThinking: enableThinking, reasoningEffort: reasoningEffort,
+            tools: tools, toolsJSON: toolsJSON, defaults: defaults, modelId: modelId,
+            continueFinalMessage: continueFinalMessage)
 
         let streamStart = Date()
         let (bytes, response) = try await session.bytes(for: request)

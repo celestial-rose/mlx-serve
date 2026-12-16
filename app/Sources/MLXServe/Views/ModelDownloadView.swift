@@ -31,9 +31,9 @@ struct ModelDownloadRow: View {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(L10n.text(option.displayName))
-                        .font(.caption.weight(.medium))
+                        .font(.app(.caption).weight(.medium))
                     Text(L10n.text(option.sizeEstimate))
-                        .font(.caption2)
+                        .font(.app(.caption2))
                         .foregroundStyle(.tertiary)
                 }
                 Spacer()
@@ -41,41 +41,39 @@ struct ModelDownloadRow: View {
                 if isReady {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                        .font(.caption)
-                } else if let state, state.status == .downloading {
+                        .font(.app(.caption))
+                } else if let state, state.status == .downloading || state.status == .paused {
                     HStack(spacing: 6) {
                         VStack(alignment: .trailing, spacing: 1) {
                             ProgressView(value: state.progress)
                                 .frame(width: 60)
-                            Text("\(state.percentFormatted) \(state.speedFormatted)")
-                                .font(.system(size: 8).monospacedDigit())
+                            Text("\(state.percentFormatted) \(state.status == .paused ? L10n.text("Paused") : state.speedFormatted)")
+                                .font(.app(.caption2).monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        Button {
-                            downloads.cancel(option.repoId)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .font(.caption)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Cancel download")
+                        TransferControls(paused: state.status == .paused,
+                                         onPause: { downloads.pause(option.repoId) },
+                                         onResume: startDownload,
+                                         onCancel: { downloads.cancel(option.repoId) })
+                            .font(.app(.caption))
                     }
                 } else if let state, state.status == .completed {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                        .font(.caption)
+                        .font(.app(.caption))
                 } else if let state, state.status == .failed {
-                    Button(L10n.text(downloads.hasPartialDownload(option.repoId) ? "Resume" : "Retry")) {
+                    Button {
                         startDownload()
-                    }
-                    .font(.caption)
+                    } label: { Text(L10n.text(downloads.hasPartialDownload(option.repoId) ? "Resume" : "Retry"))
+                        .font(.app(.body)) }
+                    .font(.app(.caption))
                     .controlSize(.mini)
                 } else {
-                    Button(L10n.text(downloads.hasPartialDownload(option.repoId) ? "Resume" : "Download")) {
+                    Button {
                         startDownload()
-                    }
-                    .font(.caption)
+                    } label: { Text(L10n.text(downloads.hasPartialDownload(option.repoId) ? "Resume" : "Download"))
+                        .font(.app(.body)) }
+                    .font(.app(.caption))
                     .controlSize(.mini)
                 }
             }
@@ -83,14 +81,14 @@ struct ModelDownloadRow: View {
             // Status text for active downloads
             if let state, state.status == .downloading, !state.statusText.isEmpty {
                 Text("[\(state.fileIndex)/\(state.fileCount)] \(state.statusText)")
-                    .font(.system(size: 9))
+                    .font(.app(.caption2))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
             if let state, state.status == .failed, let error = state.error {
                 Text(error)
-                    .font(.system(size: 9))
+                    .font(.app(.caption2))
                     .foregroundStyle(.red)
                     .lineLimit(2)
             }
@@ -98,7 +96,7 @@ struct ModelDownloadRow: View {
         .padding(.vertical, 3)
     }
 
-    /// Kick off a download, picking the GGUF single-file path for ds4-backed
+    /// Kick off a download, picking the GGUF single-file path for GGUF
     /// entries and the standard safetensors-tree path for everything else.
     /// The tracked-task wrappers handle cancellation; `refreshModels` runs
     /// after completion, failure, or cancel so the picker stays in sync.

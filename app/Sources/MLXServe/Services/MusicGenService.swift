@@ -18,6 +18,9 @@ final class MusicGenService: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var recent: [String] = []
     @Published private(set) var log: [String] = []
+    /// The ABC score the last YuE2 song was rendered from, for the pane's
+    /// "use last score" button; nil until a score-planning model finishes.
+    @Published private(set) var lastScore: String?
 
     private var task: Task<Void, Never>?
     private let api = APIClient()
@@ -37,18 +40,25 @@ final class MusicGenService: ObservableObject {
         // Sticky settings outlive a model switch: clamp the duration into THIS
         // model's server-valid range rather than earn a 400.
         let range = request.model.durationRange
-        let duration = Int(min(max(Double(request.durationSeconds), range.lowerBound), range.upperBound))
+        var duration = Int(min(max(Double(request.durationSeconds), range.lowerBound), range.upperBound))
         var body: [String: Any] = [
             "model": modelName,
             "prompt": request.prompt,
-            "duration_seconds": duration,
             "stream": true,
         ]
+        // YuE2's duration is a cap the model ends the song before. Auto sends none (the server's own
+        // ceiling applies); a set length gets grace so the last line can finish rather than be cut.
+        if request.model.endsOwnSong {
+            duration = min(duration + Self.lengthGrace(duration), Int(range.upperBound))
+        }
+        if !(request.model.supportsAutoLength && request.autoLength) { body["duration_seconds"] = duration }
         // `instrumental` and lyrics are a named 400 on BOTH backends, so the
         // flag WINS here rather than letting the pair reach the server. On
         // Music 3 an omitted lyrics field is the only spelling of "no words"
         // that is accepted at all.
-        if request.instrumental {
+        // YuE2 has no wordless mode (a named 400), so a flag left over from
+        // another model's session yields to the lyrics.
+        if request.instrumental && request.model.supportsInstrumental {
             body["instrumental"] = true
         } else {
             let lyrics = request.lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -103,6 +113,18 @@ final class MusicGenService: ObservableObject {
                 break
             }
         }
+        // The plan mode and any hand-written score are YuE2's; an edited score
+        // needs a plan that reads one, so `off` drops it.
+        if request.model.supportsScore {
+            body["cot"] = request.plan.rawValue
+            let abc = request.score.trimmingCharacters(in: .whitespacesAndNewlines)
+            if request.plan != .off, !abc.isEmpty { body["abc"] = abc }
+        }
+        if request.model.supportsSampling {
+            if let v = request.cfgScale { body["cfg_scale"] = min(max(v, MusicModelPreset.cfgRange.lowerBound), MusicModelPreset.cfgRange.upperBound) }
+            if let v = request.temperature { body["temperature"] = min(max(v, MusicModelPreset.temperatureRange.lowerBound), MusicModelPreset.temperatureRange.upperBound) }
+            if let v = request.topK { body["top_k"] = min(max(v, MusicModelPreset.topKRange.lowerBound), MusicModelPreset.topKRange.upperBound) }
+        }
         // -1 = fresh random seed, resolved HERE so the log can show it.
         body["seed"] = request.seed >= 0 ? request.seed : Int.random(in: 0..<1_000_000_000)
         return body
@@ -119,10 +141,21 @@ final class MusicGenService: ObservableObject {
         ]
         // A setting that changed the output but not the sidecar is a silent
         // setting — the .txt is what makes a track reproducible.
-        if request.instrumental { lines.append("instrumental: true") }
+        if request.instrumental && request.model.supportsInstrumental { lines.append("instrumental: true") }
+        if request.model.supportsScore {
+            lines.append("score: \(request.plan.rawValue)")
+            if request.plan != .off, !request.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                lines.append("score_source: edited")
+            }
+        }
         if request.model.supportsSteps, let steps = request.steps {
             let r = request.model.stepsRange
             lines.append("steps: \(min(max(steps, r.lowerBound), r.upperBound))")
+        }
+        if request.model.supportsSampling {
+            if let v = request.cfgScale { lines.append("cfg_scale: \(v)") }
+            if let v = request.temperature { lines.append("temperature: \(v)") }
+            if let v = request.topK { lines.append("top_k: \(v)") }
         }
         if request.model.supportsTempoAndKey {
             if let bpm = request.bpm { lines.append("bpm: \(bpm)") }
@@ -151,7 +184,8 @@ final class MusicGenService: ObservableObject {
         var out = lines.joined(separator: "\n")
         out += "\n\n# Style prompt\n" + request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let lyr = request.lyrics.trimmingCharacters(in: .whitespacesAndNewlines)
-        out += "\n\n# Lyrics\n" + (request.instrumental || lyr.isEmpty ? "[Instrumental]" : lyr)
+        let wordless = request.instrumental && request.model.supportsInstrumental
+        out += "\n\n# Lyrics\n" + (wordless || lyr.isEmpty ? "[Instrumental]" : lyr)
         return out + "\n"
     }
 
@@ -185,6 +219,15 @@ final class MusicGenService: ObservableObject {
         (wavPath as NSString).deletingPathExtension + ".txt"
     }
 
+    /// Seconds a YuE2 length cap is stretched by: a few seconds past the asked length is fine, a lyric
+    /// cut mid-word is not.
+    nonisolated static func lengthGrace(_ seconds: Int) -> Int { max(10, seconds / 4) }
+
+    /// `<track>.wav` → `<track>.abc`: the score a planning model rendered from.
+    nonisolated static func scorePath(forWav wavPath: String) -> String {
+        (wavPath as NSString).deletingPathExtension + ".abc"
+    }
+
     /// Generate through the ONE main server: ensure running (headless if
     /// needed), load the music model on demand, stream
     /// `/v1/audio/music-generations`, then unload unless "Keep loaded" is set.
@@ -204,7 +247,7 @@ final class MusicGenService: ObservableObject {
            let dir = ServerManager.resolveModelDir(repo: request.model.repo),
            Self.coverWeightsMissing(packDir: dir) {
             task?.cancel()
-            phase = .running(step: 0, total: 0, message: "Downloading cover weights (\(Self.coverWeightsFile))…")
+            phase = .running(step: 0, total: 0, message: L10n.format("Downloading cover weights (%@)…", Self.coverWeightsFile))
             downloads.startPackFile(repoId: request.model.repo, fileName: Self.coverWeightsFile) { [weak self] in
                 self?.generate(request, server: server)
             }
@@ -221,8 +264,9 @@ final class MusicGenService: ObservableObject {
         }
 
         task?.cancel()
-        phase = .running(step: 0, total: 3, message: "Loading model…")
+        phase = .running(step: 0, total: 3, message: L10n.text("Loading model…"))
         log = []
+        lastScore = nil
 
         let outputPath = Self.makeOutputPath(prompt: request.prompt)
         let keep = request.keepResident
@@ -242,6 +286,7 @@ final class MusicGenService: ObservableObject {
                 // SSE stages: encode (conditioning) → diffuse (8 turbo steps)
                 // → decode (VAE chunks); the `complete` event carries the WAV.
                 var wav: Data? = nil
+                var score: String? = nil
                 let reqJson = Self.requestBody(request, modelName: modelId, refAudioB64: refB64, srcAudioB64: srcB64)
                 let resolvedSeed = reqJson["seed"] as? Int ?? request.seed
                 for try await ev in api.streamGeneration(
@@ -251,18 +296,23 @@ final class MusicGenService: ObservableObject {
                     case "progress":
                         let step = ev["step"] as? Int ?? 0
                         let total = ev["total"] as? Int ?? 0
-                        let stage = ev["stage"] as? String ?? "Generating"
+                        let stage = ev["stage"] as? String ?? L10n.text("Generating")
                         let label: String
                         switch stage {
-                        case "encode", "prefill": label = "Encoding prompt…"
+                        case "encode", "prefill": label = L10n.text("Encoding prompt…")
                         case "frames": label = "Composing (frame \(step)/\(total))…"
+                        case "abc": label = L10n.text("Writing the score…")
+                        case "semantic": label = L10n.format("Composing (%d s so far)…", step / 25)
+                        case "song": label = L10n.format("Composing (%d s so far)…", step)
+                        case "nar": label = "Rendering (step \(step)/\(total))…"
                         case "diffuse": label = "Composing (step \(step)/\(total))…"
                         case "decode": label = "Rendering audio (\(step)/\(total))…"
-                        default: label = "\(stage)…"
+                        default: label = L10n.format("%@…", L10n.text(stage))
                         }
                         phase = .running(step: step, total: total, message: label)
                     case "complete":
-                        if let b64 = ev["data"] as? String { wav = Data(base64Encoded: b64) }
+                        if let b64 = ev["data"] as? String { wav = await offMain { Data(base64Encoded: b64) } }
+                        score = ev["abc"] as? String
                     case "error":
                         await releaseIfNeeded()
                         phase = .failed(ev["message"] as? String ?? "Music generation failed.")
@@ -271,6 +321,7 @@ final class MusicGenService: ObservableObject {
                         break
                     }
                 }
+                try Task.checkCancellation()
                 await releaseIfNeeded()
                 guard let wav, wav.count > 44 else {
                     phase = .failed("Server returned an empty audio response.")
@@ -282,6 +333,11 @@ final class MusicGenService: ObservableObject {
                 let settings = Self.settingsText(request, resolvedSeed: resolvedSeed, modelName: modelId)
                 try? settings.write(to: URL(fileURLWithPath: Self.sidecarPath(forWav: outputPath)),
                                     atomically: true, encoding: .utf8)
+                if let score {
+                    try? score.write(to: URL(fileURLWithPath: Self.scorePath(forWav: outputPath)),
+                                     atomically: true, encoding: .utf8)
+                    lastScore = score
+                }
                 phase = .completed(path: outputPath)
                 insertRecent(outputPath)
             } catch is CancellationError {
@@ -329,6 +385,7 @@ final class MusicGenService: ObservableObject {
         }
         do {
             var wav: Data? = nil
+            var score: String? = nil
             let reqJson = Self.requestBody(request, modelName: modelId, refAudioB64: refB64)
             let resolvedSeed = reqJson["seed"] as? Int ?? request.seed
             for try await ev in api.streamGeneration(
@@ -337,13 +394,15 @@ final class MusicGenService: ObservableObject {
                 case .progress(let step, let total, let stage):
                     report(step, total, MediaSSE.stageLabel(stage))
                 case .complete:
-                    if let b64 = ev["data"] as? String { wav = Data(base64Encoded: b64) }
+                    if let b64 = ev["data"] as? String { wav = await offMain { Data(base64Encoded: b64) } }
+                    score = ev["abc"] as? String
                 case .failed(let m):
                     throw MediaGenError.server(m)
                 case .ignored:
                     break
                 }
             }
+            try Task.checkCancellation()
             guard let wav, wav.count > 44 else {
                 throw MediaGenError.server("Server returned an empty audio response.")
             }
@@ -351,6 +410,10 @@ final class MusicGenService: ObservableObject {
             try? Self.settingsText(request, resolvedSeed: resolvedSeed, modelName: modelId)
                 .write(to: URL(fileURLWithPath: Self.sidecarPath(forWav: outputPath)),
                        atomically: true, encoding: .utf8)
+            if let score {
+                try? score.write(to: URL(fileURLWithPath: Self.scorePath(forWav: outputPath)),
+                                 atomically: true, encoding: .utf8)
+            }
             await releaseIfNeeded()
             return outputPath
         } catch {
@@ -377,19 +440,6 @@ final class MusicGenService: ObservableObject {
     /// Slug + dated `.wav` path under `musicRoot`, mirroring the audio output
     /// layout. `internal static` so a unit test can pin the slug contract.
     nonisolated static func makeOutputPath(prompt: String) -> String {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd"
-        let day = df.string(from: Date())
-        let dayDir = (MediaStorage.musicRoot as NSString).appendingPathComponent(day)
-        try? FileManager.default.createDirectory(atPath: dayDir, withIntermediateDirectories: true)
-        let tf = DateFormatter()
-        tf.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let slug = prompt
-            .lowercased()
-            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-            .prefix(40)
-        let filename = "\(tf.string(from: Date()))_\(slug).wav"
-        return (dayDir as NSString).appendingPathComponent(filename)
+        MediaStorage.datedPath(root: MediaStorage.musicRoot, prompt: prompt, ext: "wav")
     }
 }

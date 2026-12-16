@@ -1,43 +1,22 @@
 #!/usr/bin/env bash
-# REAL community LoRAs, downloaded from the Hub, asserting the renders are
-# USABLE — not merely different.
+# test_real_loras.sh — REAL community LoRAs off the Hub, asserting renders are USABLE, not merely different (the
+# synthetic maths of test_multi_lora.sh is satisfied by static). Four backends x (baseline -> adapter A -> A+B): each
+# render under the tests/lora_noise.py bar, each step differing from the last, the RESOLVED scale equal to what the
+# file declares, the attach line's adapter count. klein-4B (Norod78: BFL fused-QKV keys, no alpha -> 1.0), klein-9B
+# (linoyts dreambooth + Delight: alpha 4 / r 32 inside one JSON metadata string, the red-on-revert row), klein LoKr
+# (PEFT and SimpleTuner, each stacked on a LoRA; every module loads as a LoKr), Krea-2
+# (gokaygokay Realism: PEFT prefix + flat metadata; krea darkbrush: none; a ComfyUI LoKr on darkbrush), LTX-2.3
+# (joyfox + Cseti: the video path).
+# H3's real adapter (Turbo) stays in test_multi_lora.sh.
 #
-# `test_multi_lora.sh` proves the stacking MATHS exactly (d+d == 2d, byte for
-# byte) with synthetic adapters, and every one of its checks stayed green while
-# a real adapter rendered pure static: its alpha lived in the safetensors
-# `__metadata__` (PEFT) instead of a per-module `.alpha` tensor (kohya), so it
-# ran at 1.0 = rank/alpha = 8x too strong. Bytes changed, deltas summed, noise.
+#   ./tests/test_real_loras.sh [port]
 #
-# So this suite downloads what people actually publish and looks at the result.
-# What each row uniquely covers:
-#
-#   klein-4B   Norod78 vintage-book-cover + old-gods — BFL `diffusion_model.
-#              double_blocks.N.img_attn.qkv` keys, i.e. the FUSED-QKV fan-out
-#              and third-split on a real file. No alpha anywhere (baked into
-#              the weights) -> scale 1.0.
-#   klein-9B   linoyts dreambooth + Delight — THE alpha fix. Both declare
-#              alpha 4 / r 32 inside a JSON document held in one metadata
-#              string; before the fix both ran at 1.0 and the dreambooth one
-#              was static.
-#   krea-2     gokaygokay Realism (flat `lora_alpha`/`lora_rank` metadata,
-#              PEFT `base_model.model.` prefix) + krea darkbrush (NO metadata
-#              at all, `transformer.` prefix, krea aliases like `img_in`).
-#   ltx-2.3    joyfox Transition + Cseti CrossView-Warp — the video path,
-#              `diffusion_model.` prefix, no metadata. (The plan named
-#              Lightricks IC-LoRA-HDR; that repo is gated and 403s even with a
-#              token, so an ungated IC-LoRA stands in.)
-#
-# MiniMax-H3's real adapter is the Turbo file shipped in its own pack, and
-# `test_multi_lora.sh` already owns it (259/259 modules + a noise check on the
-# render). H3 re-stages its whole pipeline per request, so it is not repeated
-# here for zero new information.
-#
-# Adapters download once into ~/claude-tmp/lora-real/ and the renders are kept
-# in ~/claude-tmp/lora-real/out/ — the metric is a tripwire, OPENING them is
-# still the decisive check. A missing model or a failed download SKIPs.
-#
-# Usage: ./tests/test_real_loras.sh [port]
+# Adapters download once into ~/claude-tmp/lora-real/ (~1.9 GB, resumable); renders are KEPT in
+# ~/claude-tmp/lora-real/out/ (the metric is a tripwire, opening them is the decisive check). A missing model or
+# download SKIPs.
+
 set -uo pipefail
+source "$(dirname "$0")/lib/server.sh"
 PORT="${1:-11467}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="$ROOT/zig-out/bin/mlx-serve"
@@ -90,11 +69,8 @@ fetch() {
 boot() {
   "$BIN" --serve --port "$PORT" --model-dir "$MODELS" >"$LOG" 2>&1 &
   SRV=$!
-  for _ in $(seq 1 120); do
-    curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && return 0
-    kill -0 $SRV 2>/dev/null || { echo "FAIL: server died"; tail -5 "$LOG"; return 1; }
-    sleep 0.5
-  done
+  srv_wait_health "http://127.0.0.1:$PORT" 120 0.5 "$SRV" && return 0
+  kill -0 "$SRV" 2>/dev/null || { echo "FAIL: server died"; tail -5 "$LOG"; return 1; }
   echo "FAIL: server never became healthy"; return 1
 }
 
@@ -218,6 +194,40 @@ if have "mlx-community/flux2-klein-9b-4bit"; then
   else skip "klein-9b" "adapter download failed"; fi
 else skip "klein-9b" "model not downloaded"; fi
 
+# ── FLUX.2 klein: LoKr, each stacked on a LoRA ───────────────────────────
+# PEFT (W1 whole, W2 at rank 16, no alpha tensors) with its adapter_config.json (alpha 16 / r 16) on 4B, kept as PEFT
+# saves it so the config is read; SimpleTuner's flat `lycoris_` keys (both factors whole, so its alpha is no ratio) on
+# 9B. Both run at 1.0, and every module must load as a LoKr.
+check_lokr() { # <label> <line-mark> <basename> <expected module count> <expected scale, 4dp>
+  local got
+  got=$(logfrom "$2" | grep -o "\[lora\] $3: [0-9]* LoKr module(s) at scale [0-9.a-z]*" | tail -1 | awk '{print $3, $NF}')
+  if [ "$got" = "$4 $5" ]; then ok "$1" "$3 loads $4 LoKr modules at scale $5"
+  else bad "$1" "$3 LoKr modules/scale '${got:-<not logged>}', want '$4 $5'"; fi
+}
+if have "Runpod/FLUX.2-klein-4B-mflux-4bit"; then
+  mkdir -p "$WORK/dptlab-subject5"
+  fetch OnePunchMonk101010/dptlab-klein-lokr-subject5 adapter_config.json dptlab-subject5/adapter_config.json >/dev/null &&
+    A=$(fetch OnePunchMonk101010/dptlab-klein-lokr-subject5 adapter_model.safetensors dptlab-subject5/adapter_model.safetensors) || A=''
+  B=$(fetch Norod78/flux2-klein-4b-lora-old-gods \
+            flux2-klein-4b-lora-old-gods.safetensors norod-old-gods.safetensors)
+  if [ -n "$A" ] && [ -n "$B" ]; then
+    mark=$(wc -l < "$LOG")
+    real_matrix "klein-4b-lokr" "v1/images/generations" "Runpod/FLUX.2-klein-4B-mflux-4bit" \
+      "$A" "1.0000" "$B" "1.0000" "$IMG"
+    check_lokr "klein-4b-lokr" "$mark" "$(basename "$A")" 61 1.0000
+  else skip "klein-4b-lokr" "adapter download failed"; fi
+else skip "klein-4b-lokr" "model not downloaded"; fi
+if have "mlx-community/flux2-klein-9b-4bit"; then
+  A=$(fetch markury/flux2k9b-simpletuner-lokr-loona pytorch_lora_weights.safetensors markury-loona-lokr.safetensors)
+  B=$(fetch linoyts/flux2-klein-lora pytorch_lora_weights.safetensors linoyts-dreambooth.safetensors)
+  if [ -n "$A" ] && [ -n "$B" ]; then
+    mark=$(wc -l < "$LOG")
+    real_matrix "klein-9b-lokr" "v1/images/generations" "mlx-community/flux2-klein-9b-4bit" \
+      "$A" "1.0000" "$B" "0.1250" "$IMG"
+    check_lokr "klein-9b-lokr" "$mark" "$(basename "$A")" 96 1.0000
+  else skip "klein-9b-lokr" "adapter download failed"; fi
+else skip "klein-9b-lokr" "model not downloaded"; fi
+
 # ── Krea-2-Turbo: flat metadata + a file with none at all ────────────────
 if have "ddalcu/Krea-2-Turbo-MLX-Serve-mixed-4-8"; then
   A=$(fetch gokaygokay/Krea-2-Realism-LoRA krea2_realism_lora.safetensors gokaygokay-krea2-realism.safetensors)
@@ -230,6 +240,18 @@ if have "ddalcu/Krea-2-Turbo-MLX-Serve-mixed-4-8"; then
       "$A" "1.0000" "$B" "1.0000" "$IMG"
   else skip "krea-2" "adapter download failed"; fi
 else skip "krea-2" "model not downloaded"; fi
+# ComfyUI's `diffusion_model.` keys on Krea's own module names, both factors whole: 1.0 whatever its alpha tensors say.
+if have "ddalcu/Krea-2-Turbo-MLX-Serve-mixed-4-8"; then
+  A=$(fetch RunningHubAI/rh-krea2-r-lokr-lora "Krea2-R%20lokr%20%E5%85%8B%E7%B3%BB%E7%BE%8E%E5%AD%A6.safetensors" \
+            runninghub-krea2-r-lokr.safetensors)
+  B=$(fetch krea/Krea-2-LoRA-darkbrush darkbrush.safetensors krea-darkbrush.safetensors)
+  if [ -n "$A" ] && [ -n "$B" ]; then
+    mark=$(wc -l < "$LOG")
+    real_matrix "krea-2-lokr" "v1/images/generations" "ddalcu/Krea-2-Turbo-MLX-Serve-mixed-4-8" \
+      "$A" "1.0000" "$B" "1.0000" "$IMG"
+    check_lokr "krea-2-lokr" "$mark" "$(basename "$A")" 256 1.0000
+  else skip "krea-2-lokr" "adapter download failed"; fi
+else skip "krea-2-lokr" "model not downloaded"; fi
 
 # ── LTX-2.3: the video path ──────────────────────────────────────────────
 if have "dgrauet/ltx-2.3-mlx-q4"; then

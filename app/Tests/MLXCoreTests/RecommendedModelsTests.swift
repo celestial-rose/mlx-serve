@@ -18,21 +18,22 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// `allCatalogs` is what the invariant sweeps run over, so it has to BE the
-    /// three sections — a section left out of it is a section with no guards.
-    func testAllCatalogsIsTheUnionOfTheThreeSections() {
+    /// sections — a section left out of it is a section with no guards.
+    func testAllCatalogsIsTheUnionOfTheSections() {
         let union = RecommendedModelPick.gemmaCatalog
             + RecommendedModelPick.qwenCatalog
+            + RecommendedModelPick.liquidCatalog
+            + RecommendedModelPick.inklingCatalog
             + RecommendedModelPick.largestCatalog
         XCTAssertEqual(RecommendedModelPick.allCatalogs, union)
     }
 
     // MARK: - Catalog shape
 
-    /// The pane's whole layout assumes exactly three sections
-    /// (Gemma 4, Qwen, Largest).
-    func testExactlyThreeFamiliesArePresent() {
+    /// The pane draws one section per family (Gemma 4, Qwen, Liquid LFM3, Largest).
+    func testEveryFamilyIsPresent() {
         let families = Set(allRecommended.map(\.family))
-        XCTAssertEqual(families, [.gemma, .qwen, .largest])
+        XCTAssertEqual(families, [.gemma, .qwen, .liquid, .inkling, .largest])
     }
 
     /// A family catalog can't be empty — a section with zero rows would be a
@@ -40,6 +41,7 @@ final class RecommendedModelsTests: XCTestCase {
     func testNoFamilyCatalogIsEmpty() {
         XCTAssertFalse(RecommendedModelPick.gemmaCatalog.isEmpty)
         XCTAssertFalse(RecommendedModelPick.qwenCatalog.isEmpty)
+        XCTAssertFalse(RecommendedModelPick.inklingCatalog.isEmpty)
         XCTAssertFalse(RecommendedModelPick.largestCatalog.isEmpty)
     }
 
@@ -51,6 +53,9 @@ final class RecommendedModelsTests: XCTestCase {
         }
         for p in RecommendedModelPick.qwenCatalog {
             XCTAssertEqual(p.family, .qwen, p.id)
+        }
+        for p in RecommendedModelPick.inklingCatalog {
+            XCTAssertEqual(p.family, .inkling, p.id)
         }
         for p in RecommendedModelPick.largestCatalog {
             XCTAssertEqual(p.family, .largest, p.id)
@@ -110,31 +115,36 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// **The invariant that makes hand-tuning the speed scores safe.** Decode
-    /// on Apple Silicon is bandwidth-bound, so a model that wakes MORE
-    /// parameters per token can never be faster than one that wakes fewer. A
-    /// tie in active params is unconstrained — that's where quantization
-    /// (26B-A4B at 4-bit vs 8-bit) and expert-bank size legitimately differ.
-    /// A pick scored at its draft-head rate is a different quantity and is
-    /// swept separately below.
+    /// on Apple Silicon is bandwidth-bound, so a model that reads MORE weight
+    /// bytes per token (active params x bits) can never be faster than one that
+    /// reads fewer: an 8-bit 3B-active model reads more than a 4-bit 4B-active
+    /// one. A tie is unconstrained. A pick scored at its draft-head rate is a
+    /// different quantity and is swept separately below.
     func testABiggerModelIsNeverScoredFasterThanASmallerOne() {
-        let byActiveDescending = allRecommended.filter { !$0.speedIsWithMtp }
-            .sorted { $0.activeParamsB > $1.activeParamsB }
-        for (i, big) in byActiveDescending.enumerated() {
-            for small in byActiveDescending[(i + 1)...] where small.activeParamsB < big.activeParamsB {
+        func bytesPerToken(_ p: RecommendedModelPick) -> Double {
+            p.activeParamsB * (Double(p.quantLabel?.prefix { $0.isNumber } ?? "") ?? 16)
+        }
+        let byBytesDescending = allRecommended.filter { !$0.speedIsWithMtp }
+            .sorted { bytesPerToken($0) > bytesPerToken($1) }
+        for (i, big) in byBytesDescending.enumerated() {
+            for small in byBytesDescending[(i + 1)...] where bytesPerToken(small) < bytesPerToken(big) {
                 XCTAssertLessThanOrEqual(
                     big.speed, small.speed,
-                    "\(big.id) wakes \(big.activeParamsB)B and is scored FASTER (\(big.speed)) than \(small.id) at \(small.activeParamsB)B (\(small.speed))"
+                    "\(big.id) reads \(bytesPerToken(big)) and is scored FASTER (\(big.speed)) than \(small.id) at \(bytesPerToken(small)) (\(small.speed))"
                 )
             }
         }
     }
 
-    /// The MTP-scored picks are the ones whose checkpoint ships a draft head
-    /// this app runs by default, scored from the bench's `mtp` cells: the
-    /// 35B-A3B is the fastest thing here, Flash-Next sits above the 27B.
+    /// The MTP-scored picks are the ones whose checkpoint (or bundled
+    /// sidecar) ships a draft head this app runs by default, scored from the
+    /// bench's `mtp` cells: the 35B-A3B is the fastest thing here and
+    /// Flash-Next sits above the 27B.
     func testMtpScoredPicksAreTheOnesShippingADraftHead() {
         let mtp = Set(allRecommended.filter(\.speedIsWithMtp).map(\.id))
-        XCTAssertEqual(mtp, ["qwen38-27b", "bonsai2-27b", "qwen36-35b-a3b", "qwen38-flash-next"])
+        XCTAssertEqual(mtp, ["qwen38-27b", "bonsai2-27b", "qwen36-35b-a3b", "qwen38-flash-next",
+                             "deepseek-v41-flash",
+                             "inkling-2-mini-8bit"])
         XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.speed, allRecommended.map(\.speed).max())
         XCTAssertGreaterThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen38_27b.speed)
         XCTAssertLessThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen36_35bA3b.speed)
@@ -173,7 +183,9 @@ final class RecommendedModelsTests: XCTestCase {
     /// point of carrying the flag.
     func testOnlyTheModelsAbsentFromTheIndexAreFlaggedEstimated() {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
-        XCTAssertEqual(estimated, ["qwen38-27b", "bonsai2-27b", "qwen38-flash-next"])
+        XCTAssertEqual(estimated, ["qwen38-27b", "bonsai2-27b", "qwen38-flash-next", "mimo-9b",
+                                   "lfm3-1.7b", "lfm3-omni-2b", "deepseek-v41-flash",
+                                   "inkling-2-mini-8bit", "qwen4-35b-a3b-8bit"])
     }
 
     /// The bar fractions the pane draws stay inside the track, and context —
@@ -188,8 +200,8 @@ final class RecommendedModelsTests: XCTestCase {
         XCTAssertLessThan(RecommendedModelPick.gemmaE4B.contextBar,
                           RecommendedModelPick.gemma12B.contextBar)
         XCTAssertLessThan(RecommendedModelPick.gemma12B.contextBar,
-                          RecommendedModelPick.deepseekV4Flash.contextBar)
-        XCTAssertEqual(RecommendedModelPick.deepseekV4Flash.contextBar, 1.0, accuracy: 0.001)
+                          RecommendedModelPick.deepseekV41Flash.contextBar)
+        XCTAssertEqual(RecommendedModelPick.deepseekV41Flash.contextBar, 1.0, accuracy: 0.001)
     }
 
     /// The context bar shows the MODEL's window, not the RAM-clamped effective
@@ -197,9 +209,10 @@ final class RecommendedModelsTests: XCTestCase {
     func testContextWindowsMatchTheCheckpoints() {
         XCTAssertEqual(RecommendedModelPick.gemmaE4B.contextTokens, 131_072)
         XCTAssertEqual(RecommendedModelPick.gemma31B.contextTokens, 262_144)
+        XCTAssertEqual(RecommendedModelPick.mimo9b.contextTokens, 262_144)
         XCTAssertEqual(RecommendedModelPick.qwen38_27b.contextTokens, 262_144)
         XCTAssertEqual(RecommendedModelPick.qwen38FlashNext.contextTokens, 262_144)
-        XCTAssertEqual(RecommendedModelPick.deepseekV4Flash.contextTokens, 1_048_576)
+        XCTAssertEqual(RecommendedModelPick.inkling2Mini8bit.contextTokens, 1_048_576)
     }
 
     /// `activeParamsB` is a fact per checkpoint, not a restatement of the
@@ -207,39 +220,94 @@ final class RecommendedModelsTests: XCTestCase {
     func testActiveParamsAreTheWokenParametersNotTheTotal() {
         XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.activeParamsB, 3.0)  // 35B total
         XCTAssertEqual(RecommendedModelPick.qwen38FlashNext.activeParamsB, 6.0) // 125B total
-        XCTAssertEqual(RecommendedModelPick.deepseekV4Flash.activeParamsB, 13.0) // 284B total
+        XCTAssertEqual(RecommendedModelPick.mimo9b.activeParamsB, 9.7) // dense
         XCTAssertEqual(RecommendedModelPick.gemma31B.activeParamsB, 31.0)      // dense
+        XCTAssertEqual(RecommendedModelPick.inkling2Mini8bit.activeParamsB, 3.4) // 26.4B total
+    }
+
+    /// Our Qwen4 8-bit pack loads with 41.2 GB free (the n-gram table is mmapped, not resident):
+    /// a stock 64 GB Mac's GPU working set holds it, a stock 48 GB one's does not.
+    func testQwen4EightBitFitsA64GBMacNot48() {
+        let p = RecommendedModelPick.qwen4_35bA3b8bit
+        XCTAssertEqual(p.repoId, "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit")
+        XCTAssertEqual(p.quantLabel, "8-bit")
+        XCTAssertEqual(p.contextTokens, 1_048_576)
+        XCTAssertEqual(p.activeParamsB, 3.0)
+        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(64)))
+        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(48)))
+        XCTAssertTrue(p.blurb.contains("64 GB"))
+    }
+
+    /// Our Inkling 2 Mini 8-bit pack, with its DFlash2 draft, fits a 32 GB Mac and not a 24 GB one.
+    func testInkling8bitFitsA32GBMac() {
+        let p = RecommendedModelPick.inkling2Mini8bit
+        XCTAssertEqual(p.repoId, "ddalcu/Inkling-2-Mini-MLX-8bit")
+        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(32)))
+        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(24)))
     }
 
     // MARK: - Starter recommendation (RAM tiers)
 
-    /// The four bands, sampled in the middle of each.
+    /// A Mac of `gib` GB that gives models `usable` GB, by default 3/4 of RAM (the app's own fallback).
+    private func mac(_ gib: Double, usable: Double? = nil) -> SystemMemoryInfo {
+        SystemMemoryInfo(totalBytes: UInt64(gib * Double(GiB)), usableBytes: UInt64((usable ?? gib * 3 / 4) * Double(GiB)))
+    }
+
+    /// Each band, sampled in the middle: the band's pick, or the largest below it the GPU can hold.
     func testStarterPickPerRamTier() {
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 8 * GiB).id, "gemma-4-e4b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 24 * GiB).id, "gemma-4-12b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 64 * GiB).id, "qwen38-27b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 128 * GiB).id, "qwen38-flash-next")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(8)).id, "gemma-4-e4b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(24)).id, "gemma-4-12b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(32)).id, "qwen38-27b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(36)).id, "qwen38-27b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(64)).id, "qwen38-27b-8bit")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(128)).id, "qwen38-flash-next")
     }
 
-    /// Bands are upper-inclusive, so a machine sitting exactly ON a boundary
-    /// takes the smaller side — it has the least headroom in its band.
+    /// Bands at 32, 36, 48 and 96 GB are LOWER-inclusive: those are real Mac
+    /// sizes. 16 GB stays upper-inclusive. A band caps the pick; what the GPU
+    /// can give decides it.
     func testStarterPickBoundariesAreExact() {
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 16 * GiB).id, "gemma-4-e4b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 17 * GiB).id, "gemma-4-12b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 32 * GiB).id, "gemma-4-12b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 33 * GiB).id, "qwen38-27b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 95 * GiB).id, "qwen38-27b")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 96 * GiB).id, "qwen38-flash-next")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(16)).id, "gemma-4-e4b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(17)).id, "gemma-4-12b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(31)).id, "gemma-4-12b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(32)).id, "qwen38-27b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(35)).id, "qwen38-27b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(47)).id, "qwen38-27b-6bit")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(95)).id, "qwen38-27b-8bit")
     }
 
-    /// Every tier's pick actually runs on the SMALLEST Mac in its band — a
-    /// recommendation the machine can't load is worse than no recommendation.
+    /// A band's own pick needs a GPU that can hold it. A 36 GB Mac gives models
+    /// about 28 GB (measured on an M3 Pro), so the 6-bit 27B (32.4 GB) steps
+    /// down; a 96 GB Mac at 3/4 (72 GB) cannot hold Flash-Next (78 GB), at the
+    /// large-Mac working set (~84%) or a raised `iogpu.wired_limit_mb` it can.
+    func testABandsPickNeedsAGpuThatCanHoldIt() {
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(36, usable: 28)).id, "qwen38-27b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(36, usable: 33)).id, "qwen38-27b-6bit")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(48)).id, "qwen38-27b-6bit")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(96)).id, "qwen38-27b-8bit")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(96, usable: 96 * 0.84)).id, "qwen38-flash-next")
+    }
+
+    /// Every tier's pick fits what the GPU of the SMALLEST Mac in its band can
+    /// give a model, not its physical RAM — a recommendation the machine can't
+    /// load is worse than no recommendation.
     func testEveryStarterTierFitsTheBottomOfItsBand() {
-        let bottoms: [UInt64] = [8 * GiB, 16 * GiB + 1, 32 * GiB + 1, 96 * GiB]
-        for bytes in bottoms {
-            let pick = RecommendedModelPick.starterPick(physicalMemoryBytes: bytes)
-            XCTAssertTrue(pick.meetsSystemRequirements(physicalMemoryBytes: bytes),
-                          "\(pick.id) needs \(pick.approxRAMNeededGB) GB but was recommended at \(bytes / GiB) GB")
+        let bottoms = [mac(8), mac(16), mac(17), mac(32), mac(36), mac(36, usable: 28), mac(48), mac(96)]
+        for memory in bottoms {
+            let pick = RecommendedModelPick.starterPick(memory: memory)
+            XCTAssertTrue(pick.meetsSystemRequirements(memory: memory),
+                          "\(pick.id) needs \(pick.approxRAMNeededGB) GB but was recommended where models get \(memory.usableGB) GB")
+        }
+    }
+
+    /// The 6/8-bit 27B packs are the same checkpoint as the 4-bit pick.
+    func testQwen27BQuantVariantsShareTheCheckpoint() {
+        for (pick, label) in [(RecommendedModelPick.qwen38_27b6bit, "6-bit"), (.qwen38_27b8bit, "8-bit")] {
+            XCTAssertEqual(pick.quantLabel, label)
+            XCTAssertEqual(pick.family, .qwen)
+            XCTAssertEqual(pick.intelligence, RecommendedModelPick.qwen38_27b.intelligence)
+            XCTAssertEqual(pick.activeParamsB, RecommendedModelPick.qwen38_27b.activeParamsB)
+            XCTAssertLessThanOrEqual(pick.speed, RecommendedModelPick.qwen38_27b.speed, "more bits per weight is never faster")
         }
     }
 
@@ -247,7 +315,10 @@ final class RecommendedModelsTests: XCTestCase {
     /// degenerate ones a `physicalMemory` read could theoretically hand back.
     func testStarterPickIsTotal() {
         for bytes: UInt64 in [0, 1, 2 * GiB, 96 * GiB, 512 * GiB, UInt64.max] {
-            XCTAssertFalse(RecommendedModelPick.starterPick(physicalMemoryBytes: bytes).repoId.isEmpty)
+            for usable: UInt64 in [0, bytes / 4 * 3] {
+                let memory = SystemMemoryInfo(totalBytes: bytes, usableBytes: usable)
+                XCTAssertFalse(RecommendedModelPick.starterPick(memory: memory).repoId.isEmpty)
+            }
         }
     }
 
@@ -255,34 +326,34 @@ final class RecommendedModelsTests: XCTestCase {
     /// a GGUF pick (`ggufFilename` → the quant download path) because it must
     /// not assume otherwise, but nothing routes there today.
     func testNoStarterTierIsAGgufPick() {
-        for bytes: UInt64 in [8 * GiB, 16 * GiB, 32 * GiB, 128 * GiB] {
-            XCTAssertNil(RecommendedModelPick.starterPick(physicalMemoryBytes: bytes).ggufFilename)
+        for gib: Double in [8, 16, 32, 36, 48, 128] {
+            XCTAssertNil(RecommendedModelPick.starterPick(memory: mac(gib)).ggufFilename)
         }
     }
 
     // MARK: - Meets-system-requirements (reduced opacity, never hidden)
 
-    /// A model well within this Mac's RAM meets requirements.
+    /// A model well within what this Mac gives models meets requirements.
     func testMeetsSystemRequirementsWhenPlentyOfHeadroom() {
-        XCTAssertTrue(RecommendedModelPick.gemmaE4B.meetsSystemRequirements(physicalMemoryBytes: 16 * GiB))
+        XCTAssertTrue(RecommendedModelPick.gemmaE4B.meetsSystemRequirements(memory: mac(16)))
     }
 
-    /// A model bigger than this Mac's total RAM does not meet requirements —
+    /// A model bigger than what this Mac gives models does not meet requirements —
     /// this is the signal that sorts it behind the "Requires more RAM"
     /// disclosure, never a reason to drop it from the list.
     func testDoesNotMeetSystemRequirementsWhenTooBig() {
-        XCTAssertFalse(RecommendedModelPick.gemma31B.meetsSystemRequirements(physicalMemoryBytes: 16 * GiB))
+        XCTAssertFalse(RecommendedModelPick.gemma31B.meetsSystemRequirements(memory: mac(16)))
     }
 
     /// The threshold includes the same ~20% overhead the rest of the app
     /// budgets for RAM-vs-disk-weight, so a model whose weights alone are
-    /// just under total RAM still correctly reads as "won't fit".
+    /// just under the usable budget still correctly reads as "won't fit".
     func testRequirementsThresholdIncludesOverhead() {
-        // gemma31B: 17.2 GB weights -> ~20.64 GB needed. 18 GB of RAM covers
+        // gemma31B: 17.2 GB weights -> ~20.64 GB needed. 18 GB for models covers
         // the raw weights but not the overhead.
         let pick = RecommendedModelPick.gemma31B
-        XCTAssertFalse(pick.meetsSystemRequirements(physicalMemoryBytes: 18 * GiB))
-        XCTAssertTrue(pick.meetsSystemRequirements(physicalMemoryBytes: 32 * GiB))
+        XCTAssertFalse(pick.meetsSystemRequirements(memory: mac(32, usable: 18)))
+        XCTAssertTrue(pick.meetsSystemRequirements(memory: mac(32, usable: 24)))
     }
 
     /// Flash-Next is ~100 GB on disk but the 32 GB n-gram table is mmapped,
@@ -291,21 +362,11 @@ final class RecommendedModelsTests: XCTestCase {
     /// set there), behind "Requires more RAM" on 64 GB.
     func testFlashNextFitsOn96GBButNotBelow() {
         let fn = RecommendedModelPick.qwen38FlashNext
-        XCTAssertTrue(fn.meetsSystemRequirements(physicalMemoryBytes: 96 * GiB))
-        XCTAssertFalse(fn.meetsSystemRequirements(physicalMemoryBytes: 64 * GiB))
+        XCTAssertTrue(fn.meetsSystemRequirements(memory: mac(96, usable: 96 * 0.84)))
+        XCTAssertFalse(fn.meetsSystemRequirements(memory: mac(64)))
         XCTAssertTrue(fn.blurb.contains("96 GB"), "blurb must name the 96 GB target")
         let mac96 = SystemMemoryInfo(totalBytes: 96 * GiB, usableBytes: UInt64(96 * 0.84) * GiB)
         XCTAssertEqual(mac96.fit(neededGB: fn.approxRAMNeededGB), .tight)
-    }
-
-    /// DeepSeek serves in ~110 GB on a 128 GB Mac: the row must read TIGHT
-    /// against that Mac's default Metal working set (~107 GB), never
-    /// "exceeds", while a 96 GB Mac still fails the gate.
-    func testDeepseekReadsTightNotExceedsOn128GB() {
-        let ds = RecommendedModelPick.deepseekV4Flash
-        let mac128 = SystemMemoryInfo(totalBytes: 128 * GiB, usableBytes: UInt64(107.5 * Double(GiB)))
-        XCTAssertEqual(mac128.fit(neededGB: ds.approxRAMNeededGB), .tight)
-        XCTAssertFalse(ds.meetsSystemRequirements(physicalMemoryBytes: 96 * GiB))
     }
 
     // MARK: - Partitioning (inline vs "Requires more RAM" disclosure)
@@ -313,7 +374,7 @@ final class RecommendedModelsTests: XCTestCase {
     /// On a big enough Mac, everything in a family fits — the disclosure
     /// never appears (nothing goes into `requiresMoreRAM`).
     func testPartitionPutsEverythingInFitsOnAHighRamMac() {
-        let split = RecommendedModelPick.gemmaCatalog.partitionedByRequirements(physicalMemoryBytes: 128 * GiB)
+        let split = RecommendedModelPick.gemmaCatalog.partitionedByRequirements(memory: mac(128))
         XCTAssertEqual(split.fits.count, RecommendedModelPick.gemmaCatalog.count)
         XCTAssertTrue(split.requiresMoreRAM.isEmpty)
     }
@@ -322,7 +383,7 @@ final class RecommendedModelsTests: XCTestCase {
     /// while the small ones stay in `fits` — and nothing is dropped: the two
     /// buckets together must reconstruct the original catalog.
     func testPartitionSplitsBySizeOnALowRamMac() {
-        let split = RecommendedModelPick.gemmaCatalog.partitionedByRequirements(physicalMemoryBytes: 16 * GiB)
+        let split = RecommendedModelPick.gemmaCatalog.partitionedByRequirements(memory: mac(16))
         XCTAssertTrue(split.fits.contains(.gemmaE4B))
         XCTAssertTrue(split.requiresMoreRAM.contains(.gemma31B))
         XCTAssertEqual(Set(split.fits + split.requiresMoreRAM), Set(RecommendedModelPick.gemmaCatalog))
@@ -331,22 +392,49 @@ final class RecommendedModelsTests: XCTestCase {
     /// Each bucket preserves the catalog's ascending-size order — the
     /// partition must not reshuffle, only split.
     func testPartitionPreservesAscendingOrderWithinEachBucket() {
-        let split = RecommendedModelPick.gemmaCatalog.partitionedByRequirements(physicalMemoryBytes: 16 * GiB)
+        let split = RecommendedModelPick.gemmaCatalog.partitionedByRequirements(memory: mac(16))
         XCTAssertEqual(split.fits.map(\.sizeGB), split.fits.map(\.sizeGB).sorted())
         XCTAssertEqual(split.requiresMoreRAM.map(\.sizeGB), split.requiresMoreRAM.map(\.sizeGB).sorted())
     }
 
     // MARK: - Known-good entries (regression pins)
 
-    /// The Qwen 27B slot is the 3.8 build with the MTP head in the checkpoint —
-    /// the same geometry as the 3.6 27B it replaced, newer weights, vision, and
-    /// the built-in speculative-decode speedup. There is exactly ONE 27B pick:
-    /// two entries of the same size class in one section is a coin flip for a
-    /// beginner, which is what this pane exists to remove.
-    func testQwenTwentySevenBPickIsThe38MtpBuild() {
+    /// The Qwen section is one row per size class: the 9B entry, Bonsai for
+    /// 16 GB Macs, the 27B, and the 35B-A3B — in that order. The 3.6 27B MTP
+    /// pack stays out on the maintainer's call (the 3.8 is better for the
+    /// same RAM); the 6/8-bit and iQ variants stay out (Discover search
+    /// carries every quant).
+    func testQwenSectionIsOneRowPerSizeClass() {
         let repoIds = RecommendedModelPick.qwenCatalog.map(\.repoId)
-        XCTAssertTrue(repoIds.contains("ddalcu/Qwen3.8-27B-MLX-Serve-4bit"))
+        XCTAssertEqual(repoIds, [
+            "ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit",
+            "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
+            "ddalcu/Qwen3.8-27B-MLX-Serve-4bit",
+            "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit",
+            "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
+        ])
         XCTAssertFalse(repoIds.contains("ddalcu/Qwen3.6-27B-4bit-MTP-MLX-Serve"))
+    }
+
+    /// The MiMo 9B pack: on-disk size from the repo's blob totals, an
+    /// estimated score (the index has no entry for the distill), the 9B-class
+    /// rate, a 256K window, 4-bit label, comfortable on a 16 GB Mac.
+    func testMiMo9BPackIsPinned() {
+        let p = RecommendedModelPick.mimo9b
+        XCTAssertEqual(p.id, "mimo-9b")
+        XCTAssertEqual(p.repoId, "ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit")
+        XCTAssertEqual(p.family, .qwen)
+        XCTAssertEqual(p.sizeGB, 7.1, accuracy: 0.01)
+        XCTAssertEqual(p.approxRAMNeededGB, 8.5, accuracy: 0.05)
+        XCTAssertEqual(p.intelligence, 38)
+        XCTAssertTrue(p.intelligenceIsEstimated)
+        XCTAssertEqual(p.speed, 28)
+        XCTAssertFalse(p.speedIsWithMtp)
+        XCTAssertEqual(p.contextTokens, 262_144)
+        XCTAssertEqual(p.activeParamsB, 9.7)
+        XCTAssertEqual(p.quantLabel, "4-bit")
+        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(16)))
+        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(8)))
     }
 
     /// Bonsai 2 is the Qwen 3.8 27B squeezed to 2 bits so it fits a 16 GB Mac.
@@ -355,12 +443,12 @@ final class RecommendedModelsTests: XCTestCase {
         let b = RecommendedModelPick.bonsai2_27b
         XCTAssertEqual(b.repoId, "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit")
         XCTAssertTrue(RecommendedModelPick.qwenCatalog.contains(b))
-        XCTAssertTrue(b.meetsSystemRequirements(physicalMemoryBytes: 16 * GiB))
-        XCTAssertFalse(RecommendedModelPick.qwen38_27b.meetsSystemRequirements(physicalMemoryBytes: 16 * GiB))
+        XCTAssertTrue(b.meetsSystemRequirements(memory: mac(16)))
+        XCTAssertFalse(RecommendedModelPick.qwen38_27b.meetsSystemRequirements(memory: mac(16)))
         XCTAssertLessThan(b.intelligence, RecommendedModelPick.qwen38_27b.intelligence, "a 2-bit squeeze is never smarter")
         XCTAssertEqual(b.contextTokens, 262_144)
         XCTAssertEqual(b.quantLabel, "2-bit")
-        XCTAssertEqual(RecommendedModelPick.starterPick(physicalMemoryBytes: 16 * GiB).id, "gemma-4-e4b")
+        XCTAssertEqual(RecommendedModelPick.starterPick(memory: mac(16)).id, "gemma-4-e4b")
     }
 
     func testGemma4EverydayPicksArePresent() {
@@ -370,14 +458,14 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// The "Largest models" section holds the biggest picks, ordered smallest-
-    /// first like every other catalog: the ~100 GB Qwen 3.8 Flash-Next pack
-    /// then the ~130 GB native-MLX DeepSeek-V4-Flash mirror.
+    /// first like every other catalog: the ~100 GB Qwen 3.8 Flash-Next pack,
+    /// then DeepSeek-V4.1's 256 GB pack.
     func testLargestSectionHoldsFlashNextThenDeepseek() {
-        XCTAssertEqual(RecommendedModelPick.largestCatalog.map(\.id), ["qwen38-flash-next", "deepseek-v4-flash"])
+        XCTAssertEqual(RecommendedModelPick.largestCatalog.map(\.id),
+                       ["qwen38-flash-next", "deepseek-v41-flash"])
         let fn = RecommendedModelPick.qwen38FlashNext
-        XCTAssertEqual(fn.repoId, "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit")
-        XCTAssertEqual(fn.quantLabel, "mixed 4/8-bit")
-        XCTAssertEqual(fn.intelligence, RecommendedModelPick.deepseekV4Flash.intelligence)
+        XCTAssertEqual(fn.repoId, "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw")
+        XCTAssertEqual(fn.quantLabel, "iQ-MLX 4.7 bpw")
     }
 
     /// The 35B slot is our own MLX-Serve pack (in-checkpoint MTP head).
@@ -386,29 +474,29 @@ final class RecommendedModelsTests: XCTestCase {
         XCTAssertFalse(RecommendedModelPick.qwenCatalog.contains { $0.repoId == "mlx-community/Qwen3.6-35B-A3B-4bit" })
     }
 
-    /// DeepSeek-V4-Flash is served by our OWN native `deepseek_v4` MLX arch, not
-    /// the embedded ds4 GGUF engine — so the pick is the mixed 2/3/8-bit mirror
-    /// and fetches a whole safetensors repo (no `ggufFilename`). Its RAM gate is
-    /// an explicit 128 GB: weights×1.2 would claim 141 GB and hide the model
-    /// from the exact machine the conversion was built for (~110 GB resident).
-    func testDeepseekV4FlashIsTheNativeMlxMirror() {
-        let ds4 = RecommendedModelPick.deepseekV4Flash
-        XCTAssertEqual(ds4.family, .largest)
-        XCTAssertEqual(ds4.repoId, "ddalcu/DeepSeek-V4-Flash-0731-iQ-MLX-3.3bpw")
-        XCTAssertNil(ds4.ggufFilename, "the native MLX mirror fetches the whole safetensors repo")
-        XCTAssertEqual(ds4.approxRAMNeededGB, 104.0)
-        XCTAssertTrue(ds4.meetsSystemRequirements(physicalMemoryBytes: 128 * GiB))
-        XCTAssertFalse(ds4.meetsSystemRequirements(physicalMemoryBytes: 96 * GiB))
-        XCTAssertNil(RecommendedModelPick.gemmaE4B.ggufFilename, "safetensors picks fetch the whole repo")
-        XCTAssertFalse(RecommendedModelPick.allCatalogs.contains { $0.repoId == "antirez/deepseek-v4-gguf" },
-                       "the ds4 GGUF pick is superseded by the native mirror")
+    /// DeepSeek-V4.1-Flash is our iQ-MLX 3.0 pack, gated on its ~213 GB wired
+    /// peak: a 256 GB Mac's pick, never a 192 GB one's.
+    func testDeepseekV41FlashIsOurPackForA256GBMac() {
+        let ds = RecommendedModelPick.deepseekV41Flash
+        XCTAssertEqual(ds.repoId, "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw")
+        XCTAssertEqual(ds.quantLabel, "iQ-MLX 3.0 bpw")
+        XCTAssertEqual(ds.contextTokens, 1_048_576)
+        XCTAssertTrue(ds.meetsSystemRequirements(memory: mac(256, usable: 256 * 0.84)))
+        XCTAssertFalse(ds.meetsSystemRequirements(memory: mac(192, usable: 192 * 0.84)))
     }
 
-    /// The old 0.8B entry-level Qwen pick was replaced with 9B — too small
-    /// to be a meaningful comparison against the Gemma lineup.
-    func testEntryLevelQwenPickIsNineBNotZeroEightB() {
+    /// The Liquid section is the small text model and the Omni, nothing else.
+    func testLiquidSectionIsTheTextModelAndTheOmni() {
+        XCTAssertEqual(RecommendedModelPick.liquidCatalog.map(\.id), ["lfm3-1.7b", "lfm3-omni-2b"])
+    }
+
+    /// The entry-level Qwen row is the MiMo 9B (7.1 GB) — and the ancient
+    /// 0.8B toy must never come back: too small to be a meaningful
+    /// comparison against the Gemma lineup.
+    func testEntryLevelQwenPickIsMiMoNotAToy() {
         let repoIds = RecommendedModelPick.qwenCatalog.map(\.repoId)
-        XCTAssertTrue(repoIds.contains("mlx-community/Qwen3.5-9B-MLX-4bit"))
+        XCTAssertEqual(RecommendedModelPick.qwenCatalog.first?.id, "mimo-9b",
+                       "MiMo 9B (7.1 GB) is the smallest Qwen row")
         XCTAssertFalse(repoIds.contains { $0.contains("0.8B") })
     }
 
@@ -429,6 +517,7 @@ final class RecommendedModelsTests: XCTestCase {
         XCTAssertEqual(label("mlx-community/Hy3-oQ2e"), "oQ2e")
         XCTAssertEqual(label("ddalcu/DeepSeek-V4-Flash-0731-MLX-Serve-mixed-2-3-8bit"), "mixed 2/3/8-bit")
         XCTAssertEqual(label("ddalcu/DeepSeek-V4-Flash-0731-iQ-MLX-3.3bpw"), "iQ-MLX 3.3 bpw")
+        XCTAssertEqual(label("beamster/Qwen3.8-Flash-Next-Sushi-2.6bpw"), "Sushi 2.6 bpw")
         XCTAssertEqual(label("poolside/Laguna-S-2.1-NVFP4-mlx"), "NVFP4")
         XCTAssertEqual(label("x/y", gguf: "model-Q4_K_M.gguf"), "Q4_K_M")
         XCTAssertNil(label("x/plain-model"))

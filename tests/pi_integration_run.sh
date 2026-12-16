@@ -21,9 +21,10 @@
 #
 # Writes per-run logs into tests/pi-results/ and appends a
 # summary line to tests/pi_integration_run.summary.tsv.
+source "$(dirname "$0")/lib/server.sh"
 
 set -u
-REPO="/Users/david/projects/agents/mlx-serve"
+REPO="${REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 RESULTS="$REPO/tests/pi-results"
 SUMMARY="$REPO/tests/pi_integration_run.summary.tsv"
 MLX_BIN="${MLX_BIN:-$REPO/app/MLX-Serve.app/Contents/MacOS/mlx-serve}"
@@ -53,17 +54,8 @@ MODELS=(
 )
 
 kill_mlx_serve() {
-    # Match by --port, not by binary path — MLX_BIN may point at the app
-    # bundle OR a dev build; a path-based pattern silently leaves the other
-    # one running and the next case reuses the wrong model.
-    pkill -f "mlx-serve.*--serve.*--port $PORT" 2>/dev/null || true
-    for _ in $(seq 1 10); do
-        if ! pgrep -f "mlx-serve.*--serve.*--port $PORT" >/dev/null; then
-            return 0
-        fi
-        sleep 0.5
-    done
-    return 1
+    # By port, not by binary path: MLX_BIN may be the app bundle's or a dev build.
+    srv_preclean "$PORT"
 }
 
 start_mlx_serve() {
@@ -244,7 +236,7 @@ score_workspace_html() {
 }
 
 # Format-correctness audit (Layer 3 of the cross-model format suite; the other
-# layers are src/format_corpus_test.zig and tests/test_format_matrix.sh).
+# layers are src/host/chat/format_corpus_test.zig and tests/test_format_matrix.sh).
 # Appends markers to the TSV notes column — score is untouched, but any `-`
 # marker here is a hard-fail signal:
 #   -junk-filename(<name>)  a created file whose basename carries tag/quote/
@@ -451,7 +443,6 @@ if [ "$SCENARIO" = "html" ]; then
         CASES+=("html-coder|$HOME/.mlx-serve/models/mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit|qwen3_moe|||false")
         CASES+=("html-gemma3|$HOME/.mlx-serve/models/mlx-community/gemma-3-12b-it-qat-4bit|gemma3|||false")
         CASES+=("html-e4b-gguf|$HOME/.lmstudio/models/lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|gguf|||false")
-        CASES+=("html-ds4|$HOME/.mlx-serve/models/antirez/deepseek-v4-gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf|deepseek-v4|||false")
     fi
 fi
 

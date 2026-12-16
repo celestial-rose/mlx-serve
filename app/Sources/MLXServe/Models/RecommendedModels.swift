@@ -58,11 +58,13 @@ private let bytesPerGiB: Double = 1_073_741_824
 
 /// Which curated section a pick belongs to. Gemma/Qwen are vendor families;
 /// `largest` is a RAM tier — the biggest models this app runs (Qwen 3.8
-/// Flash-Next, DeepSeek-V4-Flash on the native MLX arch), grouped by "needs a
-/// very large Mac" rather than vendor.
+/// Flash-Next and DeepSeek-V4.1-Flash on the native MLX arch),
+/// grouped by "needs a very large Mac" rather than vendor.
 enum RecommendedModelFamily: String {
     case gemma = "Gemma"
     case qwen = "Qwen"
+    case liquid = "Liquid"
+    case inkling = "Inkling"
     case largest = "Largest models"
 }
 
@@ -108,11 +110,11 @@ struct RecommendedModelPick: Identifiable, Hashable {
     /// Used by DeepSeek-V4-Flash, where ×1.2 overshoots the real footprint by
     /// enough to hide the model from the Mac it was converted for.
     var ramOverrideGB: Double? = nil
-    /// For a GGUF/ds4 pick: the specific `.gguf` file this recommendation
+    /// For a GGUF pick: the specific `.gguf` file this recommendation
     /// downloads (the repo ships many; the curated pick names one known-good
     /// quant). nil for a safetensors pick, whose whole repo is fetched. When
-    /// set, the pane downloads via the GGUF path (and auto-pulls the ds4 MTP
-    /// draft head) instead of the safetensors-tree path.
+    /// set, the pane downloads via the GGUF path instead of the safetensors-tree
+    /// path.
     var ggufFilename: String? = nil
 
     var sizeLabel: String { String(format: "~%.1f GB", sizeGB) }
@@ -127,9 +129,10 @@ struct RecommendedModelPick: Identifiable, Hashable {
             let bits = name[r].dropFirst("mixed-".count).dropLast("bit".count).split(separator: "-")
             return "mixed \(bits.joined(separator: "/"))-bit"
         }
-        if let r = name.range(of: "iQ-MLX-[0-9.]+bpw", options: .regularExpression) {
-            let bpw = name[r].dropFirst("iQ-MLX-".count).dropLast("bpw".count)
-            return "iQ-MLX \(bpw) bpw"
+        if let r = name.range(of: "(iQ-MLX|Sushi)-[0-9.]+bpw", options: .regularExpression) {
+            let tag = name[r].dropLast("bpw".count)
+            let dash = tag.lastIndex(of: "-")!
+            return "\(tag[..<dash]) \(tag[tag.index(after: dash)...]) bpw"
         }
         if let r = name.range(of: "(?<![A-Za-z0-9])[0-9]+bit", options: .regularExpression) {
             return name[r].dropLast("bit".count) + "-bit"
@@ -165,20 +168,56 @@ struct RecommendedModelPick: Identifiable, Hashable {
     /// `GemmaModelOption.sizeEstimate` budget for elsewhere in the app.
     var approxRAMNeededGB: Double { ramOverrideGB ?? sizeGB * 1.2 }
 
-    /// Whether this Mac's physical RAM covers what the model needs. This is a
-    /// SOFT signal for the UI (dim the row, explain why) — never a hard
-    /// download gate. The rest of the app never blocks on this either
-    /// (Discover just colors a fitness dot; ImageGenView warns and lets the
-    /// user proceed anyway), so a pick that doesn't meet requirements stays
-    /// fully downloadable/usable here too.
-    func meetsSystemRequirements(physicalMemoryBytes: UInt64) -> Bool {
-        Double(physicalMemoryBytes) >= approxRAMNeededGB * bytesPerGiB
+    /// Whether what this Mac can give a model (the GPU's usable budget, not
+    /// physical RAM) covers what the model needs. This is a SOFT signal for the
+    /// UI (dim the row, explain why) — never a hard download gate. The rest of
+    /// the app never blocks on this either (Discover just colors a fitness dot;
+    /// ImageGenView warns and lets the user proceed anyway), so a pick that
+    /// doesn't meet requirements stays fully downloadable/usable here too.
+    func meetsSystemRequirements(memory: SystemMemoryInfo) -> Bool {
+        memory.fit(neededGB: approxRAMNeededGB).fitsAtAll
     }
 }
 
 /// The fixed pool of picks the Recommended pane draws from, as static
 /// members on the type itself so the catalogs below can use plain
 /// dot-shorthand (`.gemmaE4B`).
+extension RecommendedModelPick {
+    /// Inkling 2 Mini (26.4B-A3.4B, its middle layers run three times) in our 8-bit pack, with incoai's DFlash2
+    /// draft in `drafter/` (the size counts it). `intelligence` is ESTIMATED: the index read predates the model;
+    /// scored with Qwen 3.8 27B. `speed` is ESTIMATED with the draft: 229 tok/s on the M5
+    /// Ultra at 4K against Qwen 3.6 35B-A3B's 439 there, scaled to that model's 238 on the M4 Max.
+    static let inkling2Mini8bit = RecommendedModelPick(
+        id: "inkling-2-mini-8bit",
+        name: "Inkling 2 Mini",
+        tagline: "Sees images, codes well",
+        blurb: "Thinking Machines' compact mixture-of-experts model: it reads images as well as text, and is good at coding and multi-step agent work. It ships with a separate drafting helper that guesses several words ahead, so it answers quickly. Needs a Mac with 32 GB of memory or more.",
+        repoId: "ddalcu/Inkling-2-Mini-MLX-8bit",
+        sizeGB: 19.7,
+        family: .inkling,
+        intelligence: qwen38_27b.intelligence,
+        intelligenceIsEstimated: true,
+        speed: 62,
+        speedIsWithMtp: true,
+        contextTokens: 1_048_576,
+        activeParamsB: 3.4
+    )
+
+    static let lfm3_1_7b = lfm3(id: "lfm3-1.7b", name: "LFM3 1.7B", tagline: "Tiny and quick",
+        blurb: "Liquid's small text model: answers in a blink, thinks before it answers, and calls tools. A good fit for quick questions on any Mac.",
+        repo: "LiquidAI/LFM3-1.7B-MLX-8bit", sizeGB: 1.9, context: 262_144)
+    static let lfm3Omni2b = lfm3(id: "lfm3-omni-2b", name: "LFM3 Omni 2B", tagline: "Sees, hears and speaks",
+        blurb: "Everything at once: pictures, video and your voice in, text or its own voice out. Native voice mode in a model under 3 GB.",
+        repo: "LiquidAI/LFM3-Omni-2B-MLX-8bit", sizeGB: 2.9, context: 128_000)
+
+    private static func lfm3(id: String, name: String, tagline: String, blurb: String, repo: String,
+                             sizeGB: Double, context: Int) -> RecommendedModelPick {
+        RecommendedModelPick(id: id, name: name, tagline: tagline, blurb: blurb, repoId: repo, sizeGB: sizeGB,
+                             family: .liquid, intelligence: 15, intelligenceIsEstimated: true, speed: 85,
+                             contextTokens: context, activeParamsB: 1.7)
+    }
+}
+
 extension RecommendedModelPick {
     static let gemmaE4B = RecommendedModelPick(
         id: "gemma-4-e4b",
@@ -255,22 +294,26 @@ extension RecommendedModelPick {
         activeParamsB: 4.0
     )
 
-    /// Qwen 3.5 9B — the entry-level Qwen pick. Replaces the earlier 0.8B
-    /// entry, which was too small to be a meaningful comparison against the
-    /// Gemma lineup.
-    static let qwen35_9b = RecommendedModelPick(
-        id: "qwen35-9b",
-        name: "Qwen 3.5 (9B)",
-        tagline: "A capable everyday pick",
-        blurb: "A well-rounded Qwen model — good at chatting, coding help, and following instructions, while staying quick to respond. A solid alternative to Gemma if you want to compare styles.",
-        repoId: "mlx-community/Qwen3.5-9B-MLX-4bit",
-        sizeGB: 5.5,
+    /// MiMo-V2.6 distilled to 9B on ddalcu's 4-bit pack — the entry-level
+    /// Qwen pick. A dense 9B with a vision tower (the repo is tagged
+    /// image-text-to-text) and a 256K window, small enough for a 16 GB Mac.
+    ///
+    /// `intelligence` is ESTIMATED: the index has no entry for the distill.
+    /// Placed a notch above the retired Qwen 9B's 35 on the maintainer's
+    /// read. `speed` is the 9B-class rate (no benchmarks.md row yet).
+    static let mimo9b = RecommendedModelPick(
+        id: "mimo-9b",
+        name: "MiMo 9B",
+        tagline: "Small, sharp, and quick",
+        blurb: "A smaller model that punches above its size — good at everyday chat, coding help, and following instructions, and it reads images too. The lightest Qwen here, so it fits Macs with less memory while still replying quickly.",
+        repoId: "ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit",
+        sizeGB: 7.1,
         family: .qwen,
-        intelligence: 35,
-        intelligenceIsEstimated: false,
+        intelligence: 38,
+        intelligenceIsEstimated: true,
         speed: 28,
         contextTokens: 262_144,
-        activeParamsB: 9.0
+        activeParamsB: 9.7
     )
 
     /// Qwen 3.8 27B, the pick this app leads with on any Mac that can hold it.
@@ -300,6 +343,30 @@ extension RecommendedModelPick {
         activeParamsB: 27.0
     )
 
+    /// The same Qwen 3.8 27B at 6 and 8 bits: starter picks for 36 GB and
+    /// 48-64 GB Macs, not browser rows. `speed` is the 4-bit cell scaled by
+    /// weight bytes (decode is bandwidth-bound), not measured.
+    static let qwen38_27b6bit = qwen38_27bVariant(bits: 6, sizeGB: 27.0, speed: 23)
+    static let qwen38_27b8bit = qwen38_27bVariant(bits: 8, sizeGB: 35.0, speed: 18)
+
+    private static func qwen38_27bVariant(bits: Int, sizeGB: Double, speed: Int) -> RecommendedModelPick {
+        RecommendedModelPick(
+            id: "qwen38-27b-\(bits)bit",
+            name: "Qwen 3.8 27B \(bits)-bit",
+            tagline: "The strongest 27B, at higher precision",
+            blurb: "The same Qwen 3.8 27B, stored at \(bits) bits per weight instead of 4, so its answers stay closer to the original model's. Excellent at coding and multi-step agent work, reads images, and drafts several words at once for speed.",
+            repoId: "ddalcu/Qwen3.8-27B-MLX-Serve-\(bits)bit",
+            sizeGB: sizeGB,
+            family: .qwen,
+            intelligence: qwen38_27b.intelligence,
+            intelligenceIsEstimated: true,
+            speed: speed,
+            speedIsWithMtp: true,
+            contextTokens: qwen38_27b.contextTokens,
+            activeParamsB: qwen38_27b.activeParamsB
+        )
+    }
+
     /// prism-ml's Bonsai 2: Qwen3.8-27B requantized to ternary 2-bit behind
     /// Hadamard rotations (`prism_hadamard_qwen35`), 8.6 GB, so the 27B fits
     /// a 16 GB Mac. The repo ships no MTP head; the server grafts the 27B
@@ -325,36 +392,31 @@ extension RecommendedModelPick {
         activeParamsB: 27.0
     )
 
-    /// DeepSeek-V4-Flash via the embedded ds4 engine — a frontier-scale model
-    /// on a very large Mac — now on our OWN native `deepseek_v4` MLX arch
-    /// rather than the embedded ds4 GGUF engine, so the curated pick is our
-    /// mixed 2/3/8-bit mirror (whole safetensors repo, no quant file to name).
-    /// It supersedes the `antirez/deepseek-v4-gguf` IQ2XXS pick: same model,
-    /// engine-native instead of converted, at the cost of the 96 GB tier —
-    /// this build wants 128 GB.
-    static let deepseekV4Flash = RecommendedModelPick(
-        id: "deepseek-v4-flash",
-        name: "DeepSeek-V4-Flash",
-        tagline: "Frontier model, native MLX",
-        blurb: "A frontier-scale DeepSeek model that runs natively on Apple Silicon through MLX — no GGUF conversion, no llama.cpp — for top-tier reasoning, coding, and agent work. It wakes only a fraction of itself per word (mixture of experts) and holds around a million words of context. This is our own iQ-MLX conversion at 3.3 bits per weight, about 130 GB on disk, so it wants a Mac with 128 GB of memory (raise the GPU wired limit and close other apps to fit a useful context); it also ships DeepSeek's own DSpark draft stages, which Settings can switch on for a faster reply on Macs with more than 128 GB.",
-        repoId: "ddalcu/DeepSeek-V4-Flash-0731-iQ-MLX-3.3bpw",
-        sizeGB: 129.6,
+    /// DeepSeek-V4.1-Flash in our iQ-MLX 3.0 bpw pack on the native
+    /// `deepseek_v41` arch: 224 GB of weights resident plus the 203 GB Engram
+    /// table, read from disk as it runs (427 GB download). The RAM gate is the
+    /// load's measured ~213 GB wired peak: a 256 GB Mac, not a 192 GB one.
+    ///
+    /// `intelligence` is ESTIMATED (no index entry): the top of the scale, on
+    /// the maintainer's call. `activeParamsB` is read off config.json (6 of
+    /// 384 experts + 1 shared, ~16B). `speed` is scored with its draft stages:
+    /// DSpark ships in the pack and runs by default, and the maintainer puts it
+    /// level with Flash-Next; no M4 Max holds it to measure.
+    static let deepseekV41Flash = RecommendedModelPick(
+        id: "deepseek-v41-flash",
+        name: "DeepSeek-V4.1-Flash",
+        tagline: "Our smartest model, for 256 GB",
+        blurb: "DeepSeek's newest frontier model, running natively on Apple Silicon through MLX, for top-tier reasoning, coding and agent work. It wakes only a fraction of itself per word (mixture of experts), holds around a million words of context, and reads images. This is our own iQ-MLX conversion at 3 bits per weight: about 224 GB that stays in memory plus a 203 GB lookup table read from disk as it runs, so it wants a Mac with 256 GB of memory and the 427 GB download on a fast SSD (raise the GPU wired limit and close other apps to fit a useful context).",
+        repoId: "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw",
+        sizeGB: 427.3,
         family: .largest,
-        intelligence: 67,
-        intelligenceIsEstimated: false,
-        // Plain autoregressive decode measures ~23 tok/s on an M4 Max, level
-        // with the dense 31B (ties are what the activeParams invariant leaves
-        // free). DSpark takes it to ~35 but is opt-in, so it stays out of the
-        // score and is named in the blurb instead — see the file header.
-        speed: 14,
+        intelligence: 100,
+        intelligenceIsEstimated: true,
+        speed: qwen38FlashNext.speed,
+        speedIsWithMtp: true,
         contextTokens: 1_048_576,
-        activeParamsB: 13.0,
-        // Weights×1.2 would demand 141 GB and hide the model from the exact
-        // machine the conversion targets: it serves in ~110 GB resident on a
-        // 128 GB Mac, tight against Metal's default ~107 GB working set there
-        // (the blurb says to raise the wired limit), and still above a 96 GB
-        // Mac's gate.
-        ramOverrideGB: 104.0
+        activeParamsB: 16.0,
+        ramOverrideGB: 215.0
     )
 
     /// Our own MLX-Serve pack of the 3.6 35B-A3B with the MTP head in the
@@ -376,7 +438,29 @@ extension RecommendedModelPick {
         activeParamsB: 3.0
     )
 
-    /// Qwen 3.8 Flash-Next (125B-A6B) in our mixed 4/8-bit MLX-Serve pack:
+    /// Qwen4-35B-A3B in our 8-bit pack (mlx-lm layout, no MTP head). 60 GB on disk, but the 20 GB n-gram
+    /// table is mmapped, so the RAM gate is mlx-serve's own measured pre-flight (41.2 GB): a 64 GB Mac.
+    /// `intelligence` is ESTIMATED (released 2026-12-03, no index entry): between the 3.6 35B-A3B it succeeds
+    /// and Qwen 3.8 27B. `speed` is ESTIMATED: 118-127 tok/s plain decode on the M5 Ultra, scaled by Inkling's
+    /// M5 Ultra to M4 Max ratio (~0.54) to ~66 tok/s.
+    static let qwen4_35bA3b8bit = RecommendedModelPick(
+        id: "qwen4-35b-a3b-8bit",
+        name: "Qwen4 35B-A3B",
+        tagline: "Qwen's newest, at 8-bit",
+        blurb: "Qwen's newest generation: a mixture-of-experts model that wakes only 3 billion of its 35 billion parameters per word, reads images and video, and holds about a million words of context. Strong at coding, tool use and reasoning. This is our 8-bit build, the closest to the original weights; part of the 60 GB download is a lookup table read from disk as it runs, so it fits a Mac with 64 GB of memory.",
+        repoId: "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
+        sizeGB: 59.9,
+        family: .qwen,
+        intelligence: 58,
+        intelligenceIsEstimated: true,
+        speed: 33,
+        contextTokens: 1_048_576,
+        activeParamsB: 3.0,
+        ramOverrideGB: 41.2
+    )
+
+    /// Qwen 3.8 Flash-Next (125B-A6B) in our iQ-MLX 4.7 bpw pack (the mixed
+    /// 4/8-bit layout, experts quantized with an importance matrix):
     /// the qwen3_5 trunk inside hyper-connections, an n-gram embedding table
     /// (32 GB, mmapped at serve time, never resident) and the MTP layer in the
     /// checkpoint. ~100 GB on disk, but only the ~70 GB of weights is
@@ -388,10 +472,10 @@ extension RecommendedModelPick {
     /// Max, 26.9.2).
     static let qwen38FlashNext = RecommendedModelPick(
         id: "qwen38-flash-next",
-        name: "Qwen 3.8 Flash-Next",
+        name: "Qwen Flash-Next iQ 4.7bpw",
         tagline: "Frontier-class, still quick",
-        blurb: "Qwen's largest model here — 125 billion parameters, of which it wakes only about 6 billion per word (mixture of experts), so it answers at a pace closer to a mid-size model than to one this big. Reasoning, coding and agent work at the same level as DeepSeek-V4-Flash, it reads images, and it ships with a built-in speed trick that drafts and double-checks several words at once. This is our own mixed 4/8-bit build, about 100 GB on disk, of which a 32 GB lookup table stays on disk while it runs, so it fits a Mac with 96 GB of memory.",
-        repoId: "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-mixed-4-8bit",
+        blurb: "Qwen's largest model here — 125 billion parameters, of which it wakes only about 6 billion per word (mixture of experts), so it answers at a pace closer to a mid-size model than to one this big. Reasoning, coding and agent work at the same level as DeepSeek-V4-Flash, it reads images, and it ships with a built-in speed trick that drafts and double-checks several words at once. This is our own calibrated build at 4.7 bits per weight, about 100 GB on disk, of which a 32 GB lookup table stays on disk while it runs, so it fits a Mac with 96 GB of memory.",
+        repoId: "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw",
         sizeGB: 100.0,
         family: .largest,
         intelligence: 67,
@@ -406,35 +490,44 @@ extension RecommendedModelPick {
 }
 
 extension RecommendedModelPick {
-    /// Gemma 4 picks, ascending by size — one of the Recommended pane's two
-    /// family sections.
+    /// Gemma 4 picks, ascending by size: the welcome screen's General picks
+    /// and the small-Mac starter tiers. Not a section of the Recommended pane.
     static let gemmaCatalog: [RecommendedModelPick] = [
         .gemmaE4B, .gemma12B, .gemma26bA4b, .gemma31B, .gemma26bA4b8bit,
     ]
 
     /// Qwen picks, ascending by size — the Recommended pane's other family
-    /// section.
+    /// section. The 6/8-bit and iQ variants of these checkpoints live in
+    /// Discover search instead, and the 3.6 27B MTP pack stays out on the
+    /// maintainer's call (the 3.8 is better for the same RAM).
     static let qwenCatalog: [RecommendedModelPick] = [
-        .qwen35_9b, .bonsai2_27b, .qwen38_27b, .qwen36_35bA3b,
+        .mimo9b, .bonsai2_27b, .qwen38_27b, .qwen36_35bA3b, .qwen4_35bA3b8bit,
     ]
 
     /// The largest models this app runs, ascending by on-disk size (the app's
     /// smallest-first convention) — Qwen 3.8 Flash-Next (~100 GB) then
-    /// DeepSeek-V4-Flash (~130 GB). Grouped by "needs a very large Mac"
-    /// rather than by vendor.
+    /// DeepSeek-V4.1-Flash (~430 GB). Grouped by "needs a very large Mac" rather than by vendor.
     static let largestCatalog: [RecommendedModelPick] = [
-        .qwen38FlashNext, .deepseekV4Flash,
+        .qwen38FlashNext, .deepseekV41Flash,
     ]
 
-    /// Every curated pick, across all three sections — the union the score
-    /// invariants sweep and the one list a new section can't slip past.
+    /// Liquid LFM3, the Recommended pane's first section: the small text model and the Omni that sees, hears and
+    /// speaks (native voice, the composer's purple toggle). One trunk (1.7B active) under both; speed is estimated
+    /// from its weight bytes (no M4 Max cell yet), intelligence is ours (no Artificial Analysis entry).
+    static let liquidCatalog: [RecommendedModelPick] = [lfm3_1_7b, lfm3Omni2b]
+
+    /// Thinking Machines' Inkling 2 Mini in our 8-bit pack, which carries the DFlash2 draft.
+    static let inklingCatalog: [RecommendedModelPick] = [inkling2Mini8bit]
+
+    /// Every curated pick: the pane's sections plus the Gemma picks the welcome screen and the starter offer —
+    /// the union the score invariants sweep and the one list a new section can't slip past.
     static let allCatalogs: [RecommendedModelPick] =
-        gemmaCatalog + qwenCatalog + largestCatalog
+        gemmaCatalog + qwenCatalog + liquidCatalog + inklingCatalog + largestCatalog
 
     // MARK: - The starter recommendation
 
     /// The ONE model to offer someone who has downloaded nothing yet, chosen
-    /// from this Mac's physical RAM. Total by construction — every input
+    /// from this Mac's memory. Total by construction — every input
     /// returns a pick — and the single source of truth for all three surfaces
     /// that make this recommendation: the Model Browser's "Best for your Mac"
     /// card, the welcome window's starter card, and the chat gate. Two copies
@@ -444,24 +537,33 @@ extension RecommendedModelPick {
     /// anything else (`approxRAMNeededGB` = weights × 1.2, the app's ~20%
     /// runtime overhead), never merely the largest that fits:
     ///
-    /// | Physical RAM | Pick | Disk | RAM needed |
+    /// | Physical RAM (band cap) | Pick | Disk | RAM needed |
     /// |---|---|---|---|
-    /// | ≤ 16 GB | Gemma 4 E4B  |  4.8 GB |  5.8 GB |
-    /// | 16–32 GB| Gemma 4 12B  |  6.3 GB |  7.6 GB |
-    /// | 32–96 GB| Qwen 3.8 27B | 18.2 GB | 21.8 GB |
-    /// | 96 GB+  | Qwen 3.8 Flash-Next | 100 GB | 78 GB |
+    /// | ≤ 16 GB  | Gemma 4 E4B         |  4.8 GB |  5.8 GB |
+    /// | 16–32 GB | Gemma 4 12B         |  6.3 GB |  7.6 GB |
+    /// | 32–36 GB | Qwen 3.8 27B 4-bit  | 18.2 GB | 21.8 GB |
+    /// | 36–48 GB | Qwen 3.8 27B 6-bit  | 27.0 GB | 32.4 GB |
+    /// | 48–96 GB | Qwen 3.8 27B 8-bit  | 35.0 GB | 42.0 GB |
+    /// | 96 GB+   | Qwen 3.8 Flash-Next |  100 GB |   78 GB |
     ///
-    /// Bands are upper-INCLUSIVE: a 16 GB Mac gets E4B, not 12B. A boundary
-    /// machine is the one with the least headroom in its band, so it takes the
-    /// smaller side. The one exception is the top: Flash-Next is sized for a
-    /// 96 GB Mac, so 96 GB gets it.
-    static func starterPick(physicalMemoryBytes: UInt64) -> RecommendedModelPick {
-        let gib = Double(physicalMemoryBytes) / bytesPerGiB
-        if gib <= 16 { return .gemmaE4B }
-        if gib <= 32 { return .gemma12B }
-        if gib < 96 { return .qwen38_27b }
-        return .qwen38FlashNext
+    /// 16 GB is upper-inclusive (a 16 GB Mac gets E4B); the bands above are
+    /// lower-inclusive, since 32, 36, 48 and 96 GB are the Macs each pick is
+    /// chosen for.
+    ///
+    /// The band only caps the pick: it steps down to the largest pick at or
+    /// below it that fits what the GPU can give a model (`usableBytes`, not
+    /// physical RAM): a 36 GB Mac gives models about 28 GB, and the 6-bit 27B
+    /// needs 32.4.
+    static func starterPick(memory: SystemMemoryInfo) -> RecommendedModelPick {
+        let gib = memory.totalGB
+        let band = gib <= 16 ? 0 : gib < 32 ? 1 : gib < 36 ? 2 : gib < 48 ? 3 : gib < 96 ? 4 : 5
+        return starterLadder[...band].last { $0.meetsSystemRequirements(memory: memory) } ?? .gemmaE4B
     }
+
+    /// The starter picks, smallest first, one per RAM band of `starterPick`.
+    static let starterLadder: [RecommendedModelPick] = [
+        .gemmaE4B, .gemma12B, .qwen38_27b, .qwen38_27b6bit, .qwen38_27b8bit, .qwen38FlashNext,
+    ]
 }
 
 extension Array where Element == RecommendedModelPick {
@@ -470,11 +572,11 @@ extension Array where Element == RecommendedModelPick {
     /// Recommended pane shows the first inline and tucks the second behind a
     /// "Requires more RAM" disclosure — nothing is ever dropped, just
     /// deferred until the user asks to see it.
-    func partitionedByRequirements(physicalMemoryBytes: UInt64) -> (fits: [RecommendedModelPick], requiresMoreRAM: [RecommendedModelPick]) {
+    func partitionedByRequirements(memory: SystemMemoryInfo) -> (fits: [RecommendedModelPick], requiresMoreRAM: [RecommendedModelPick]) {
         var fits: [RecommendedModelPick] = []
         var requiresMoreRAM: [RecommendedModelPick] = []
         for pick in self {
-            if pick.meetsSystemRequirements(physicalMemoryBytes: physicalMemoryBytes) {
+            if pick.meetsSystemRequirements(memory: memory) {
                 fits.append(pick)
             } else {
                 requiresMoreRAM.append(pick)
@@ -489,8 +591,10 @@ extension Array where Element == RecommendedModelPick {
 enum CapabilityTip {
     static func lines(for pick: RecommendedModelPick) -> [String] {
         [
-            "Intelligence: \(pick.intelligence)" + (pick.intelligenceIsEstimated ? " (our estimate)" : ""),
-            "Speed: \(pick.speed)" + (pick.speedIsWithMtp ? " (with its built-in draft head)" : ""),
+            L10n.format("Intelligence: %lld", Int64(pick.intelligence))
+                + (pick.intelligenceIsEstimated ? L10n.text(" (our estimate)") : ""),
+            L10n.format("Speed: %lld", Int64(pick.speed))
+                + (pick.speedIsWithMtp ? L10n.text(" (with its built-in draft head)") : ""),
         ]
     }
 }

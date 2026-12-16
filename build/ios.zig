@@ -1,0 +1,99 @@
+//! iOS on-device engine: a static library (libmlxserve.a) linking the
+//! MLX-only decode path. llama.cpp is stubbed (build_options.ios =
+//! true). Two slices: `zig build ios-lib` (device, arm64-iphoneos) and
+//! `zig build ios-lib-sim` (arm64 iphonesimulator). Driven by the iPhone
+//! app project's build scripts (../mlx-iphone/scripts/build-zig-ios.sh),
+//! which supply the matching --sysroot and copy the artifact out of
+//! zig-out/ios/<sdk>/lib. `-Dios-include=<dir>` points at the iOS dist's
+//! include dir for third-party headers (webp); defaults to Homebrew's,
+//! whose versions are pinned identical by verifyBrewDeps.
+
+const std = @import("std");
+const libs = @import("libs.zig");
+
+/// `ios-lib`, `ios-lib-sim`.
+pub fn add(b: *std.Build, version: []const u8, brew_prefix: []const u8) void {
+    const ios_include = b.option([]const u8, "ios-include", "Include dir for webp/stb headers when cross-compiling the iOS lib") orelse b.fmt("{s}/include", .{brew_prefix});
+    addLib(b, version, ios_include, .{ .step = "ios-lib", .abi = .none, .sdk = "iphoneos" });
+    addLib(b, version, ios_include, .{ .step = "ios-lib-sim", .abi = .simulator, .sdk = "iphonesimulator" });
+}
+
+const Slice = struct { step: []const u8, abi: std.Target.Abi, sdk: []const u8 };
+
+fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Slice) void {
+    // Min 18.0 to match the MLX metallib (Metal 3.2). abi=.none → device,
+    // abi=.simulator → iOS Simulator slice.
+    const ios_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .ios,
+        .os_version_min = .{ .semver = .{ .major = 18, .minor = 0, .patch = 0 } },
+        .abi = slice.abi,
+    });
+
+    const ios_options = b.addOptions();
+    ios_options.addOption([]const u8, "version", version);
+    ios_options.addOption(bool, "ios", true);
+    ios_options.addOption(bool, "units", false);
+    // Mirror the build options the shared engine sources read (server.zig,
+    // scheduler.zig). iOS is sandboxed (no curl/model-pull subprocess), so
+    // mas=true; llama.cpp is stubbed here, so its version pin is
+    // unreported. Without these the iOS lib fails to compile ("options has no
+    // member named 'mas'/...").
+    ios_options.addOption(bool, "mas", true);
+    ios_options.addOption(bool, "llama_engine", false);
+    ios_options.addOption([]const u8, "mlx_c_version", "unknown");
+    ios_options.addOption([]const u8, "llama_tag", "unknown");
+    ios_options.addOption([]const u8, "git_sha", "");
+
+    const embedded: libs.Embedded = .init(b, ios_target, .ReleaseFast);
+    const mod = b.createModule(.{
+        .root_source_file = b.path("src/ios_lib.zig"),
+        .target = ios_target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .link_libcpp = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = ios_options.createModule() },
+            .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
+            .{ .name = "agent_skills", .module = embedded.agent_skills },
+        },
+    });
+
+    // Apple cross-compiles don't auto-resolve the SDK's libc/frameworks from
+    // --sysroot alone, so wire them explicitly (resolved per slice via xcrun).
+    //
+    // NO iOS SDK → register NOTHING (the `ios-lib` steps just don't exist in
+    // this environment) instead of failing the whole configure: app/build.sh
+    // pins DEVELOPER_DIR to the CommandLineTools for the macOS link, and CLT
+    // ships no iOS SDKs — a @panic here aborted every macOS app build even
+    // though nobody asked for an iOS step.
+    var code: u8 = undefined;
+    const sdk_path = b.runAllowFail(
+        &.{ "xcrun", "--sdk", slice.sdk, "--show-sdk-path" },
+        &code,
+        .ignore, // silent when absent — CLT environments hit this on purpose
+    ) catch return;
+    const ios_sdk = std.mem.trim(u8, sdk_path, " \n\r\t");
+    if (ios_sdk.len == 0) return;
+    mod.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{ios_sdk}) });
+    mod.addFrameworkPath(.{ .cwd_relative = b.fmt("{s}/System/Library/Frameworks", .{ios_sdk}) });
+
+    const c_modules: libs.CModules = .init(b, ios_target, .ReleaseFast);
+    mod.addIncludePath(.{ .cwd_relative = ios_include });
+    mod.addImport("stb", c_modules.stb);
+    mod.addImport("webp", c_modules.webp);
+    libs.addVendoredSources(b, mod);
+
+    const lib = b.addLibrary(.{
+        .name = "mlxserve",
+        .root_module = mod,
+        .linkage = .static,
+    });
+    lib.bundle_compiler_rt = true;
+
+    const install = b.addInstallArtifact(lib, .{
+        .dest_dir = .{ .override = .{ .custom = b.fmt("ios/{s}/lib", .{slice.sdk}) } },
+    });
+    const step = b.step(slice.step, b.fmt("Build the iOS engine static lib ({s})", .{slice.sdk}));
+    step.dependOn(&install.step);
+}

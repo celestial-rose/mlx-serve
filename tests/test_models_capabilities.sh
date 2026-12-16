@@ -62,6 +62,11 @@ cleanup() {
     echo "Stopping server (PID $SERVER_PID)..."
     kill $SERVER_PID 2>/dev/null
     wait $SERVER_PID 2>/dev/null
+    if [ -n "${PIN_PID:-}" ]; then
+        kill $PIN_PID 2>/dev/null
+        wait $PIN_PID 2>/dev/null
+    fi
+    if [ -n "${PIN_HOME:-}" ]; then rm -rf "$PIN_HOME"; fi
 }
 trap cleanup EXIT
 
@@ -200,6 +205,75 @@ print("ok")
 run_test "top-level context_length/max_model_len mirror meta" \
     "$( [ "$TOPCTX" = ok ] && echo PASS || echo FAIL )" "$TOPCTX"
 
+# ── Test 4c: chat rows carry the agent budget the CLIs declare ──
+# The app, the pi extension and `mlx-serve launch` read `agent_budget` instead of
+# deriving it (src/host/launch/budget.zig): the context verbatim, output = half,
+# reserve = a quarter capped at 20000, `too_small_for` = the agent floors missed.
+BUDGET=$(echo "$RESULT" | python3 -c '
+import sys, json
+r = json.loads(sys.stdin.read())
+floors = {"claude": 65536, "opencode": 32768, "default": 16384}
+for m in r["data"]:
+    if m.get("lan_peer") or m.get("provider"):
+        continue
+    caps = m.get("capabilities") or []
+    b = m.get("agent_budget")
+    if "chat" not in caps:
+        if b is not None:
+            print("fail:budget_on_non_chat_row:%s" % m.get("id")); sys.exit()
+        continue
+    if not isinstance(b, dict):
+        print("fail:no_agent_budget:%s" % m.get("id")); sys.exit()
+    ctx = (m.get("meta") or {}).get("context_length") or 32768
+    want = {"context": ctx, "output": min(65536, max(1024, ctx // 2)),
+            "compaction_reserve": min(20000, max(1024, ctx // 4)),
+            "too_small_for": {k: v for k, v in floors.items() if ctx < v}}
+    if b != want:
+        print("fail:%s:%r!=%r" % (m.get("id"), b, want)); sys.exit()
+print("ok")
+' 2>&1)
+run_test "chat rows carry agent_budget from their advertised context" \
+    "$( [ "$BUDGET" = ok ] && echo PASS || echo FAIL )" "$BUDGET"
+
+# ── Test 4d: media rows name their modality, language models none ──
+MODALITY=$(echo "$RESULT" | python3 -c '
+import sys, json
+r = json.loads(sys.stdin.read())
+media = {"image", "speech", "music", "sound", "video", "3d", "decisions", "diarization"}
+for m in r["data"]:
+    if m.get("lan_peer") or m.get("provider"):
+        continue
+    caps = set(m.get("capabilities") or [])
+    mod = m.get("modality")
+    if "chat" in caps or "embeddings" in caps:
+        if mod is not None:
+            print("fail:modality_on_lm_row:%s:%r" % (m.get("id"), mod)); sys.exit()
+    elif mod is not None and mod not in media:
+        print("fail:unknown_modality:%s:%r" % (m.get("id"), mod)); sys.exit()
+print("ok")
+' 2>&1)
+run_test "modality only on media rows, in the capability vocabulary" \
+    "$( [ "$MODALITY" = ok ] && echo PASS || echo FAIL )" "$MODALITY"
+
+# ── Test 4e: every local row lists the engines that can serve it ──
+# The Model Settings engine picker offers exactly these; a ready MLX row lists mlx.
+ENGINES=$(echo "$RESULT" | python3 -c '
+import sys, json
+r = json.loads(sys.stdin.read())
+known = {"mlx", "ane", "llama"}
+for m in r["data"]:
+    if m.get("lan_peer") or m.get("provider"):
+        continue
+    e = m.get("engines")
+    if not isinstance(e, list) or not set(e) <= known or len(set(e)) != len(e):
+        print("fail:engines:%s:%r" % (m.get("id"), e)); sys.exit()
+    if m.get("state") == "ready" and (m.get("meta") or {}).get("engine") == "mlx" and "mlx" not in e:
+        print("fail:ready_mlx_row_without_mlx:%s:%r" % (m.get("id"), e)); sys.exit()
+print("ok")
+' 2>&1)
+run_test "engines list what can serve each row" \
+    "$( [ "$ENGINES" = ok ] && echo PASS || echo FAIL )" "$ENGINES"
+
 # ── Test 5: existing meta block still present (no regression) ──
 META=$(echo "$RESULT" | python3 -c '
 import sys, json
@@ -213,6 +287,56 @@ print("ok")
 ' 2>&1)
 run_test "existing meta block preserved" \
     "$( [ "$META" = ok ] && echo PASS || echo FAIL )" "$META"
+
+# ── Test 6: an unloaded stub advertises its model-settings ctx_size pin ──
+# The stub must carry the window a load serves at (manualContext), not the native
+# max: launch bakes the advertised context once. Isolated HOME: the user's settings stay untouched.
+PIN_HOME=$(cd "$(mktemp -d)" && pwd -P)
+PACK="$PIN_HOME/.mlx-serve/models/pinned-stub"
+mkdir -p "$PACK"
+cat > "$PACK/config.json" <<EOF
+{"model_type":"llama","max_position_embeddings":1048576}
+EOF
+echo '{{ messages }}' > "$PACK/chat_template.jinja"
+# A second pack with no pin: it advertises the launch --ctx-size.
+cp -R "$PACK" "$PIN_HOME/.mlx-serve/models/flag-stub"
+cat > "$PIN_HOME/.mlx-serve/model-settings.json" <<EOF
+{"$PACK": {"ctx_size": 262144}}
+EOF
+PIN_PORT=$((PORT + 1))
+HOME="$PIN_HOME" ./zig-out/bin/mlx-serve --serve --port $PIN_PORT --ctx-size 131072 --log-level info \
+    >/tmp/mlx-serve-models-test-pin.log 2>&1 &
+PIN_PID=$!
+PIN_OK="fail:pin-server-did-not-start"
+for i in $(seq 1 30); do
+    if curl -sf "http://127.0.0.1:$PIN_PORT/health" > /dev/null 2>&1; then
+        PIN_OK=$(curl -sf "http://127.0.0.1:$PIN_PORT/v1/models" | python3 -c '
+import sys, json
+rows = json.loads(sys.stdin.read())["data"]
+m = next((r for r in rows if r["id"].endswith("pinned-stub")), None)
+if m is None:
+    print("fail:no_stub_row:" + repr([r["id"] for r in rows]))
+    sys.exit()
+meta = m.get("meta") or {}
+checks = {
+    "context_length": (m.get("context_length"), 262144),
+    "max_model_len": (m.get("max_model_len"), 262144),
+    "meta.context_length": (meta.get("context_length"), 262144),
+    "meta.model_max_tokens": (meta.get("model_max_tokens"), 1048576),
+    "agent_budget.context": ((m.get("agent_budget") or {}).get("context"), 262144),
+}
+f = next((r for r in rows if r["id"].endswith("flag-stub")), None) or {}
+checks["flag.context_length"] = (f.get("context_length"), 131072)
+checks["flag.meta.model_max_tokens"] = ((f.get("meta") or {}).get("model_max_tokens"), 1048576)
+bad = {k: v for k, v in checks.items() if v[0] != v[1]}
+print("ok" if not bad else "fail:" + repr(bad))
+' 2>&1)
+        break
+    fi
+    sleep 1
+done
+run_test "unloaded stub advertises the ctx_size pin, else --ctx-size; model_max_tokens stays native" \
+    "$( [ "$PIN_OK" = ok ] && echo PASS || echo FAIL )" "$PIN_OK"
 
 echo ""
 echo "=== Result: $PASS/$TOTAL passed ==="

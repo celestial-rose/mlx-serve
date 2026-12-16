@@ -212,12 +212,13 @@ final class H3PlanningTests: XCTestCase {
         XCTAssertEqual(H3RefLimits.remaining(perType: H3RefLimits.images, current: 9, totalAttached: 15), 0)
     }
 
-    /// The user needs to be told WHY the add button vanished from an empty list.
-    func testTheCombinedLimitExplainsItselfOnlyWhenItBinds() {
-        XCTAssertNil(H3RefLimits.totalNote(attached: 4))
-        let atCap = H3RefLimits.totalNote(attached: 12)
-        XCTAssertNotNil(atCap)
-        XCTAssertTrue(atCap!.contains("12"), atCap!)
+    /// The user needs to be told WHY a way in can vanish from a list that is
+    /// not full, and the sentence has to carry every number it is about.
+    func testTheCombinedLimitNamesAllFourNumbers() {
+        let note = H3RefLimits.combinedCapNote
+        for n in [H3RefLimits.images, H3RefLimits.videos, H3RefLimits.audios, H3RefLimits.total] {
+            XCTAssertTrue(note.contains("\(n)"), "\(n) missing from: \(note)")
+        }
     }
 
     // MARK: - Time
@@ -332,6 +333,23 @@ final class H3PlanningTests: XCTestCase {
     func testASubSecondEstimateNeverRendersAsZero() {
         XCTAssertEqual(H3TimeEstimate.duration(0.3), "about 1 sec")
         XCTAssertEqual(H3TimeEstimate.duration(0), "unknown")
+    }
+
+    /// One formatter, two exits: `duration()` hedges, `span()` does not. The
+    /// English key is the displayed text, so every branch is pinned.
+    func testDurationAndSpanPinEveryBranch() {
+        XCTAssertEqual(H3TimeEstimate.duration(45), "about 45 sec")
+        XCTAssertEqual(H3TimeEstimate.duration(90), "about 2 min")
+        XCTAssertEqual(H3TimeEstimate.duration(1_800), "about 30 min")
+        XCTAssertEqual(H3TimeEstimate.duration(3_600), "about 1 h")
+        XCTAssertEqual(H3TimeEstimate.duration(5_400), "about 1 h 30 min")
+        XCTAssertEqual(H3TimeEstimate.duration(.nan), "unknown")
+
+        XCTAssertEqual(H3TimeEstimate.span(45), "45 sec")
+        XCTAssertEqual(H3TimeEstimate.span(1_800), "30 min")
+        XCTAssertEqual(H3TimeEstimate.span(3_600), "1 h")
+        XCTAssertEqual(H3TimeEstimate.span(5_400), "1 h 30 min")
+        XCTAssertEqual(H3TimeEstimate.span(0), "unknown")
     }
 
     /// After a real run the estimate should stop being someone else's
@@ -559,11 +577,11 @@ extension H3PlanningTests {
             .deletingLastPathComponent()  // Tests
             .deletingLastPathComponent()  // app
             .deletingLastPathComponent()  // repo root
-        let genZig = repo.appendingPathComponent("src/gen.zig")
+        let genZig = repo.appendingPathComponent("src/host/media_jobs/gen.zig")
         // NOT a skip on failure: a skip reads as a pass, and the whole point
         // is to notice a rename nobody would otherwise see.
         let source = try String(contentsOf: genZig, encoding: .utf8)
         XCTAssertTrue(source.contains(TurboLoraFetch.fileName),
-                      "src/gen.zig no longer spells \(TurboLoraFetch.fileName) — the app would fetch a file the server never looks for")
+                      "src/host/media_jobs/gen.zig no longer spells \(TurboLoraFetch.fileName) — the app would fetch a file the server never looks for")
     }
 }

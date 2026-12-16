@@ -7,8 +7,8 @@
 # Metal prefill time on a KV-cache hit. A per-LoadedModel tokenize cache
 # makes the second hit on an identical prompt drop tokenize_ms to ≤ 1ms.
 #
-# This is the regression test. Reverting the cache in src/chat.zig (or the
-# handler plumbing in src/server.zig) MUST flip this test red.
+# This is the regression test. Reverting the cache in src/host/chat/chat.zig (or the
+# handler plumbing in src/host/http/server.zig) MUST flip this test red.
 #
 # Env:
 #   MODEL    Any MLX model. Default: Gemma 4 E4B 4-bit under Sandisk.
@@ -16,24 +16,26 @@
 #   BINARY   Default ./zig-out/bin/mlx-serve.
 
 set -uo pipefail
+source "$(dirname "$0")/lib/server.sh"
 
 PORT="${PORT:-19105}"
 BIN="${BINARY:-./zig-out/bin/mlx-serve}"
-MODEL="${MODEL:-/Volumes/Sandisk_1TB/Models/mlx-community/gemma-4-e4b-it-4bit}"
+source "$(dirname "$0")/_lib_models.sh"
+MODEL="${MODEL:-$(find_model mlx-community/gemma-4-e4b-it-4bit)}"
 BASE="http://127.0.0.1:$PORT"
 
 [ -d "$MODEL" ] || { echo "SKIP: model dir missing: $MODEL"; exit 0; }
 [ -x "$BIN" ]   || { echo "fail: build mlx-serve first ($BIN)"; exit 1; }
 command -v jq >/dev/null || { echo "needs jq"; exit 1; }
 
-pkill -9 -f "mlx-serve.*port $PORT" 2>/dev/null
+srv_preclean "$PORT"
 sleep 1
 
 LOG="$(mktemp)"
 SERVER_PID=""
 cleanup() {
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null
-    pkill -9 -f "mlx-serve.*port $PORT" 2>/dev/null
+    srv_preclean "$PORT"
     rm -f "$LOG"
 }
 trap cleanup EXIT INT TERM
@@ -43,11 +45,7 @@ trap cleanup EXIT INT TERM
 "$BIN" --model "$MODEL" --serve --port "$PORT" --ctx-size 8192 \
     --prefix-cache-entries 4 --log-level warn > "$LOG" 2>&1 &
 SERVER_PID=$!
-for _ in $(seq 1 180); do
-    curl -sf --max-time 2 "$BASE/health" 2>/dev/null | grep -q '"ok"' && break
-    kill -0 "$SERVER_PID" 2>/dev/null || { echo "fail: server died:"; tail -20 "$LOG"; exit 1; }
-    sleep 0.5
-done
+srv_wait_health "$BASE" 180 0.5 "$SERVER_PID" || kill -0 "$SERVER_PID" 2>/dev/null || { echo "fail: server died:"; tail -20 "$LOG"; exit 1; }
 
 # A medium-length user prompt (~400 chars). Long enough that tokenize takes
 # real time on cold; short enough to keep the test snappy.

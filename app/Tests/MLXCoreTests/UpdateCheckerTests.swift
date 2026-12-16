@@ -4,9 +4,9 @@ import XCTest
 /// Pins the pure logic behind the in-app updater (Services/UpdateChecker.swift):
 /// CalVer tag parsing/comparison, GitHub `releases/latest` JSON → `AppUpdate`
 /// extraction (DMG asset pick, draft/prerelease skip), the daily auto-check
-/// throttle, and the mounted-DMG app-bundle discovery used by the installer.
-/// The network fetch, hdiutil mount, and bundle swap are exercised live; the
-/// decisions they act on are all pinned here.
+/// throttle, what a check keeps across a relaunch (fetch stubbed), and the
+/// mounted-DMG app-bundle discovery used by the installer. The hdiutil mount
+/// and bundle swap are exercised live.
 final class UpdateCheckerTests: XCTestCase {
 
     // MARK: - CalVer parsing
@@ -237,5 +237,148 @@ final class UpdateCheckerTests: XCTestCase {
         let old = URL(fileURLWithPath: "/Applications/MLX-Serve.app")
         XCTAssertEqual(UpdateChecker.installDestination(replacing: old, newAppName: "MLX-Serve.app").path,
                        "/Applications/MLX-Serve.app")
+    }
+
+    // MARK: - Beta channel (pre-releases)
+
+    func testTheBetaChannelOrdersPreReleasesBelowTheirRelease() {
+        XCTAssertTrue(UpdateChecker.isNewer("v26.8.11-pre-release.1", than: "26.8.10", includePrereleases: true))
+        XCTAssertTrue(UpdateChecker.isNewer("v26.8.10-pre-release.2", than: "26.8.10-pre-release.1", includePrereleases: true))
+        XCTAssertTrue(UpdateChecker.isNewer("v26.8.10", than: "26.8.10-pre-release.2", includePrereleases: true))
+        XCTAssertFalse(UpdateChecker.isNewer("v26.8.10-pre-release.1", than: "26.8.10", includePrereleases: true))
+        XCTAssertFalse(UpdateChecker.isNewer("v26.8.11-beta", than: "26.8.10", includePrereleases: true),
+                       "only the release flow's own suffix is a version")
+        XCTAssertFalse(UpdateChecker.isNewer("v26.8.11-pre-release.1", than: "26.8.10"),
+                       "the stable channel never offers a pre-release")
+    }
+
+    private func releasesJSON(_ releases: [(tag: String, prerelease: Bool, draft: Bool)]) -> Data {
+        let items = releases.map { r in
+            String(decoding: releaseJSON(tag: r.tag, draft: r.draft, prerelease: r.prerelease), as: UTF8.self)
+        }
+        return Data("[\(items.joined(separator: ","))]".utf8)
+    }
+
+    func testTheBetaChannelPicksTheNewestReleaseOrPreRelease() throws {
+        let list = releasesJSON([
+            ("v26.11.5-pre-release.2", true, true),
+            ("v26.11.5-pre-release.1", true, false),
+            ("v26.11.4", false, false),
+            ("v26.11.4-pre-release.1", true, false),
+        ])
+        let beta = try XCTUnwrap(UpdateChecker.findUpdate(inReleaseJSON: list, currentVersion: "26.11.4",
+                                                          includePrereleases: true))
+        XCTAssertEqual(beta.tagName, "v26.11.5-pre-release.1", "a draft is never offered")
+        XCTAssertNil(UpdateChecker.findUpdate(inReleaseJSON: list, currentVersion: "26.11.4"))
+        XCTAssertEqual(UpdateChecker.findUpdate(inReleaseJSON: list, currentVersion: "26.11.3")?.tagName, "v26.11.4")
+    }
+
+    @MainActor
+    func testTheBetaChannelChecksTheReleaseList() async throws {
+        let list = releasesJSON([("v99.1.1-pre-release.1", true, false), ("v99.1.0", false, false)])
+        let saved = UserDefaults.standard.object(forKey: UpdateChecker.includePrereleasesKey)
+        UserDefaults.standard.set(true, forKey: UpdateChecker.includePrereleasesKey)
+        defer { UserDefaults.standard.set(saved, forKey: UpdateChecker.includePrereleasesKey) }
+        try await withStubbedRelease(status: 200, body: list) {
+            let found = await UpdateChecker().check()
+            XCTAssertEqual(found?.tagName, "v99.1.1-pre-release.1")
+            XCTAssertEqual(ReleaseStub.lastURL, UpdateChecker.releasesURL)
+        }
+    }
+
+    @MainActor
+    func testTurningBetaOnDuringACheckStillReadsTheList() async throws {
+        let saved = UserDefaults.standard.object(forKey: UpdateChecker.includePrereleasesKey)
+        UserDefaults.standard.set(false, forKey: UpdateChecker.includePrereleasesKey)
+        defer {
+            UserDefaults.standard.set(saved, forKey: UpdateChecker.includePrereleasesKey)
+            ReleaseStub.bodies = [:]
+            ReleaseStub.onLoad = nil
+        }
+        ReleaseStub.bodies = [UpdateChecker.releasesURL: releasesJSON([("v99.1.1-pre-release.1", true, false)])]
+        ReleaseStub.onLoad = { url in
+            if url == UpdateChecker.latestReleaseURL {
+                UserDefaults.standard.set(true, forKey: UpdateChecker.includePrereleasesKey)
+            }
+        }
+        try await withStubbedRelease(status: 200, body: releaseJSON(tag: "v99.1.0")) {
+            let found = await UpdateChecker().check()
+            XCTAssertEqual(found?.tagName, "v99.1.1-pre-release.1")
+        }
+    }
+
+    @MainActor
+    func testLeavingTheBetaChannelDropsAPreReleaseOffer() {
+        let checker = UpdateChecker()
+        let saved = UserDefaults.standard.object(forKey: UpdateChecker.includePrereleasesKey)
+        let savedRelease = UserDefaults.standard.object(forKey: UpdateChecker.lastReleaseKey)
+        defer {
+            UserDefaults.standard.set(saved, forKey: UpdateChecker.includePrereleasesKey)
+            UserDefaults.standard.set(savedRelease, forKey: UpdateChecker.lastReleaseKey)
+        }
+        UserDefaults.standard.set(releasesJSON([("v99.1.1-pre-release.1", true, false)]),
+                                  forKey: UpdateChecker.lastReleaseKey)
+        checker.includePrereleases = true
+        XCTAssertEqual(checker.available?.tagName, "v99.1.1-pre-release.1")
+        checker.includePrereleases = false
+        XCTAssertNil(checker.available)
+    }
+
+    // MARK: - Relaunch and failed checks
+
+    /// The check runs once a day, so a relaunch inside that day still shows what it found.
+    @MainActor
+    func testAFoundUpdateSurvivesARelaunch() async throws {
+        let body = releaseJSON(tag: "v99.1.1", assets: [("MLX-Serve.dmg", "https://example.invalid/MLX-Serve.dmg")])
+        try await withStubbedRelease(status: 200, body: body) {
+            let found = await UpdateChecker().check()
+            XCTAssertNotNil(found)
+            XCTAssertEqual(UpdateChecker().available, found)
+        }
+    }
+
+    /// A check that got no answer must not close the daily throttle.
+    @MainActor
+    func testAFailedCheckLeavesTheDailyThrottleOpen() async throws {
+        try await withStubbedRelease(status: 503, body: Data()) {
+            await UpdateChecker().check()
+            XCTAssertNil(UserDefaults.standard.object(forKey: UpdateChecker.lastCheckKey))
+        }
+    }
+
+    @MainActor
+    private func withStubbedRelease(status: Int, body: Data, _ run: () async throws -> Void) async throws {
+        let keys = [UpdateChecker.lastCheckKey, UpdateChecker.lastReleaseKey]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        keys.forEach { UserDefaults.standard.removeObject(forKey: $0) }
+        ReleaseStub.status = status
+        ReleaseStub.body = body
+        URLProtocol.registerClass(ReleaseStub.self)
+        defer {
+            URLProtocol.unregisterClass(ReleaseStub.self)
+            for (key, value) in zip(keys, saved) { UserDefaults.standard.set(value, forKey: key) }
+        }
+        try await run()
+    }
+}
+
+private final class ReleaseStub: URLProtocol {
+    nonisolated(unsafe) static var status = 200
+    nonisolated(unsafe) static var body = Data()
+    nonisolated(unsafe) static var lastURL: URL?
+    nonisolated(unsafe) static var bodies: [URL: Data] = [:]
+    nonisolated(unsafe) static var onLoad: ((URL?) -> Void)?
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url == UpdateChecker.latestReleaseURL || request.url == UpdateChecker.releasesURL
+    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        Self.lastURL = request.url
+        Self.onLoad?(request.url)
+        let response = HTTPURLResponse(url: request.url!, statusCode: Self.status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: request.url.flatMap { Self.bodies[$0] } ?? Self.body)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }
