@@ -69,13 +69,28 @@ enum ModernDrawing {
     /// One waveform bar and the gap after it.
     static let barPitch: CGFloat = 3
 
+    /// CoreGraphics aborts (`CGPathAddRoundedRect`) when `2 * corner > rect.{width,height}`
+    /// or when a rect has zero/non-finite dimensions. Always clamp radii to half the shorter edge.
+    private static func safeRoundedRectPath(_ rect: CGRect, radius: CGFloat) -> CGPath? {
+        guard rect.width > 0, rect.height > 0, rect.width.isFinite, rect.height.isFinite else { return nil }
+        let r = max(0, min(radius, rect.width / 2, rect.height / 2))
+        return CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
+    }
+
+    private static func addSafeRoundedRect(to path: CGMutablePath, in rect: CGRect, radius: CGFloat) {
+        guard rect.width > 0, rect.height > 0, rect.width.isFinite, rect.height.isFinite else { return }
+        let r = max(0, min(radius, rect.width / 2, rect.height / 2))
+        path.addRoundedRect(in: rect, cornerWidth: r, cornerHeight: r)
+    }
+
     /// The cover: the clip's two hues, the spectrum in white along its foot,
     /// and a note while nothing sounds.
     static func cover(_ cg: CGContext, size: CGSize, colors: (NSColor, NSColor), levels: [Float], resting: Bool) {
+        guard size.width > 0, size.height > 0,
+              let clipPath = safeRoundedRectPath(CGRect(origin: .zero, size: size), radius: size.width * 0.1) else { return }
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
-        let radius = size.width * 0.1
         cg.saveGState()
-        cg.addPath(CGPath(roundedRect: CGRect(origin: .zero, size: size), cornerWidth: radius, cornerHeight: radius, transform: nil))
+        cg.addPath(clipPath)
         cg.clip()
         let wash = CGGradient(colorsSpace: space, colors: [colors.0.cgColor, colors.1.cgColor] as CFArray, locations: [0, 1])!
         cg.drawLinearGradient(wash, start: .zero, end: CGPoint(x: size.width, y: size.height), options: [])
@@ -100,9 +115,11 @@ enum ModernDrawing {
             let base = size.height - inset, tallest = size.height * 0.6
             let path = CGMutablePath()
             for (i, level) in levels.enumerated() {
-                let height = max(2, CGFloat(min(1, level)) * tallest)
-                path.addRoundedRect(in: CGRect(x: inset + CGFloat(i) * slot + (slot - width) / 2, y: base - height, width: width, height: height),
-                                    cornerWidth: width / 2, cornerHeight: width / 2)
+                let clamped = level.isFinite ? min(1, max(0, level)) : 0
+                let height = max(2, CGFloat(clamped) * tallest)
+                addSafeRoundedRect(to: path,
+                                   in: CGRect(x: inset + CGFloat(i) * slot + (slot - width) / 2, y: base - height, width: width, height: height),
+                                   radius: width / 2)
             }
             cg.addPath(path)
             cg.setFillColor(NSColor.white.withAlphaComponent(0.9).cgColor)
@@ -122,6 +139,7 @@ enum ModernDrawing {
     /// faint, a flat track until the outline is read. `times` nil leaves the
     /// clocks out.
     static func waveform(_ cg: CGContext, size: CGSize, envelope: [Float], fraction: Double, times: (elapsed: Double, total: Double)?) {
+        guard size.width > 0, size.height > 0 else { return }
         let band = seekHitRect(size: size).height
         let mid = (band / 2).rounded()
         let bars = SpectrumAnalyzer.bars(envelope, count: barCount(width: size.width))
@@ -134,10 +152,12 @@ enum ModernDrawing {
             let lit = CGMutablePath(), dim = CGMutablePath()
             let width = barPitch - 1
             for (i, level) in bars.enumerated() {
-                let height = max(2, CGFloat(level) * band)
-                ((Double(i) + 0.5) / Double(bars.count) <= fraction ? lit : dim)
-                    .addRoundedRect(in: CGRect(x: CGFloat(i) * barPitch, y: mid - height / 2, width: width, height: height),
-                                    cornerWidth: width / 2, cornerHeight: width / 2)
+                let clamped = level.isFinite ? min(1, max(0, level)) : 0
+                let height = max(2, CGFloat(clamped) * band)
+                let target = (Double(i) + 0.5) / Double(bars.count) <= fraction ? lit : dim
+                addSafeRoundedRect(to: target,
+                                   in: CGRect(x: CGFloat(i) * barPitch, y: mid - height / 2, width: width, height: height),
+                                   radius: width / 2)
             }
             for (path, color) in [(dim, NSColor.tertiaryLabelColor), (lit, NSColor.controlAccentColor)] {
                 cg.addPath(path)
@@ -157,24 +177,30 @@ enum ModernDrawing {
     /// The pane's progress in the waveform's place while it generates; with no
     /// number yet, a block sweeps to and fro.
     static func progress(_ cg: CGContext, size: CGSize, fraction: Double?) {
+        guard size.width > 0, size.height > 0 else { return }
         let mid = (seekHitRect(size: size).height / 2).rounded()
-        cg.setFillColor(NSColor.quaternaryLabelColor.cgColor)
-        cg.addPath(CGPath(roundedRect: CGRect(x: 0, y: mid - 2, width: size.width, height: 4), cornerWidth: 2, cornerHeight: 2, transform: nil))
-        cg.fillPath()
+        if let track = safeRoundedRectPath(CGRect(x: 0, y: mid - 2, width: size.width, height: 4), radius: 2) {
+            cg.setFillColor(NSColor.quaternaryLabelColor.cgColor)
+            cg.addPath(track)
+            cg.fillPath()
+        }
         let bar = fraction.map { CGRect(x: 0, y: mid - 2, width: size.width * CGFloat(min(1, max(0, $0))), height: 4) }
             ?? CGRect(x: RadioStrip.blockOffset(time: Date().timeIntervalSinceReferenceDate, width: size.width), y: mid - 2,
                       width: RadioStrip.blockWidth, height: 4)
-        cg.setFillColor(NSColor.controlAccentColor.cgColor)
-        cg.addPath(CGPath(roundedRect: bar, cornerWidth: 2, cornerHeight: 2, transform: nil))
-        cg.fillPath()
+        if let barPath = safeRoundedRectPath(bar, radius: 2) {
+            cg.setFillColor(NSColor.controlAccentColor.cgColor)
+            cg.addPath(barPath)
+            cg.fillPath()
+        }
     }
 
     /// The running radio's line: an accent fill grows behind its status as the
     /// track is composed; with no number yet, a block sweeps to and fro.
     static func radioStrip(_ cg: CGContext, size: CGSize, text: String, progress: Double?) {
         let box = CGRect(origin: .zero, size: size)
+        guard let clipPath = safeRoundedRectPath(box, radius: 6) else { return }
         cg.saveGState()
-        cg.addPath(CGPath(roundedRect: box, cornerWidth: 6, cornerHeight: 6, transform: nil))
+        cg.addPath(clipPath)
         cg.clip()
         cg.setFillColor(NSColor.quaternaryLabelColor.cgColor)
         cg.fill(box)

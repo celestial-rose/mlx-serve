@@ -141,4 +141,24 @@ final class ModernAudioPlayerTests: XCTestCase {
         XCTAssertEqual(SpectrumAnalyzer.bars([0.4], count: 3), [0.4, 0.4, 0.4])
         XCTAssertEqual(SpectrumAnalyzer.bars([], count: 3), [])
     }
+
+    /// Regression: CoreGraphics on macOS 15 aborts in CGPathAddRoundedRect if 2*radius exceeds
+    /// width or height (e.g. cover spectrum bar at level 0 where width=2.28 > height=2.0, or progress at 0%).
+    @MainActor
+    func testModernDrawingHandlesZeroLevelsAndNarrowRectsWithoutAsserting() throws {
+        let space = CGColorSpaceCreateDeviceRGB()
+        let cg = try XCTUnwrap(CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                                         space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let coverSize = CGSize(width: ModernAudioPlayer.coverSize, height: ModernAudioPlayer.coverSize)
+        let colors = (NSColor.systemBlue, NSColor.systemPurple)
+        // Exact crash trigger: 19 zero-level bars (height=2, width=2.28) + NaN + 1.0 + empty canvas.
+        ModernDrawing.cover(cg, size: coverSize, colors: colors, levels: [Float](repeating: 0, count: SpectrumAnalyzer.bands), resting: false)
+        ModernDrawing.cover(cg, size: coverSize, colors: colors, levels: [0, .nan, 0.5, 1.0], resting: false)
+        ModernDrawing.cover(cg, size: .zero, colors: colors, levels: [0], resting: false)
+        // Progress at 0% and 0.5% (bar.width < 4 with cornerWidth=2) and narrow waveform/radio strip.
+        ModernDrawing.progress(cg, size: CGSize(width: 200, height: 30), fraction: 0.0)
+        ModernDrawing.progress(cg, size: CGSize(width: 200, height: 30), fraction: 0.005)
+        ModernDrawing.waveform(cg, size: CGSize(width: 200, height: 30), envelope: [0, .nan, 1], fraction: 0.5, times: nil)
+        ModernDrawing.radioStrip(cg, size: CGSize(width: 4, height: 4), text: "x", progress: 0.2)
+    }
 }
