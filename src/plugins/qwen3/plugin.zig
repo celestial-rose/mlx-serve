@@ -16,6 +16,7 @@ const streamed = @import("../../sdk/weights/streamed.zig");
 const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const ld = @import("load.zig");
+const embedding = @import("embedding.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 pub const config = @import("config.zig");
@@ -57,8 +58,28 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{},
     .spec = &.{ .trunk_weight = &trunkWeight },
-    .weights = &.{},
+    .weights = &.{ .keep_key = &keepKey },
+    .dist = &.{ .plan = &bases.span.planByEngine, .serve = &distServe, .supports_pipeline = &supportsPipeline },
 };
+
+/// A pipeline span loads its own layers, and rank 0 the ends too.
+fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+    return config.of(p).span.keeps(key.slice());
+}
+
+/// The dense trunk splits by layers, every Mac taking at least one.
+fn supportsPipeline(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
+    const c = config.of(p);
+    return !c.moe and c.num_hidden_layers >= hosts;
+}
+
+fn distServe(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    return switch (m.body) {
+        .dense => |*d| run_mod.tableServe(Dense, &d.base, f, out),
+        .moe => Verdict.refuse(.unsupported, "qwen3: the MoE layout serves no pipeline stage"),
+    };
+}
 
 const gpa = ld.gpa;
 const Verdict = abi.Verdict;
@@ -132,7 +153,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const src = ctx.weights orelse return error.NoWeightSource;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     var r: ld.Reader = undefined;
-    try r.open(src, c.block_json, ld.probePrefix(src, "model") orelse return error.MissingWeight, s);
+    var probe_buf: [64]u8 = undefined;
+    try r.open(src, c.block_json, ld.probePrefix(src, "model", c.span.probe(&probe_buf)) orelse return error.MissingWeight, s);
     defer r.close();
 
     const m = try gpa.create(Loaded);
@@ -164,21 +186,25 @@ fn norm(m: *Loaded, r: *ld.Reader, comptime leaf: []const u8, i: usize) !Array {
 
 fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
     const d = &m.body.dense;
-    d.layers = try gpa.alloc(Dense.Layer, c.num_hidden_layers);
+    const join_gate_up = embedding.eligible(r, c);
+    d.layers = try gpa.alloc(Dense.Layer, c.span.count);
     const freqs = try ropeFreqs(m, c);
     const hidden = c.hidden_size;
     const q_rows = c.num_attention_heads * c.head_dim;
     var nb: [256]u8 = undefined;
-    for (d.layers, 0..) |*L, i| {
+    for (d.layers, 0..) |*L, j| {
+        const i = c.span.layer(j);
         var q = try r.proj(try r.name(&nb, "layers.{d}.self_attn.q_proj", .{i}), hidden);
         var k = try r.proj(try r.name(&nb, "layers.{d}.self_attn.k_proj", .{i}), hidden);
         var v = try r.proj(try r.name(&nb, "layers.{d}.self_attn.v_proj", .{i}), hidden);
         const o = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{i}), q_rows);
-        var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
-        var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
+        var gate = if (join_gate_up) Linear{} else try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
+        var up = if (join_gate_up) Linear{} else try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
         const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
         const qkv = if (q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
-        const gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+        const gu = if (join_gate_up)
+            try embedding.join(r, &m.owned, i)
+        else if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
         for ([_]Linear{ q, k, v, o, gate, up, down }) |l| try m.owned.linear(l);
         L.* = .{
             .input_norm = try norm(m, r, "input_layernorm.weight", i),
@@ -207,7 +233,9 @@ fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
             .mlp = .{ .gate = gate, .up = up, .down = down, .gu = gu, .rows_joined = qkv.built() },
         };
     }
-    d.base.weights = try trunk(Dense, m, r, c, d.layers);
+    // A pipeline worker's span holds no ends: its forwards start from the residual and end before the final norm
+    // (`run.Stage`), so those weights are never read.
+    d.base.weights = if (c.span.holdsEnds()) try trunk(Dense, m, r, c, d.layers) else .{ .embed = undefined, .layers = d.layers, .final_norm = undefined, .head = undefined };
 }
 
 /// Embedding, final norm and head, as the engine binds them.

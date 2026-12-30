@@ -7,6 +7,8 @@
 #  3. A prompt over the context size
 #     (refused before a slot exists) -> requests_rejected_total  +1, nothing else moves.
 #  4. A 404 and a malformed body     -> no counter moves.
+#  5. A non-streamed reply cut at
+#     its stop string                -> requests_success_total   +1, nothing else moves.
 #
 # Usage: ./tests/test_metrics_outcomes.sh [model_dir] [port]
 #   Starts its own server. Default model: Gemma 4 E4B 8-bit.
@@ -82,28 +84,40 @@ wait_for() {
     return 1
 }
 
+decoded() {
+    curl -fsS "$BASE/metrics.json" | python3 -c 'import json, sys; print(json.load(sys.stdin)["counters"]["generation_tokens_decoded_total"])'
+}
+
 BASELINE=$(settled)
 echo "baseline (success cancelled failed rejected): $BASELINE"
 read -r S0 C0 F0 R0 <<< "$BASELINE"
 
 echo ""
 echo "── 1. completed request ──"
-curl -s "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d '{"messages":[{"role":"user","content":"Say hi."}],"max_tokens":8}' >/dev/null
+D0=$(decoded)
+USAGE=$(curl -s "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d '{"messages":[{"role":"user","content":"Say hi."}],"max_tokens":8}' |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["usage"]["completion_tokens"])')
 wait_for 1 $((S0 + 1))
 read -r S1 C1 F1 R1 <<< "$(settled)"
+D1=$(decoded)
+check "decoded counter grew by completion_tokens ($D0 -> $D1, usage $USAGE)" \
+    "$([ -n "$D0" ] && [ -n "$D1" ] && [ "$USAGE" -gt 0 ] && [ "$((D1 - D0))" = "$USAGE" ] && echo 1 || echo 0)"
 check "success +1" "$([ "$S1" = "$((S0 + 1))" ] && echo 1 || echo 0)"
 check "cancelled, failed, rejected unchanged" \
     "$([ "$C1" = "$C0" ] && [ "$F1" = "$F0" ] && [ "$R1" = "$R0" ] && echo 1 || echo 0)"
 
 echo ""
 echo "── 2. stream dropped mid-decode ──"
-# Cut at 1 s: the 1024 window caps the reply near 1000 tokens, which a fast chip finishes in 2.
-curl -sN --max-time 1 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+# Drop after the first content delta rather than on a timer that could expire during prefill.
+curl -sN --max-time 30 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
     -d '{"messages":[{"role":"user","content":"Write a very long story about a lighthouse keeper."}],"max_tokens":900,"stream":true}' \
-    >/dev/null 2>&1
+    | awk '/^data: .*"content"[[:space:]]*:[[:space:]]*"[^"]/ {exit}'
 wait_for 2 $((C1 + 1))
 read -r S2 C2 F2 R2 <<< "$(settled)"
+D2=$(decoded)
+check "tokens from the dropped stream remain counted ($D1 -> $D2)" \
+    "$([ "$D2" -gt "$D1" ] && echo 1 || echo 0)"
 check "cancelled +1" "$([ "$C2" = "$((C1 + 1))" ] && echo 1 || echo 0)"
 check "success, failed, rejected unchanged" \
     "$([ "$S2" = "$S1" ] && [ "$F2" = "$F1" ] && [ "$R2" = "$R1" ] && echo 1 || echo 0)"
@@ -126,6 +140,16 @@ curl -s -o /dev/null "$BASE/v1/chat/completions" -H 'Content-Type: application/j
 read -r S4 C4 F4 R4 <<< "$(settled)"
 check "404 and malformed body move no counter" \
     "$([ "$S4 $C4 $F4 $R4" = "$S3 $C3 $F3 $R3" ] && echo 1 || echo 0)"
+
+echo ""
+echo "── 5. non-streamed reply cut at its stop string ──"
+curl -s -o /dev/null "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d '{"messages":[{"role":"user","content":"Count from 1 to 100, comma separated, numbers only."}],"max_tokens":400,"stop":["12"],"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}'
+wait_for 1 $((S4 + 1))
+read -r S5 C5 F5 R5 <<< "$(settled)"
+check "success +1" "$([ "$S5" = "$((S4 + 1))" ] && echo 1 || echo 0)"
+check "cancelled, failed, rejected unchanged" \
+    "$([ "$C5" = "$C4" ] && [ "$F5" = "$F4" ] && [ "$R5" = "$R4" ] && echo 1 || echo 0)"
 
 echo ""
 echo "Results: $PASS passed, $FAIL failed"

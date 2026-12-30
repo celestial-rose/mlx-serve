@@ -12,7 +12,7 @@ const model_mod = @import("../../../sdk/config/model.zig");
 const dsv4_mod = @import("../../../plugins/deepseek_v4/deepseek_v4.zig");
 const log = @import("../../../sdk/util/log.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 
@@ -26,6 +26,7 @@ const physicalMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
+const warmForwardRows = @import("bills.zig").warmForwardRows;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
@@ -53,6 +54,13 @@ const PREFILL_RUNTIME_FLOOR_BYTES = @import("bills.zig").PREFILL_RUNTIME_FLOOR_B
 /// DeepSeek-V4.1's prompt pass (`deepseek_v41.prefillBytes`) over the engine's config.
 pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
     return dsv41_mod.prefillBytes(config, config.kvBytesPerToken(), seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
+}
+
+/// The rows a moved restore already holds (`WarmPrefix.will_donate`), at the bill's own margin; none for a share,
+/// which the first append copies, or for a prompt past the buffers' capacity, whose grow allocates beside them.
+fn dsv41WarmCredit(config: *const model_mod.ModelConfig, warm: WarmPrefix, seq: u64) u64 {
+    if (warm.grows(seq)) return 0;
+    return warm.creditedRows(seq) *| config.kvBytesPerToken() * 5 / 4;
 }
 const prefillStreamBytesPerToken = @import("bills.zig").prefillStreamBytesPerToken;
 const prefillDequantWeightBytes = @import("bills.zig").prefillDequantWeightBytes;
@@ -115,9 +123,18 @@ pub fn prefillChunkCap(
     hot_cache_ask: u64,
 ) u64 {
     if (!config.longCtxGated()) {
-        // Ungated: the ask is spoken for, and a quarter of what is left is the whole cap.
         const spoken_for: u64 = active_mem +| hot_cache_ask;
-        return (ceiling -| spoken_for) / PREFILL_RESERVE_BUDGET_SHARE;
+        const available = ceiling -| spoken_for;
+        const share = available / PREFILL_RESERVE_BUDGET_SHARE;
+        // A resident V4.1 pass prices the entire context, including compressed state. Keep the
+        // widest chunk when it costs no context, avoiding another sweep of the expert banks.
+        if (config.isDsv41() and !config.caps().streamed_weights and config.stream_experts_override == null and config.passHooks() == null) {
+            const width = config.prefillChunkMax();
+            const context = config.contextCap();
+            if (context >= width and dsv41PrefillMemoryNeeded(config, context, width) <= available)
+                return @max(share, dsv41PrefillMemoryNeeded(config, width, width));
+        }
+        return share;
     }
     const serving_budget: u64 = ceiling -| active_mem;
     // Two ask-independent bars: a share of the serving budget, and whatever the pinned context leaves less a cache worth having.
@@ -284,11 +301,12 @@ pub fn prefillNeededAtChunk(
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
     // A model that sizes its own prompt passes (`ModelTable.passes`) bills them.
     if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
-    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
+    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk) -| dsv41WarmCredit(config, warm, seq);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
+    const fwd_rows = warmForwardRows(seq, warm.matched_tokens);
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
-        qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
+        qsaMaskBytes(config, @min(chunk, fwd_rows), seq) +
         drafter;
 }
 
@@ -1359,7 +1377,7 @@ test "pinPrefillChunk bills the pin's measured live resident, not the static bil
 
     var cfg = longCtxTestConfig();
     const ceiling = contextCeiling();
-    cfg.resident_bill = ceiling * 15 / 16;
+    cfg.resident_bill = ceiling / 32 * 31;
     cfg.measured_resident = ceiling / 2;
 
     const kv_bits: u64 = defaultKvBits(&cfg);
@@ -1367,8 +1385,10 @@ test "pinPrefillChunk bills the pin's measured live resident, not the static bil
     const hot_cache_ask = resolvedPrefixCacheMem();
     const measured_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.measured_resident, ctx_kv, hot_cache_ask, 0);
     const static_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.resident_bill, ctx_kv, hot_cache_ask, 0);
-    // The fixture must separate the two bills, or the pin's choice is unobservable.
+    // The fixture must separate the two bills, under CUDA's chunk cap too, or the pin's choice is unobservable; and
+    // the static one from a full ceiling, or the clamp below is.
     try t.expect(measured_width != static_width);
+    try t.expect(static_width > PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1]);
     // The pin takes the measured width (fails on main, where only `resident_bill` sizes the pin).
     try t.expectEqual(measured_width, pinPrefillChunk(&cfg));
     // 0 `measured_resident` — a test, a headless path, the pre-weights pin — falls back to the static bill.
@@ -1788,11 +1808,27 @@ test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 1
 
     // The verdict flips: admitted outright, no eviction pass. Under-crediting is the safe direction.
     try t.expect(warm < available);
-    try t.expect(warm / mb > 6_500 and warm / mb < 8_500);
+    try t.expect(warm / mb > 3_500 and warm / mb < 6_500);
 
     // A cold prompt on the same box keeps the old refusal.
     try t.expect(prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{}) > available);
     try t.expect(prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{ .matched_tokens = 0, .capacity_tokens = capacity, .will_donate = true }) > available);
+}
+
+test "dsv41 prefill: widen only when the entire context still fits beside the cache" {
+    const t = std.testing;
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer cfg.deinit(t.allocator);
+    const GiB: u64 = 1 << 30;
+    const full = dsv41PrefillMemoryNeeded(&cfg, cfg.contextCap(), 8192);
+    const wide = dsv41PrefillMemoryNeeded(&cfg, 8192, 8192);
+    const weights = 215 * GiB;
+    const cache = 2 * GiB;
+    const ceiling = weights + cache + full;
+    try t.expect(full / PREFILL_RESERVE_BUDGET_SHARE < wide);
+    try t.expectEqual(@as(u32, 8192), resolvePrefillChunk(&cfg, 16, ceiling, weights, 0, cache));
+    try t.expect(resolvePrefillChunk(&cfg, 16, ceiling, weights, 0, cache + 1) < 8192);
+    try t.expect(resolvePrefillChunk(&cfg, 16, weights, weights, 0, cache) == 512);
 }
 
 test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only" {
@@ -1837,6 +1873,9 @@ test "the live 364k session's admission numbers reproduce, to the megabyte" {
     const t = std.testing;
     sparse_score.qsa_score_fused_override = false;
     defer sparse_score.qsa_score_fused_override = null;
+    const prefill_dq_gemm = @import("../../../sdk/blocks/linear/prefill_dq_gemm.zig");
+    prefill_dq_gemm.prefill_dq_gemm_override = true; // the incident's Mac: off by default on CUDA
+    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
     const cfg = qwen4ExpLive364kConfig();
     const mb: u64 = 1024 * 1024;
     const kv_bits: u64 = 8;
@@ -1908,4 +1947,25 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     // A table from before the field plans nothing and bills nothing of its own.
     table.size = @offsetOf(abi.ModelTable, "passes");
     try t.expect(cfg.passHooks() == null and cfg.passPromptBill(4096, 4096, 16) == null);
+}
+
+test "dsv41 prefill: a warm turn whose cold prefill fits is admitted when its restore takes the entry over" {
+    const t = std.testing;
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer cfg.deinit(t.allocator);
+    const seq: u64 = 576_345;
+    const matched: u64 = 575_852;
+    const chunk: u64 = 8192;
+    const entry = matched * cfg.kvBytesPerToken();
+    const cold = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{});
+    // The room the cold prefill fits in once it may evict the restored entry, which a shared restore keeps.
+    const room = cold - entry;
+    // A share is credited nothing: its first append copies the rows.
+    const shared = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = 719_815 });
+    try t.expectEqual(cold, shared);
+    const moved = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = 719_815, .will_donate = true });
+    try t.expect(moved <= room);
+    // A prompt past the moved buffers' capacity regrows them beside the old ones: no credit.
+    const grows = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = seq - 1, .will_donate = true });
+    try t.expectEqual(cold, grows);
 }

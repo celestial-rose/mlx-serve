@@ -40,6 +40,26 @@ final class ModelSettingsApplyTests: XCTestCase {
         XCTAssertTrue(Qwen4Prefill.off.status(requested: .experts).contains("Exact"))
     }
 
+    /// Bar: an STQ pack on Sushi shows no MLX-only row, whether the server reports its engine or only the disk knows.
+    func testSushiHidesMlxRows() {
+        XCTAssertTrue(ModelSettingsApply.mlxRows(isGguf: false, engine: .mlx, isStq: false))
+        XCTAssertFalse(ModelSettingsApply.mlxRows(isGguf: false, engine: .sushi, isStq: true))
+        XCTAssertFalse(ModelSettingsApply.mlxRows(isGguf: false, engine: nil, isStq: true))
+        XCTAssertTrue(ModelSettingsApply.mlxRows(isGguf: false, engine: nil, isStq: false))
+        XCTAssertFalse(ModelSettingsApply.mlxRows(isGguf: true, engine: nil, isStq: false))
+    }
+
+    func testStqPackParsesFromConfig() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cfg = dir.appendingPathComponent("config.json")
+        try #"{"model_type":"deepseek_v41","expert_quant":{"format":"stq","k":3.5}}"#.write(to: cfg, atomically: true, encoding: .utf8)
+        XCTAssertTrue(DownloadManager.parseConfigMetadata(atPath: cfg.path).isStq)
+        try #"{"model_type":"deepseek_v41","quantization":{"bits":4}}"#.write(to: cfg, atomically: true, encoding: .utf8)
+        XCTAssertFalse(DownloadManager.parseConfigMetadata(atPath: cfg.path).isStq)
+    }
+
     func testStartupModelRestarts() {
         XCTAssertEqual(ModelSettingsApply.plan(serverRunning: true, loaded: true, isStartupModel: true), .restart)
     }
@@ -82,6 +102,9 @@ final class ModelSettingsMtpRowsTests: XCTestCase {
 final class ModelSettingsEngineRowTests: XCTestCase {
     func testThePickerOffersAutomaticAndTheRowsEngines() {
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "ane"], stored: nil), ["", "mlx", "ane"])
+        XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx", "splash"], stored: nil), ["", "mlx", "splash"])
+        XCTAssertEqual(ModelSettingsApply.engineLabel("splash"), "Splash (Metal 4)")
+        XCTAssertFalse(ModelSettingsApply.mlxRows(isGguf: false, engine: .splash, isStq: false))
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: nil), [], "one engine is no choice")
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: [], stored: nil), [], "an older server lists none")
         XCTAssertEqual(ModelSettingsApply.engineChoices(engines: ["mlx"], stored: "ane"), ["", "mlx", "ane"],
@@ -93,6 +116,8 @@ final class ModelSettingsEngineRowTests: XCTestCase {
                               contextLength: 1, modelMaxTokens: 1, engines: ["mlx", "ane"])]
         XCTAssertEqual(ModelSettingsApply.row(for: "/models/org/a", in: rows)?.engines, ["mlx", "ane"])
         XCTAssertNil(ModelSettingsApply.row(for: "/models/org/b", in: rows))
+        XCTAssertEqual(ModelSettingsApply.row(for: "/tmp/renamed-target", name: "org/a", in: rows)?.engines, ["mlx", "ane"],
+                       "a symlinked model whose target folder has another name still binds to its server row")
     }
 }
 

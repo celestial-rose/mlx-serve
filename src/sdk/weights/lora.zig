@@ -49,6 +49,7 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const rht = @import("../quant/hadamard/rht.zig");
+const row_split = @import("../blocks/dit/row_split.zig");
 
 /// Non-owning adapter reference installed on a linear layer. `at`/`bt` are
 /// pre-transposed so the hot path is two plain matmuls: bf16 for the image
@@ -149,7 +150,7 @@ fn moduleOf(k: []const u8, suffix_len: usize, flat: bool) []const u8 {
 // comment above for the taxonomy of naming schemes this covers.
 // ════════════════════════════════════════════════════════════════════════
 
-pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, bailing_hybrid, gemma4, generic };
+pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, qwen4_exp, bailing_hybrid, gemma4, generic };
 
 /// Which piece of a fused up-projection a canonical target draws from, when
 /// the source tensor packs several linears together (BFL's fused QKV in
@@ -382,6 +383,17 @@ const qwen3_5_table = blk: {
     break :blk rows;
 };
 
+// Qwen 3.8-Flash-Next / Qwen4 (`qwen4_exp`): only the output projection is a target — the launch
+// attach serves an `lm_head` adapter unfused over the affine-quantized head (#1774's adapter is
+// lm_head-only). Trunk projections are not targets: an adapter naming one fails `tableHasCanonical`.
+const qwen4_exp_table = [_]AliasRow{
+    t("lm_head", "lm_head"),                        // self row
+    t("lm_head", "model.lm_head"),                  // Hugging Face transformers
+    t("lm_head", "language_model.lm_head"),         // mlx-vlm text tower
+    t("lm_head", "language_model.model.lm_head"),   // mlx-lm VLM
+    t("lm_head", "model.language_model.lm_head"),   // Hugging Face VLM
+};
+
 // Ling 3.0 (`bailing_hybrid`): mlx-lm's module paths under `layers.{}` (`model.layers.N` in its adapter files).
 // Routed experts and the router are not targets.
 const bailing_hybrid_table = blk: {
@@ -428,6 +440,7 @@ fn archTable(arch: Arch) []const AliasRow {
         .qwen_image21 => &qwen_image21_table,
         .inkling2 => &inkling2_table,
         .qwen3_5 => &qwen3_5_table,
+        .qwen4_exp => &qwen4_exp_table,
         .bailing_hybrid => &bailing_hybrid_table,
         .gemma4 => &gemma4_table,
         .generic => &.{},
@@ -632,9 +645,9 @@ pub fn addTo(y: mlx.mlx_array, x: mlx.mlx_array, refs: []const Ref, s: mlx.mlx_s
         _ = mlx.mlx_array_free(one.at);
         _ = mlx.mlx_array_free(one.bt);
     };
-    var xa = mlx.mlx_array_new();
+    // The narrow x@A tiles by row count: a row split's share computes it at the whole sequence's.
+    const xa = try row_split.matmulAsWhole(x, one.at, s);
     defer _ = mlx.mlx_array_free(xa);
-    try mlx.check(mlx.mlx_matmul(&xa, x, one.at, s));
     try mlx.check(mlx.mlx_addmm(&out, y, xa, one.bt, one.scale, 1.0, s));
     return out;
 }
@@ -2038,7 +2051,7 @@ fn clearMlxError() !void {
 
 test "delta computes scale·(x@Aᵀ)@Bᵀ" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // x [1,2] = [1,2]; A [1,2] (r=1,in=2) → at [2,1] = [[3],[4]];
     // B [2,1] (out=2,r=1) → bt [1,2] = [[5,6]]. x@at = 11; delta = 2·[55,66].
@@ -2156,7 +2169,7 @@ test "anyActive: a stack is active only through a nonzero scale" {
 
 test "deltaSum adds every attached adapter's delta — the whole point of stacking" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // Same x/A/B as the single-delta test above, so the arithmetic is already
     // known: one ref at scale 2 gives [110, 132]. Stacking the SAME ref at
@@ -2205,7 +2218,7 @@ test "deltaSum adds every attached adapter's delta — the whole point of stacki
 
 test "addTo equals y + deltaSum in y's dtype, for one adapter and a stack" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const M = 70;
     const K = 96;
@@ -2271,7 +2284,7 @@ test "addTo equals y + deltaSum in y's dtype, for one adapter and a stack" {
 
 test "addTo rounds y once for a stack: two adapters at 1.0 equal one at 2.0" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const full = struct {
         fn f(rows: c_int, cols: c_int, v: f32, sm: mlx.mlx_stream) !mlx.mlx_array {
@@ -2323,7 +2336,7 @@ fn testBf16Matrix(al: std.mem.Allocator, rows: usize, cols: usize, seed: f32, sm
 test "addTo with a zero or tiny scale returns y, at DiT-sized shapes" {
     try clearMlxError();
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const M = 1024;
     const K = 512;
@@ -2363,7 +2376,7 @@ test "addTo with a zero or tiny scale returns y, at DiT-sized shapes" {
 test "addTo applies a negative or large scale with its sign, at DiT-sized shapes" {
     try clearMlxError();
     const a = testing.allocator;
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const M = 1024;
     const K = 512;
@@ -2492,7 +2505,7 @@ test "Stack.matches is the no-op-reuse gate: order and scales are part of identi
 
 test "prepTransposedPiece slices a fused up-projection into the right q/k/v third" {
     try clearMlxError();
-    const s = mlx.mlx_default_gpu_stream_new();
+    const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     // Fused B [out_fused=6, r=1]: rows 0-1 = "q" third, 2-3 = "k" third,
     // 4-5 = "v" third. Transposed+bf16, third `idx` should end up as
@@ -3850,4 +3863,47 @@ test "joinRefs: a joined group's delta slices into each part's own delta, zeros 
         for (0..6) |c| try testing.expectApproxEqAbs(own[1][row * 6 + c], g[14 + c], 1e-5);
     }
     try testing.expect((try joinRefs(&.{ null, null }, widths[0..2], s)) == null);
+}
+
+test "addTo over a row split's share: every row comes out as the whole sequence's do" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const parity = @import("../testing/parity.zig");
+    // MiniMax-H3's 832x480 sequence and Turbo qkv adapter over a pair: on an M5 a plain rank-64 x@A over either share
+    // tiles, and rounds, unlike the whole's (up to 1.6e-2), which drifted 4 Turbo steps to 17 dB from one Mac; so does
+    // one past the adapter's inputs but under 2048 rows. On NAX, shares past 2048 rows run unpadded and still match.
+    const out: c_int = 512;
+    for ([_][3]c_int{ .{ 2817, 1295, 5376 }, .{ 2817, 1295, 1024 }, .{ 4500, 2100, 5376 } }) |shape| {
+        const whole, const cut, const in = shape;
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 3));
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ whole, in }, 2, .bfloat16, 0, 1, key, s));
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_random_normal(&y, &[_]c_int{ whole, out }, 2, .bfloat16, 0, 1, key, s));
+        var ref: Ref = .{ .at = mlx.mlx_array_new(), .bt = mlx.mlx_array_new(), .scale = 1.0 };
+        defer testFreeRef(ref);
+        try mlx.check(mlx.mlx_random_normal(&ref.at, &[_]c_int{ in, 64 }, 2, .bfloat16, 0, 0.02, key, s));
+        try mlx.check(mlx.mlx_random_normal(&ref.bt, &[_]c_int{ 64, out }, 2, .bfloat16, 0, 0.02, key, s));
+        const want = try addTo(y, x, &.{ref}, s);
+        defer _ = mlx.mlx_array_free(want);
+        defer row_split.share().* = null;
+        for ([_][2]c_int{ .{ 0, cut }, .{ cut, whole } }) |b| {
+            row_split.share().* = .{ .mine = @intCast(b[1] - b[0]), .whole = @intCast(whole) };
+            var part: [3]mlx.mlx_array = undefined;
+            for (&part, [_]mlx.mlx_array{ x, y, want }) |*p, src| {
+                p.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(p, src, &[_]c_int{ b[0], 0 }, 2, &[_]c_int{ b[1], mlx.getShape(src)[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            }
+            defer for (part) |p| {
+                _ = mlx.mlx_array_free(p);
+            };
+            const got = try addTo(part[1], part[0], &.{ref}, s);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(@as(f32, 0), try parity.maxAbsDiffF32(got, part[2], s));
+        }
+    }
 }

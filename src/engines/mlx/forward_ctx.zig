@@ -125,6 +125,8 @@ pub const ForwardCtx = struct {
     vision_splice_offset: usize = 0,
     /// The scheduler's prefill-progress gauge, handed to a plugin that chunks a whole-prompt prefill itself.
     prefill_progress: ?*std.atomic.Value(u64) = null,
+    /// Cooperative abort flag polled between layers by whole-prompt prefills (`Forward.cancel`).
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
     /// A whole-prompt prefill's plan, absolute (`Forward.prompt_spans`, `Forward.ssm_checkpoints`), and the list its
     /// `CacheOps.checkpoint` calls file onto.
     prompt_spans: []const u64 = &.{},
@@ -178,6 +180,8 @@ pub const ForwardCtx = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `SubmitParams.adapter_id`); the plugin forward
     /// stamps it onto `abi.Forward.adapter_id`. 0 = the base model as loaded.
     adapter_id: u64 = 0,
+    /// The request's `+glp` variant (`SubmitParams.glp`), stamped onto `abi.Forward.glp`.
+    glp: bool = false,
     /// Batched-embeddings: additive key-padding mask [B, 1, 1, T] consumed
     /// by the BERT encoder forward so padded positions never attend. Null
     /// (the default) keeps the unmasked single-sequence path.

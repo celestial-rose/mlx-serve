@@ -15,6 +15,7 @@ const distributed = @import("cluster/distributed.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
 const depth_bounds = @import("spec/mtp_depth_bounds.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const glp_stack = @import("../../sdk/weights/glp.zig");
 
 pub fn settings(out: *host.Settings) void {
     out.* = .{
@@ -69,7 +70,11 @@ fn modelPropsJsonOrErr(lm: *const LoadedModel, gpa: std.mem.Allocator) ![]u8 {
     defer gpa.free(ngram_json);
     const lora_json = try props.loraPropsJson(gpa, lora_stack.propsFor(lm.path));
     defer gpa.free(lora_json);
-    return std.mem.concat(gpa, u8, &.{ ane_json, ngram_json, lora_json });
+    const glp_armed = glp_stack.launchFor(lm.path);
+    defer if (glp_armed) |armed| glp_stack.releaseVector(armed.vector);
+    const glp_json = try props.glpPropsJson(gpa, glp_armed);
+    defer gpa.free(glp_json);
+    return std.mem.concat(gpa, u8, &.{ ane_json, ngram_json, lora_json, glp_json });
 }
 
 pub fn clusterJson(gpa: std.mem.Allocator) ?[]u8 {
@@ -78,9 +83,9 @@ pub fn clusterJson(gpa: std.mem.Allocator) ?[]u8 {
 
 /// The launch flags that set the engine's own globals.
 pub fn apply(f: *const host.Flags) void {
-    scheduler_mod.no_vision_global = f.no_vision;
+    scheduler_mod.globals().no_vision = f.no_vision;
     sleep_inhibit.setEnabled(f.prevent_sleep);
-    scheduler_mod.skip_mem_preflight = f.skip_mem_preflight;
+    scheduler_mod.globals().skip_mem_preflight = f.skip_mem_preflight;
     ple_gpu_mod.pleGpu().mode = switch (f.ple_gpu) {
         .auto => ple_gpu_mod.Mode.auto,
         .on => ple_gpu_mod.Mode.on,
@@ -111,6 +116,8 @@ test "configure: the n-gram gather follows the launch choice both ways and defau
     try testing.expectEqual(host.PleGpuChoice.auto, (host.Flags{}).ple_gpu);
     const was = ple_gpu_mod.pleGpu().mode;
     defer ple_gpu_mod.pleGpu().mode = was;
+    const cli = generate_mod.prefillCli().*;
+    defer generate_mod.prefillCli().* = cli; // `apply` writes CUDA's chunk cap into it
     ple_gpu_mod.pleGpu().mode = .off;
     apply(&host.Flags{});
     try testing.expectEqual(ple_gpu_mod.Mode.auto, ple_gpu_mod.pleGpu().mode);

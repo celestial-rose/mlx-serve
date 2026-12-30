@@ -22,6 +22,7 @@ pub const types = [_][]const u8{
     "lfm3_vl",
     "lfm3_audio",
     "lfm3_omni",
+    "dory2",
     "nemotron_h",
     "nemotron_h_puzzle",
     "deepseek_v4",
@@ -58,6 +59,9 @@ pub const types = [_][]const u8{
     "glm5_next",
     "glm5_next_text",
     "bailing_hybrid",
+    "mistral_large5",
+    "pixtral",
+    "nemochonk",
 };
 
 /// Decoder types whose plugin serves the embedding arm too (a padded batch, no cache): a pack whose folder name makes

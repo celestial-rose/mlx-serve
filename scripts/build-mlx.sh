@@ -113,7 +113,7 @@ METALLIB="$STAGE/lib/mlx.metallib"
 
 NAX_COUNT="$(strings "$METALLIB" | grep -c "_nax" || true)"
 
-MINOS="$(otool -l "$STAGE/lib/libmlx.dylib" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
+MINOS="$(otool -l "$STAGE/lib/libmlx.dylib" | awk '/LC_BUILD_VERSION/{f=1} !d && f && /minos/{print $2; d=1}')"
 case "$MINOS" in
   15.*|26.*|2[7-9]*|[3-9]*) ;;
   *) die "libmlx.dylib minos '$MINOS' unexpected — deployment target did not take" ;;

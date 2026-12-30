@@ -8,11 +8,12 @@ const ModelRegistry = model_registry_mod.ModelRegistry;
 const testing = std.testing;
 
 const Conn = @import("conn.zig").Conn;
-const isRoute = @import("router.zig").isRoute;
+const isRoute = @import("server_root").http_routes.isRoute;
 const readRequest = @import("request.zig").readRequest;
 const loadProgressBody = @import("../api/models.zig").loadProgressBody;
 const sendResponse = @import("respond.zig").sendResponse;
 const peerIsLoopback = @import("auth.zig").peerIsLoopback;
+const admitBrowser = @import("auth.zig").admitBrowser;
 const sendErrorResponse = @import("errors.zig").sendErrorResponse;
 
 /// Listen with SO_REUSEADDR (a restart can rebind over TIME_WAIT) but WITHOUT
@@ -123,6 +124,7 @@ pub const StartupResponder = struct {
     fn answer(self: *StartupResponder, conn: *Conn) !void {
         const raw = (try readRequest(self.allocator, conn)) orelse return;
         defer self.allocator.free(raw.buf);
+        if (!try admitBrowser(self.allocator, conn, raw.buf[0..raw.header_end])) return;
         const line_end = std.mem.indexOf(u8, raw.buf[0..raw.len], "\r\n") orelse return;
         var words = std.mem.splitScalar(u8, raw.buf[0..line_end], ' ');
         _ = words.next();

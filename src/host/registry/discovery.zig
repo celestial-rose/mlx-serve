@@ -20,14 +20,23 @@ const gguf_meta = @import("../../sdk/quant/gguf/engine_pick.zig");
 // dflash.zig's mlx FFI out of this filesystem-only module.
 const dflash = @import("../../sdk/spec/dflash_contract.zig");
 const mtp = @import("../../sdk/spec/mtp/mtp.zig");
+const streamed = @import("../../sdk/weights/streamed.zig");
 const served_media = @import("../media_jobs/plugin/served.zig");
 const modality = @import("modality.zig");
 const mlx_engine = @import("../engines/mlx.zig");
+const engine_abi = @import("../../abi/engine.zig");
+const sushi = @import("../engines/sushi.zig");
 const outside_plugins = @import("../plugins/loader.zig");
 const pack_dir = @import("pack_dir.zig");
 const FsPackDir = pack_dir.FsPackDir;
 const registry = @import("../../plugins/registry.zig");
+const sdk_plugin = @import("../../sdk/plugin.zig");
 const template_load = @import("../chat/template_load.zig");
+const effort = @import("../chat/effort.zig");
+const generation = @import("../../sdk/config/generation.zig");
+const abi_plugin = @import("../../abi/plugin.zig");
+const abi_quant = @import("../../abi/quant.zig");
+const quant_block = @import("../../sdk/quant/block.zig");
 
 /// The file whose presence makes a media pack of `model_type` COMPLETE (its plugin's `required_file`), or null. Every
 /// H3/LTX download holds a valid config.json for the tens of minutes its big weights are still `.partial`: registering
@@ -37,6 +46,31 @@ const template_load = @import("../chat/template_load.zig");
 pub fn requiredMediaMarker(model_type: []const u8) ?[]const u8 {
     if (served_media.byName(model_type)) |t| return if (t.required_file.len == 0) null else t.required_file.slice();
     return null;
+}
+
+/// In a model directory from a pull's first file to its last: a pull cut between files leaves no `.partial`.
+pub const PULL_MARKER = ".pull-incomplete";
+
+/// A file still only `.partial`, or `pull`'s marker over missing weights. The marker alone proves nothing:
+/// the app finishes a cut pull and leaves it behind.
+pub fn halfPulled(io: std.Io, dir: std.Io.Dir) bool {
+    var weights: u32 = 0;
+    var shards: u32 = 0; // the N of `model-00001-of-N.safetensors`
+    var folders = false; // a media pack's weights sit in them, out of sight here
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind == .directory and entry.name[0] != '.') {
+            folders = true;
+        } else if (std.mem.cutSuffix(u8, entry.name, ".partial")) |final| {
+            _ = dir.statFile(io, final, .{}) catch return true;
+        } else if (std.mem.cutSuffix(u8, entry.name, ".safetensors")) |stem| {
+            weights += 1;
+            const of = std.mem.lastIndexOf(u8, stem, "-of-") orelse continue;
+            shards = @max(shards, std.fmt.parseInt(u32, stem[of + "-of-".len ..], 10) catch 0);
+        }
+    }
+    _ = dir.statFile(io, PULL_MARKER, .{}) catch return false;
+    return weights < shards or (weights == 0 and !folders);
 }
 
 /// Models a transcription leans on that serve no request of their own: the
@@ -49,23 +83,16 @@ pub fn isMediaModelType(model_type: []const u8) bool {
     return modality.fromType(model_type) != null;
 }
 
-/// A registered plugin claims `model_type` by its type alone.
-fn isSupportedModelType(model_type: []const u8) bool {
+/// A registered plugin claims `model_type` (with optional config bytes and pack dir for `.by_marker` claims).
+pub fn isSupportedModelTypeWith(model_type: []const u8, config_json: []const u8, dir: *const @import("../../abi/common.zig").PackDir) bool {
     if (isMediaModelType(model_type)) return true;
-    for (registry.entries) |e| if (e.model) |t| if (t.claims(.of(model_type), .{}, &pack_dir.none) != .no) return true;
+    for (registry.entries) |e| if (e.model) |t| if (t.claims(.of(model_type), .of(config_json), dir) != .no) return true;
     return false;
 }
 
-/// Quantization modes the MLX loader supports. Must stay in sync with
-/// `model.zig:QuantMode` (discovery deliberately avoids importing model.zig,
-/// which would drag the mlx FFI into this filesystem-only module).
-const supported_quant_modes = [_][]const u8{ "affine", "nvfp4", "mxfp4", "mxfp8" };
-
-fn isSupportedQuantMode(mode: []const u8) bool {
-    for (supported_quant_modes) |m| {
-        if (std.mem.eql(u8, mode, m)) return true;
-    }
-    return false;
+/// A registered plugin claims `model_type` by its type alone.
+fn isSupportedModelType(model_type: []const u8) bool {
+    return isSupportedModelTypeWith(model_type, "", &pack_dir.none);
 }
 
 /// Outcome of reading a candidate's config.json. Discovery treats any
@@ -73,7 +100,7 @@ fn isSupportedQuantMode(mode: []const u8) bool {
 const ConfigPeek = union(enum) {
     supported: []const u8, // owned dupe of model_type
     unsupported_arch: []const u8, // owned dupe of model_type
-    unsupported_quant: []const u8, // owned dupe of quantization.mode
+    unsupported_quant: []const u8, // owned dupe of offending quantization name
     /// Declares the DFlash config contract — a spec-decode sidecar whatever
     /// its `model_type` says (DFlash2 ships a bare "qwen3" with no embed
     /// weights; registering it as chat dies at cold load).
@@ -87,11 +114,8 @@ fn plainModelType(s: []const u8) bool {
     return true;
 }
 
-/// Peek at a candidate's `config.json`: classify by `model_type` and
-/// `quantization.mode`. Discovery uses this to filter out:
-///   - unsupported archs (e.g. deepseek_v4, which crashes the tokenizer)
-///   - unsupported quantization modes (anything outside
-///     `supported_quant_modes` — affine, nvfp4, mxfp4, mxfp8).
+/// Peek at a candidate's `config.json`: classify by `model_type` and its
+/// quantization blocks (`quantization` / `quantization_config`).
 ///
 /// Returned strings are owned by `allocator`; the caller frees them via
 /// the helpers in `freeConfigPeek`.
@@ -101,7 +125,8 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // A media pack is its plugin's, whatever its config.json says (a Kev pack carries its base model's) or when it
     // ships none.
     if (served_media.claimTypeIn(io, sub, allocator)) |mt| return .{ .supported = mt };
-    var file = sub.openFile(io, "config.json", .{}) catch return .missing_or_unparseable;
+    var file = sub.openFile(io, "config.json", .{}) catch
+        (sub.openFile(io, "params.json", .{}) catch return .missing_or_unparseable);
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var rs = file.reader(io, &rbuf);
@@ -113,43 +138,38 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return .missing_or_unparseable;
     if (val != .object) return .missing_or_unparseable;
     const root = val.object;
-    const declared: []const u8 = if (root.get("model_type")) |v| (if (v == .string) v.string else "") else "";
+    const declared: []const u8 = sdk_plugin.modelTypeFromObject(root);
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
+    const fs: FsPackDir = .{ .io = io, .root = sub };
+    const pd = fs.packDir();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const abs = pbuf[0 .. sub.realPath(io, &pbuf) catch return .missing_or_unparseable];
     // An engine plugin's model is its own: no MLX check applies.
-    if (outside_plugins.engineFor(entry_name) != null) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
+    if (outside_plugins.engineFor(entry_name) != null or sushi.servesConfig(abs, root, bytes, &pd)) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
     // The DFlash contract outranks model_type: v1 assistants at least carry a
     // `*_assistant` suffix, but a DFlash2 sidecar is config-indistinguishable
     // from its trunk family without this probe (one predicate, shared with
     // the loader's own detection).
     if (dflash.isDflashConfigJson(root)) return .drafter;
-    const mt_val = root.get("model_type") orelse return .missing_or_unparseable;
-    if (mt_val != .string) return .missing_or_unparseable;
-    const fs: FsPackDir = .{ .io = io, .root = sub };
-    if (!isSupportedModelType(mt_val.string) and outside_plugins.winner(mt_val.string, bytes, &fs.packDir()) == null) {
-        const dup = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable;
+    if (declared.len == 0) return .missing_or_unparseable;
+    const outside_win = outside_plugins.winner(declared, bytes, &pd) != null;
+    if (!isSupportedModelTypeWith(declared, bytes, &pd) and !outside_win) {
+        const dup = allocator.dupe(u8, declared) catch return .missing_or_unparseable;
         return .{ .unsupported_arch = dup };
     }
     // Media models manage their own per-component quantization (the top-level
     // config may declare a mode the MLX loader doesn't, e.g. a DiT scheme), so
     // they bypass the LM quant gate below.
-    if (isMediaModelType(mt_val.string)) {
-        return .{ .supported = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable };
+    if (isMediaModelType(declared)) {
+        return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
     }
-    // Quantization gate: if a model declares a `quantization.mode`, accept
-    // only the schemes the loader supports. Models without a quantization
-    // block (bf16 / unquantized) pass through.
-    if (root.get("quantization")) |q_val| {
-        if (q_val == .object) {
-            if (q_val.object.get("mode")) |mode_val| {
-                if (mode_val == .string and !isSupportedQuantMode(mode_val.string)) {
-                    const dup = allocator.dupe(u8, mode_val.string) catch return .missing_or_unparseable;
-                    return .{ .unsupported_quant = dup };
-                }
-            }
-        }
+    if (!outside_win) {
+        var out_quant: [16]*const abi_quant.QuantTable = undefined;
+        const bad_quant = quant_block.refusal(allocator, bytes, outside_plugins.quantTables(&out_quant), &quant_block.builtins, &pd) catch return .missing_or_unparseable;
+        if (bad_quant) |r| return .{ .unsupported_quant = r.name };
     }
-    const mt = if (isForcedAligner(root)) "qwen3_forced_aligner" else mt_val.string;
+    const mt = if (isForcedAligner(root)) "qwen3_forced_aligner" else declared;
     return .{ .supported = allocator.dupe(u8, mt) catch return .missing_or_unparseable };
 }
 
@@ -208,6 +228,7 @@ pub const ModelKind = enum {
     mesh,
     decision,
     diarization,
+    motion,
     embed,
     drafter,
     unsupported,
@@ -222,6 +243,7 @@ pub const ModelKind = enum {
             .mesh => "3d",
             .decision => "decision",
             .diarization => "diarizer",
+            .motion => "motion",
             .embed => "embed",
             .drafter => "drafter",
             .unsupported => "unsupported",
@@ -238,6 +260,7 @@ pub const ModelKind = enum {
             .mesh => "a 3D generation model",
             .decision => "a typed-decision model (use /v1/decisions)",
             .diarization => "a speaker diarizer (it labels the speakers of /v1/audio/transcriptions with response_format=diarized_json)",
+            .motion => "a speech-driven motion model (use /v1/audio/motion)",
             .embed => "an embedding encoder (use /v1/embeddings)",
             .drafter => "a speculative-decoding drafter sidecar, not a standalone model (load it via --drafter beside a Gemma 4 target)",
             .unsupported => "an architecture mlx-serve does not support",
@@ -252,6 +275,7 @@ pub const ModelKind = enum {
             .video => "/v1/video/generations",
             .mesh => "/v1/3d/generations",
             .decision => "/v1/decisions",
+            .motion => "/v1/audio/motion",
             else => null,
         };
     }
@@ -268,6 +292,7 @@ fn modelKindFromType(model_type: []const u8) ModelKind {
         .mesh => .mesh,
         .decision => .decision,
         .diarization => .diarization,
+        .motion => .motion,
     };
     if (std.mem.endsWith(u8, model_type, "_assistant")) return .drafter;
     if (std.mem.eql(u8, model_type, "gguf")) return .chat;
@@ -577,7 +602,8 @@ fn tryAddModel(
         // and left every downloaded MageFlow checkpoint invisible to `list`,
         // `/v1/models` and the app picker. Anything with neither file still
         // returns false below, via `.missing_or_unparseable`.
-        const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
+        const has_config = (if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false) or
+            (if (sub.statFile(io, "params.json", .{})) |st| st.kind == .file else |_| false);
         if (!has_config and served_media.claimIn(io, sub) == null) return false;
 
         // Filter by supported model_type AND quantization scheme. Catches:
@@ -597,7 +623,7 @@ fn tryAddModel(
             },
             .unsupported_quant => |mode| {
                 defer allocator.free(mode);
-                log.info("[discovery] skip {s}: unsupported quantization mode '{s}' (supported: affine, nvfp4, mxfp4, mxfp8)", .{ name, mode });
+                log.info("[discovery] skip {s}: unsupported quantization '{s}'", .{ name, mode });
                 return true;
             },
             .drafter => {
@@ -608,6 +634,13 @@ fn tryAddModel(
         };
     };
     errdefer if (model_type.len > 0) allocator.free(model_type);
+
+    // A GGUF repo lists by its finished files: a cut second quant leaves the first one servable.
+    if (!std.mem.eql(u8, model_type, "gguf") and halfPulled(io, sub)) {
+        log.info("[discovery] skip {s}: unfinished download (pull it again to resume)", .{name});
+        allocator.free(model_type);
+        return true;
+    }
 
     // An incomplete media pack stays invisible, like any half-pulled
     // download (see `requiredMediaMarker`).
@@ -796,6 +829,9 @@ pub const StubMeta = struct {
     /// A served pack whose weights stream (`Caps.streamed_weights`), or that can on `stream_experts`.
     streamed: bool = false,
     experts_stream: bool = false,
+    experts_stream_prefetch: bool = false,
+    /// The routed experts `stream_experts` would stream; null when the pack cannot.
+    expert_bank: ?ExpertBank = null,
     quant_bits: u32 = 0,
     is_moe: bool = false,
     /// The dir ships an MTP head (sidecar or in-checkpoint) the server can load.
@@ -814,6 +850,8 @@ pub const StubMeta = struct {
     is_aligner: bool = false,
     /// The chat template can open a reasoning block (`templateSupportsThinking`).
     has_thinking: bool = false,
+    reasoning_levels: ?effort.ReasoningLevels = null,
+    reasoning_default_on: ?bool = null,
     /// bert, or a bidirectional embedding model (EmbeddingGemma) — the stub
     /// advertises "embeddings" and no chat capabilities.
     is_encoder: bool = false,
@@ -824,6 +862,21 @@ pub const StubMeta = struct {
     /// site via `model.poolingFromDirName` (one shared rule, no copy here).
     has_embedding: bool = false,
 };
+
+/// A pack's routed experts as `stream_experts` streams them: with `rows` per layer in RAM the load bills
+/// `scratch_bytes + rows * row_bytes` in place of the `experts * row_bytes` the experts take on disk.
+pub const ExpertBank = struct { experts: u32, row_bytes: u64, scratch_bytes: u64 };
+
+/// The bank of the MLX pack at `dir`, read off the preflight's own bill (`Streamed.packBytes`, linear in the rows);
+/// null when the stream cannot read its experts.
+pub fn expertBank(a: std.mem.Allocator, dir: []const u8, double_buffer: bool) ?ExpertBank {
+    const none = streamed.Streamed.packBytes(a, dir, .{ .rows = 0 }, double_buffer) catch return null;
+    const one = streamed.Streamed.packBytes(a, dir, .{ .rows = 1 }, double_buffer) catch return null;
+    const row = one.slots -| none.slots;
+    if (row == 0) return null;
+    const experts = std.math.cast(u32, none.experts / row) orelse return null;
+    return .{ .experts = experts, .row_bytes = row, .scratch_bytes = none.slots };
+}
 
 fn jsonU32(obj: std.json.ObjectMap, key: []const u8) u32 {
     if (obj.get(key)) |v| {
@@ -899,19 +952,23 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     meta.is_moe = cfgU32(root, text_cfg, "num_experts") > 0 or
         cfgU32(root, text_cfg, "num_local_experts") > 0 or
         cfgU32(root, text_cfg, "n_routed_experts") > 0;
-    const mt: []const u8 = if (root.get("model_type")) |v|
-        (if (v == .string) v.string else "")
-    else
-        "";
-    // Vision: a `vision_config` block on a non-`_text` arch (the `_text` guard
-    // skips text-only quantized checkpoints with a vestigial block).
-    meta.has_vision = root.get("vision_config") != null and !std.mem.endsWith(u8, mt, "_text");
+    const mt: []const u8 = sdk_plugin.modelTypeFromObject(root);
+    // Vision: a `vision_config` block (HF) or `vision_encoder` / `multimodal.vision_encoder_args` (Mistral params.json)
+    // on a non-`_text` arch (the `_text` guard skips text-only quantized checkpoints with a vestigial block).
+    const has_vision_block = root.get("vision_config") != null or
+        (if (root.get("vision_encoder")) |ve| ve == .object else false) or
+        (if (root.get("multimodal")) |mm|
+            mm == .object and (if (mm.object.get("vision_encoder_args")) |va| va == .object else false)
+        else
+            false);
+    meta.has_vision = has_vision_block and !std.mem.endsWith(u8, mt, "_text");
     const nemotron = std.mem.eql(u8, mt, "nemotron_h") or std.mem.eql(u8, mt, "nemotron_h_puzzle") or std.mem.eql(u8, mt, "nemotron_h_omni");
     const radio = nemotron and hasRadioVision(root);
     if (nemotron) meta.has_vision = radio;
     meta.has_video = (meta.has_vision and cfgU32(root, text_cfg, "video_token_id") > 0) or radio;
     meta.is_aligner = isForcedAligner(root);
-    meta.has_transcription = std.mem.eql(u8, mt, "qwen3_asr") and !meta.is_aligner;
+    const nemo_speech = std.mem.eql(u8, mt, "nemo_speechlm") or std.mem.eql(u8, mt, "nemotron_transcribe");
+    meta.has_transcription = (std.mem.eql(u8, mt, "qwen3_asr") and !meta.is_aligner) or nemo_speech;
     const bidirectional = blk: {
         const cfgBool = struct {
             fn get(r: std.json.ObjectMap, tc: ?std.json.ObjectMap, key: []const u8) bool {
@@ -934,7 +991,13 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     const embedding_gemma2_window: u32 = 8192;
     if (embedding_gemma2) meta.max_position_embeddings = if (meta.max_position_embeddings == 0) embedding_gemma2_window else @min(meta.max_position_embeddings, embedding_gemma2_window);
     // These packs ship no template, or one jinja.cpp cannot run; the loader embeds ours (chat.loadChatConfig).
-    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or template_load.familyFallbackTemplate(mt) != null;
+    const chat_mt: []const u8 = if (std.mem.eql(u8, mt, "pixtral")) blk: {
+        if (text_cfg) |tc| {
+            if (tc.get("model_type")) |v| if (v == .string and std.mem.eql(u8, v.string, "mistral_large5")) break :blk v.string;
+        }
+        break :blk mt;
+    } else mt;
+    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or nemo_speech or template_load.familyFallbackTemplate(chat_mt) != null;
     meta.has_chat = (has_chat_template or embeds_template) and !meta.is_encoder;
     meta.has_embedding = meta.is_encoder;
     if (root.get("pooling_mode")) |v| {
@@ -953,12 +1016,20 @@ fn applyServedStub(meta: *StubMeta, st: mlx_engine.PluginStub) void {
     meta.context_cap = std.math.cast(u32, st.shell.context_cap) orelse std.math.maxInt(u32);
     meta.streamed = st.caps.streamed_weights;
     meta.experts_stream = st.caps.experts_stream;
+    meta.experts_stream_prefetch = st.caps.experts_stream_prefetch;
     meta.quant_bits = st.shell.quant.bits;
     meta.is_moe = st.caps.moe;
     meta.has_vision = st.caps.images;
     meta.has_video = st.caps.video;
     meta.has_audio = st.caps.audio;
     meta.has_speech = st.speaks;
+}
+
+/// A row offers what the staged Sushi takes, not all its pack's config names: images once the engine lays them out.
+fn limitToSushi(meta: *StubMeta, engine: ?*const engine_abi.Engine) void {
+    meta.has_vision = meta.has_vision and engine != null and engine.?.media_rows != null;
+    meta.has_video = false;
+    meta.has_audio = false;
 }
 
 /// Read `StubMeta` for the model directory at `abs_path` (config.json + a
@@ -975,7 +1046,8 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     var dir = parent_dir.openDir(io, base, .{}) catch return .{};
     defer dir.close(io);
 
-    var file = dir.openFile(io, "config.json", .{}) catch return .{};
+    var file = dir.openFile(io, "config.json", .{}) catch
+        (dir.openFile(io, "params.json", .{}) catch return .{});
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var rs = file.reader(io, &rbuf);
@@ -986,9 +1058,35 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 
     const sniff = sniffChatTemplate(io, allocator, dir);
     var meta = parseStubMeta(allocator, bytes, sniff.present);
-    if (mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes)) |st| applyServedStub(&meta, st);
+    const plugin_stub = mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes);
+    if (plugin_stub) |p| applyServedStub(&meta, p);
+    if (sushi.serves(trimmed)) limitToSushi(&meta, sushi.table());
+    if (meta.experts_stream) meta.expert_bank = expertBank(allocator, trimmed, meta.experts_stream_prefetch);
     // A chat pack with no template of its own runs the embedded one, and each of those thinks.
     meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
+    if (meta.has_chat) {
+        if (template_load.loadChatConfigForMetadata(io, allocator, trimmed)) |loaded| {
+            var chat = loaded;
+            defer chat.deinit();
+            if (templateSupportsThinking(chat.chat_template)) meta.reasoning_levels = effort.reasoningLevels(chat.chat_template);
+        } else |_| {}
+        if (meta.reasoning_levels != null) {
+            var shell: abi_plugin.Shell = .{};
+            if (dir.readFileAlloc(io, "generation_config.json", allocator, .limited(1 << 20))) |gen| {
+                defer allocator.free(gen);
+                generation.applyJson(gen, &shell);
+            } else |_| {}
+            meta.reasoning_default_on = switch (shell.gen.enable_thinking) {
+                .on => true,
+                .off => false,
+                .unset => switch (if (plugin_stub) |p| p.thinking_default else .unset) {
+                    .on => true,
+                    .off, .on_with_tools => false,
+                    .unset => null,
+                },
+            };
+        }
+    }
     meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
     // A sentence-transformers pooling sidecar marks embedding capability even
     // when config.json says nothing (the load path parses its mode; the stub
@@ -1006,9 +1104,11 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 pub fn templateSupportsThinking(tmpl: []const u8) bool {
     return std.mem.indexOf(u8, tmpl, "enable_thinking") != null or
         std.mem.indexOf(u8, tmpl, "<think>") != null or
+        std.mem.indexOf(u8, tmpl, "[THINK]") != null or
         std.mem.indexOf(u8, tmpl, "<ifm|think") != null or
         std.mem.indexOf(u8, tmpl, "thought") != null or
-        std.mem.indexOf(u8, tmpl, "<|channel>") != null;
+        std.mem.indexOf(u8, tmpl, "<|channel>") != null or
+        std.mem.indexOf(u8, tmpl, "<|content_thinking|>") != null;
 }
 
 const TemplateSniff = struct { present: bool = false, thinking: bool = false };
@@ -1921,15 +2021,12 @@ test "isSupportedModelType accepts gemma3_text (text-only Gemma3ForCausalLM)" {
     try testing.expect(isSupportedModelType("gemma3"));
 }
 
-test "isSupportedQuantMode accepts nvfp4 (issue #24), rejects unknown" {
-    // Regression for "[discovery] skip ...: unsupported quantization mode
-    // 'nvfp4'": nvfp4 / mxfp4 / mxfp8 checkpoints are loadable and must be
-    // discoverable.
-    try testing.expect(isSupportedQuantMode("affine"));
-    try testing.expect(isSupportedQuantMode("nvfp4"));
-    try testing.expect(isSupportedQuantMode("mxfp4"));
-    try testing.expect(isSupportedQuantMode("mxfp8"));
-    try testing.expect(!isSupportedQuantMode("fp99"));
+test "quant_block.mlxMode accepts nvfp4 (issue #24), rejects unknown" {
+    try testing.expect(quant_block.mlxMode("affine"));
+    try testing.expect(quant_block.mlxMode("nvfp4"));
+    try testing.expect(quant_block.mlxMode("mxfp4"));
+    try testing.expect(quant_block.mlxMode("mxfp8"));
+    try testing.expect(!quant_block.mlxMode("fp99"));
 }
 
 test "parseStubMeta: Qwen3-ASR transcribes, with no vision and no chat" {
@@ -2188,6 +2285,41 @@ test "discovery skips an incomplete media pack (media model_type without its mar
     try testing.expectEqualStrings("ddalcu/h3-complete", result.models[0].id);
 }
 
+test "discovery skips a half-pulled checkpoint" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const files = [_][]const u8{
+        // `pull` cut in its only weight file, between two shards, and an app download cut in its second shard.
+        "org/pull-cut/.pull-incomplete", "org/pull-cut/model.safetensors.partial",
+        "org/pull-between/.pull-incomplete", "org/pull-between/model-00001-of-00002.safetensors",
+        "org/app-cut/model-00001-of-00002.safetensors", "org/app-cut/model-00002-of-00002.safetensors.partial",
+        // Still whole: a cut `pull` the app then finished (its marker stays), a file fetched again beside its
+        // finished copy, and a GGUF whose second quant was cut.
+        "org/app-finished/.pull-incomplete", "org/app-finished/model-00001-of-00002.safetensors",
+        "org/app-finished/model-00002-of-00002.safetensors",
+        "org/media-finished/.pull-incomplete", "org/media-finished/transformer/model.safetensors",
+        "org/refetch/model.safetensors", "org/refetch/model.safetensors.partial",
+        "org/gguf/.pull-incomplete", "org/gguf/m-Q4_K_M.gguf", "org/gguf/m-Q8_0.gguf.partial",
+    };
+    for (files) |f| {
+        try tmp.dir.createDirPath(io, std.fs.path.dirname(f).?);
+        try tmp.dir.writeFile(io, .{ .sub_path = f, .data = "0123" });
+        var cfg: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&cfg, "{s}/config.json", .{std.fs.path.dirname(f).?}), .data = "{\"model_type\":\"qwen3\"}" });
+    }
+
+    var result = try discoverModelsInDir(io, testing.allocator, tmp.dir, "/root");
+    defer result.deinit();
+
+    try testing.expectEqual(@as(usize, 4), result.models.len);
+    try testing.expectEqualStrings("org/app-finished", result.models[0].id);
+    try testing.expectEqualStrings("org/gguf", result.models[1].id);
+    try testing.expectEqualStrings("org/media-finished", result.models[2].id);
+    try testing.expectEqualStrings("org/refetch", result.models[3].id);
+}
+
 test "probeModelDir refuses an incomplete media pack by name" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -2228,6 +2360,56 @@ test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
         \\{"weight_map":{"language_model.mtp.fc_hidden.weight":"model-00002.safetensors"}}
     });
     try std.testing.expect(readStubMeta(io, allocator, model_dir).has_mtp);
+
+    // Raw Mistral 5 consolidated checkpoint with params.json + consolidated.safetensors.index.json.
+    try tmp.dir.createDirPath(io, "mistral");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mistral/params.json", .data = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24}}" });
+    const mistral_dir = try std.fmt.allocPrint(allocator, "{s}/mistral", .{path_buf[0..root_len]});
+    defer allocator.free(mistral_dir);
+    try std.testing.expect(!readStubMeta(io, allocator, mistral_dir).has_mtp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mistral/consolidated.safetensors.index.json", .data =
+        \\{"weight_map":{"mtp_linear.weight":"consolidated-00004-of-00004.safetensors"}}
+    });
+    try std.testing.expect(readStubMeta(io, allocator, mistral_dir).has_mtp);
+}
+
+test "expertBank: experts per layer, one slot row and the scratch, so rows x row + scratch is the preflight's bill" {
+    if (!streamed.built) return error.SkipZigTest;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // One shard: an embedding and two routed layers of 4 stacked affine experts at two widths.
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    try hdr.writer.writeAll("{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}");
+    var off: u64 = 32;
+    for ([_]u64{ 32, 64 }, 0..) |rows, layer| for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ "weight", "scales", "biases" }) |part| {
+        const w = std.mem.eql(u8, part, "weight");
+        const len = 4 * rows * @as(u64, if (w) 16 else 2);
+        try hdr.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}_proj.{s}\":{{\"dtype\":\"{s}\",\"shape\":[4,{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, proj, part, if (w) "U32" else "BF16", rows, @as(u64, if (w) 4 else 1), off, off + len });
+        off += len;
+    };
+    try hdr.writer.writeAll("}");
+    const h = hdr.written();
+    const file = try a.alloc(u8, 8 + h.len + off);
+    defer a.free(file);
+    @memset(file, 0);
+    std.mem.writeInt(u64, file[0..8], h.len, .little);
+    @memcpy(file[8..][0..h.len], h);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    // An expert's record: 3 x (weight + scales + biases) = 1920 B at the narrow layer, 3840 B at the wide one.
+    const bank = expertBank(a, dir, false).?;
+    try std.testing.expectEqual(ExpertBank{ .experts = 4, .row_bytes = 5760, .scratch_bytes = 48 * 5760 }, bank);
+    for ([_]u32{ 1, 3 }) |rows| {
+        const bill = try streamed.Streamed.packBytes(a, dir, .{ .rows = rows }, false);
+        try std.testing.expectEqual(bank.scratch_bytes + rows * bank.row_bytes, bill.slots);
+        try std.testing.expectEqual(bank.experts * bank.row_bytes, bill.experts);
+    }
+    try std.testing.expectEqual(@as(?ExpertBank, null), expertBank(a, "/nonexistent-pack", false));
 }
 
 test "readStubMeta: has_thinking reads the template on disk" {
@@ -2267,6 +2449,37 @@ test "readStubMeta: a template-less Qwen4 pack chats and thinks on the embedded 
         try std.testing.expectEqual(embedded, m.has_chat);
         try std.testing.expectEqual(embedded, m.has_thinking);
     }
+}
+
+test "readStubMeta: pixtral wrapper with mistral_large5 text_config gets has_chat and has_thinking; other pixtral does not" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+
+    try tmp.dir.createDirPath(io, "flash");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "flash/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral_large5\",\"hidden_size\":64}}",
+    });
+    const flash_dir = try std.fmt.allocPrint(allocator, "{s}/flash", .{path_buf[0..root_len]});
+    defer allocator.free(flash_dir);
+    const fm = readStubMeta(io, allocator, flash_dir);
+    try std.testing.expect(fm.has_chat);
+    try std.testing.expect(fm.has_thinking);
+
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "other/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral\",\"hidden_size\":64}}",
+    });
+    const other_dir = try std.fmt.allocPrint(allocator, "{s}/other", .{path_buf[0..root_len]});
+    defer allocator.free(other_dir);
+    const om = readStubMeta(io, allocator, other_dir);
+    try std.testing.expect(!om.has_chat);
+    try std.testing.expect(!om.has_thinking);
 }
 
 test "config discovery tolerates invalid roots and oversized metadata" {
@@ -2383,4 +2596,106 @@ test "discoverModels finds a split quant in its quant folder, and an org folder 
     try testing.expectEqualStrings("gguf", result.models[0].model_type);
     try testing.expectEqual(@as(?u64, 10), result.models[0].bytes_on_disk);
     try testing.expectEqualStrings("org2/flat-GGUF", result.models[1].id);
+}
+
+test "an unloaded Sushi row offers images only when its engine lays them out, and never video" {
+    const json = "{\"model_type\":\"qwen4_moe\",\"vision_config\":{},\"video_token_id\":7}";
+    var t = @import("../../testing/fake_engine.zig").host_gpu_thread;
+    t.media_rows = struct {
+        fn rows(_: *anyopaque, _: *const engine_abi.Media) callconv(.c) u32 {
+            return 1;
+        }
+    }.rows;
+    var with = parseStubMeta(testing.allocator, json, true);
+    limitToSushi(&with, &t);
+    try testing.expect(with.has_vision and !with.has_video);
+    t.media_rows = null;
+    for ([_]?*const engine_abi.Engine{ &t, null }) |engine| {
+        var without = parseStubMeta(testing.allocator, json, true);
+        try testing.expect(without.has_vision and without.has_video);
+        limitToSushi(&without, engine);
+        try testing.expect(!without.has_vision and !without.has_video);
+    }
+}
+
+test "parseStubMeta: detects Mistral raw params.json vision_encoder and multimodal.vision_encoder_args" {
+    const a = testing.allocator;
+    {
+        const raw = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24},\"vision_encoder\":{\"hidden_size\":2048,\"patch_size\":14}}";
+        const m = parseStubMeta(a, raw, false);
+        try testing.expect(m.found);
+        try testing.expect(m.has_vision);
+        try testing.expect(m.has_chat);
+    }
+    {
+        const raw = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24},\"multimodal\":{\"vision_encoder_args\":{\"hidden_size\":2048}}}";
+        const m = parseStubMeta(a, raw, false);
+        try testing.expect(m.found);
+        try testing.expect(m.has_vision);
+        try testing.expect(m.has_chat);
+    }
+    {
+        const raw = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24},\"vision_encoder\":null}";
+        const m = parseStubMeta(a, raw, false);
+        try testing.expect(m.found);
+        try testing.expect(!m.has_vision);
+        try testing.expect(m.has_chat);
+    }
+}
+
+test "discovery refuses ignored quant blocks by name and preserves supported packs" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const refused = [_]struct { dir: []const u8, json: []const u8, want: []const u8 }{
+        .{ .dir = "bnb-mistral", .json = @embedFile("../../fixtures/model-configs/mistral.json"), .want = "bitsandbytes" },
+        .{ .dir = "ct-nemotron", .json = @embedFile("../../fixtures/model-configs/nemotron-h.json"), .want = "compressed-tensors" },
+        .{ .dir = "hf-mxfp4", .json = "{\"model_type\":\"gpt_oss\",\"quantization_config\":{\"quant_method\":\"mxfp4\"}}", .want = "mxfp4" },
+        .{ .dir = "iq2-bolt", .json = "{\"model_type\":\"qwen3\",\"quantization\":{\"bits\":8,\"group_size\":32,\"mode\":\"affine\",\"layers.0.mlp.switch_mlp.fc1\":{\"mode\":\"iq2_xxs\",\"bits\":2}}}", .want = "iq2_xxs" },
+        .{ .dir = "bad-bits", .json = "{\"model_type\":\"qwen3\",\"quantization\":{\"bits\":7,\"group_size\":64}}", .want = "7-bit affine" },
+        .{ .dir = "exl3-ling", .json = @embedFile("../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"), .want = "exl3" },
+    };
+    const accepted = [_]struct { dir: []const u8, json: []const u8 }{
+        .{ .dir = "nemochonk-fp8", .json = @embedFile("../../fixtures/model-configs/nemochonk.json") },
+        .{ .dir = "glm5-modelopt", .json = @embedFile("../../fixtures/model-configs/glm5_next-nvidia-fp4-local.json") },
+        .{ .dir = "qwen4-modelopt", .json = @embedFile("../../fixtures/model-configs/qwen4_exp-nvidia-fp4.json") },
+        .{ .dir = "gemma4-4bit", .json = @embedFile("../../fixtures/model-configs/gemma-4-e4b-it-4bit.json") },
+    };
+
+    for (refused) |r| {
+        try tmp.dir.createDirPath(io, r.dir);
+        const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{r.dir});
+        defer a.free(cfg_path);
+        try tmp.dir.writeFile(io, .{ .sub_path = cfg_path, .data = r.json });
+    }
+    for (accepted) |ok| {
+        try tmp.dir.createDirPath(io, ok.dir);
+        const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{ok.dir});
+        defer a.free(cfg_path);
+        try tmp.dir.writeFile(io, .{ .sub_path = cfg_path, .data = ok.json });
+    }
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    for (refused) |r| {
+        const peek = peekConfig(io, a, tmp.dir, r.dir);
+        defer switch (peek) {
+            .supported, .unsupported_arch, .unsupported_quant => |s| a.free(s),
+            .drafter, .missing_or_unparseable => {},
+        };
+        try testing.expect(peek == .unsupported_quant);
+        try testing.expectEqualStrings(r.want, peek.unsupported_quant);
+
+        const abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_path, r.dir });
+        defer a.free(abs);
+        try testing.expectEqual(@as(?ModelKind, .unsupported), classifyModelPath(io, a, abs));
+        try testing.expectError(error.UnsupportedQuantMode, probeModelDir(io, a, abs));
+    }
+
+    var res = try discoverModelsInDir(io, a, tmp.dir, root_path);
+    defer res.deinit();
+    try testing.expectEqual(accepted.len, res.models.len);
 }

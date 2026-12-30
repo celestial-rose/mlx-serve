@@ -6,7 +6,7 @@ const sparse_score = @import("../../../sdk/blocks/attention/sparse_block/score.z
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const ane_mod = @import("../../../sdk/ane/offload.zig");
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
@@ -20,6 +20,8 @@ const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
 const aneGateHeadroom = @import("bills.zig").aneGateHeadroom;
+const autoPrefillChunkCap = @import("prefill_chunk.zig").autoPrefillChunkCap;
+const mlx = @import("../../../mlx/ffi.zig");
 const PREFILL_CHUNK_LADDER = @import("prefill_chunk.zig").PREFILL_CHUNK_LADDER;
 const PREFILL_RESERVE_BUDGET_SHARE = @import("prefill_chunk.zig").PREFILL_RESERVE_BUDGET_SHARE;
 const HOT_CACHE_FLOOR_BYTES = @import("prefill_chunk.zig").HOT_CACHE_FLOOR_BYTES;
@@ -42,6 +44,7 @@ const prefillFfnWidth = @import("bills.zig").prefillFfnWidth;
 const statePerTokenBilled = @import("bills.zig").statePerTokenBilled;
 const reservedCacheTokens = @import("bills.zig").reservedCacheTokens;
 const retainedSsmCheckpointBytes = @import("bills.zig").retainedSsmCheckpointBytes;
+const warmForwardRows = @import("bills.zig").warmForwardRows;
 const mtpHeadKvBytesPerToken = @import("bills.zig").mtpHeadKvBytesPerToken;
 const mtpHeadBilled = @import("bills.zig").mtpHeadBilled;
 const prefillRequestTerms = @import("bills.zig").prefillRequestTerms;
@@ -214,6 +217,7 @@ test "planHotCache: an out-of-the-box boot gets the whole remaining headroom, ne
     const cap: u64 = @min(serving / PREFILL_RESERVE_BUDGET_SHARE, (serving -| sizer_ctx_kv) -| HOT_CACHE_FLOOR_BYTES);
     for (PREFILL_CHUNK_LADDER) |c| {
         if (c <= boot.chunk) break;
+        if (c > autoPrefillChunkCap(mlx.cudaAvailable())) continue;
         try t.expect(prefillTransientReserve(&cfg, kv_bits, c) > cap);
     }
 
@@ -325,15 +329,15 @@ test "a warm append is billed the rows it ALLOCATES, not the rows it already hol
     // ...plus one eval window of old buffers: qwen4_exp caches 12 of 48 layers, one per window.
     try t.expectEqual(@as(u32, 1), attnLayersPerEvalWindow(&cfg, transformer_mod.Transformer.MOE_EVAL_EVERY_N_LAYERS));
     try t.expectEqual(@as(u64, 465), g.grow_coexist_bytes / mb);
-    // The bill at the narrowest and a wider width.
-    try t.expectEqual(@as(u64, 4_989), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, grows) / mb);
-    try t.expectEqual(@as(u64, 6_480), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 2048, grows) / mb);
+    // The bill at the narrowest and a wider width (bounded by unmatched suffix width).
+    try t.expectEqual(@as(u64, 4_218), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, grows) / mb);
+    try t.expectEqual(@as(u64, 4_246), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 2048, grows) / mb);
 
     // A buffer the previous turn sized above this prompt grows nothing, so no window at all.
     const fits = WarmPrefix{ .matched_tokens = matched, .capacity_tokens = 450_048, .will_donate = true };
     const f = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, fits);
     try t.expectEqual(@as(u64, 0), f.grow_coexist_bytes);
-    try t.expectEqual(@as(u64, 4_407), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, fits) / mb);
+    try t.expectEqual(@as(u64, 3_636), prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, fits) / mb);
 
     // Byte-identical arms: a SHARED restore is copied whole by the first append, so it credits
     // nothing and bills no window either; a COLD prompt has nothing to credit.
@@ -360,6 +364,12 @@ test "kvBytesPerTokenAtBits: the KV bill follows the CONFIGURED quant width" {
     // guard must not disagree about what one token costs.
     try t.expectEqual(dense * 9 / 32, kvBytesPerTokenAtBits(dense, 4)); // 18432
     try t.expectEqual(dense * 17 / 32, kvBytesPerTokenAtBits(dense, 8));
+    // sym_i8 gs=16: D + 2*(D/16) = 9/8*D bytes vs 2*D dense -> exact 9/16 (9 bits/elem).
+    try t.expectEqual(dense * 9 / 16, kvBytesPerTokenAtBits(dense, 9));
+    try t.expectEqual(dense * 9 / 16, @import("bills.zig").kvBytesPerTokenForConfig(dense, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 576), @import("bills.zig").kvBytesPerTokenForConfig(256 * 2 * 2, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 432), @import("bills.zig").kvBytesPerTokenForConfig(192 * 2 * 2, transformer_mod.KVQuantConfig.symI8()));
+    try t.expectEqual(@as(u64, 9), @import("bills.zig").billedKvBits(transformer_mod.KVQuantConfig.symI8()));
     // 4-bit is what makes the 16 GB tier reachable: under a third of dense.
     try t.expect(kvBytesPerTokenAtBits(dense, 4) * 3 < dense);
 }
@@ -912,6 +922,8 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
     cfg.intermediate_size_declared = true;
     cfg.quant_bits = 4;
     cfg.quant_mode = .affine;
+    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
+    prefill_dq_gemm.prefill_dq_gemm_override = true; // off by default on CUDA
     try t.expectEqual(@as(u64, 3 * 19968 * 6656 * 2), prefillDequantWeightBytes(&cfg));
 
     // Dense bf16: the route never runs, and the measurement agrees — a bf16
@@ -928,7 +940,6 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
 
     // The estimator must not bill an allocation the kill switch removed.
     prefill_dq_gemm.prefill_dq_gemm_override = false;
-    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
     try t.expectEqual(@as(u64, 0), prefillDequantWeightBytes(&cfg));
 }
 
@@ -1355,7 +1366,8 @@ test "the warm KV credit fires ONLY where the restore checked its entry out" {
     // Baseline = a shared restore of the same span, so the two credits are not folded into one comparison.
     const shared_same_span = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{ .matched_tokens = matched, .capacity_tokens = capacity });
     try t.expectEqual(shared_same_span - matched * kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits) * 5 / 4, warm);
-    try t.expect(warm / mb > 6_500 and warm / mb < 8_500);
+    // Warm suffix envelope stays bounded by unmatched rows.
+    try t.expect(warm / mb > 3_500 and warm / mb < 6_500);
 
     // Every arm below is the same restore minus one conjunct of the checkout, and every one shares.
     const shared_arms = [_]WarmPrefix{
@@ -1440,7 +1452,10 @@ test "prefillRequestTerms: the reservation terms are qwen4_exp-only, a donated w
         const sh = prefillRequestTerms(&cfg, seq, max_tokens, kv_bits, chunk, shared);
         try t.expectEqual(@as(u64, 0), sh.shared_resident_bytes);
         try t.expectEqual(
-            prefillMemoryNeeded(seq, 24, 2, cfg.kvBytesPerToken(), 256, 256, 2560, 9216, kv_bits, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg), prefillDequantWeightBytes(&cfg), .{ .slot_fixed_kv_bytes = slotFixedKvBytes(&cfg, kv_bits, chunk) }),
+            prefillMemoryNeeded(seq, 24, 2, cfg.kvBytesPerToken(), 256, 256, 2560, 9216, kv_bits, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg), prefillDequantWeightBytes(&cfg), .{
+                .slot_fixed_kv_bytes = slotFixedKvBytes(&cfg, kv_bits, chunk),
+                .fwd_rows = warmForwardRows(seq, shared.matched_tokens),
+            }),
             prefillMemoryNeeded(seq, 24, 2, cfg.kvBytesPerToken(), 256, 256, 2560, 9216, kv_bits, chunk, cfg.prefillAttnKeys(seq), prefillStreamBytesPerToken(&cfg), prefillDequantWeightBytes(&cfg), sh),
         );
     }
@@ -1563,6 +1578,7 @@ test "prefillAdmissionBill: every arch carries the evict-to-admit credits (#492)
     var sch: scheduler_mod.Scheduler = undefined;
     sch.resident_hot_cache_bytes = .init(9000 * MB);
     sch.reclaimable_hot_cache_bytes = .init(8000 * MB);
+    sch.kv_quant_config = .dense;
     http_server.launch().global_scheduler = &sch;
     defer http_server.launch().global_scheduler = null;
     for ([_][]const u8{ "qwen3_5", "qwen3_5_moe", "llama", "gemma4", "qwen4_exp" }) |mt| {
@@ -1609,7 +1625,7 @@ test "a 448k warm append the free-RAM term refused fits under an explicitly rais
     const max_tokens: u32 = @intCast(getEffectiveContextLength(&cfg) - seq);
     const shared = WarmPrefix{ .matched_tokens = 448_531, .capacity_tokens = 448_531, .will_donate = false };
     const needed = prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, 512, shared);
-    try t.expectEqual(@as(u64, 11_388), needed / mb);
+    try t.expectEqual(@as(u64, 10_617), needed / mb);
     try t.expect(needed > memory_ceiling.gpuCeilingWithWiredFloor(working_set, footprint, 10_000 * mb, 0) -| footprint);
     const lifted = memory_ceiling.gpuCeilingWithWiredFloor(working_set, footprint, 12_934 * mb, memory_ceiling.wiredCeilingFloorForRam(&cfg, total_ram));
     try t.expectEqual(@as(u64, 24_086), (lifted -| footprint) / mb);
@@ -1719,4 +1735,54 @@ test "a plugin's state per token joins the session and admission bills" {
     const own = statePerTokenBilled(&qwen4);
     qwen4.plugin = &binding;
     try t.expectEqual(own, statePerTokenBilled(&qwen4));
+}
+
+test "warm-prefix admission prices activation envelope by unmatched suffix, not full chunk" {
+    const t = std.testing;
+    const mb: u64 = 1024 * 1024;
+    var cfg = qwen4ExpOomConfig();
+    cfg.model_type = "qwen3_5";
+    cfg.legacy.caps.long_ctx = false;
+    cfg.intermediate_size = 17408;
+    cfg.intermediate_size_declared = true;
+    cfg.moe_intermediate_size = 0;
+    cfg.shared_expert_intermediate_size = 0;
+    cfg.num_experts = 0;
+    const seq: u64 = 100_000;
+    const matched: u64 = 99_969; // 31 unmatched suffix tokens
+    const chunk: u64 = 4096;
+    const kv_bits: u64 = 16;
+    const cold = prefillNeededAtChunk(&cfg, seq, 512, kv_bits, chunk, .{});
+    const warm_shared = prefillNeededAtChunk(&cfg, seq, 512, kv_bits, chunk, .{ .matched_tokens = matched, .capacity_tokens = seq, .will_donate = false });
+    // Bar: warm suffix bills below cold by >3.5 GiB and is invariant to wider chunk caps.
+    try t.expect((cold - warm_shared) / mb > 3_500);
+    const warm_wide = prefillNeededAtChunk(&cfg, seq, 512, kv_bits, 8192, .{ .matched_tokens = matched, .capacity_tokens = seq, .will_donate = false });
+    try t.expectEqual(warm_shared, warm_wide);
+}
+
+test "retainedSsmCheckpointBytes: zero when both RAM and disk prefix caching are disabled" {
+    const t = std.testing;
+    const saved_cap = http_server.launch().prefix_cache_capacity;
+    const saved_ram = http_server.launch().prefix_cache_ram_enabled;
+    const saved_disk = http_server.launch().prefix_cache_disk_bytes;
+    defer {
+        http_server.launch().prefix_cache_capacity = saved_cap;
+        http_server.launch().prefix_cache_ram_enabled = saved_ram;
+        http_server.launch().prefix_cache_disk_bytes = saved_disk;
+    }
+    const cfg = qwen4ExpOomConfig();
+    // Bar: zero when both caches are off or capacity is 0; nonzero for disk-only; honors backoff window.
+    http_server.launch().prefix_cache_capacity = 8;
+    http_server.launch().prefix_cache_ram_enabled = false;
+    http_server.launch().prefix_cache_disk_bytes = 0;
+    try t.expectEqual(@as(u64, 0), retainedSsmCheckpointBytes(&cfg, 200_000, 0, 4096));
+    http_server.launch().prefix_cache_capacity = 0;
+    http_server.launch().prefix_cache_disk_bytes = 32 << 30;
+    try t.expectEqual(@as(u64, 0), retainedSsmCheckpointBytes(&cfg, 200_000, 0, 4096));
+    http_server.launch().prefix_cache_capacity = 8;
+    http_server.launch().prefix_cache_ram_enabled = false;
+    http_server.launch().prefix_cache_disk_bytes = 32 << 30;
+    try t.expect(retainedSsmCheckpointBytes(&cfg, 200_000, 0, 4096) > 0);
+    try t.expectEqual(@as(u64, 0), retainedSsmCheckpointBytes(&cfg, 8200, 8169, 4096));
+    try t.expectEqual(cfg.ssmCheckpointBytes(), retainedSsmCheckpointBytes(&cfg, 8200, 8168, 4096));
 }

@@ -26,6 +26,15 @@ enum ModelBrowserMetrics {
     // trash/lock, reveal), read by the column header AND every row.
     static let localSizeWidth: CGFloat = 90
     static let localActionsWidth: CGFloat = 172
+    /// Opacity of the column header's tint, and of the tint on every other list row: lighter than
+    /// the header, so the header still reads as the title.
+    static let headerOpacity = 0.3
+    static let stripeOpacity = 0.12
+    /// Which rows of each group carry the tint; every group starts plain.
+    static func stripedRows(groupSizes: [Int]) -> [[Bool]] {
+        groupSizes.map { size in (0..<size).map { $0 % 2 == 1 } }
+    }
+
     /// Two override chips and a "+N" (`ModelOverrideBadges.maxVisible`).
     static let localSettingsWidth: CGFloat = 176
 
@@ -109,13 +118,12 @@ enum ModelBrowserMetrics {
         fixedWidth(for: .compact) + compactModelColumnMinWidth
     }
 
-    /// Formats a volume's available capacity for the My Models footer, or
-    /// `""` when the value couldn't be read (`resourceValues` failed). Split
-    /// out of `MyModelsPane` so the formatting is testable without a real
-    /// volume: the caller resolves `nil`/a byte count off whichever URL is
-    /// the actual download destination, this just renders it.
+    /// Use macOS file units for disk space, independent of binary memory readouts.
     static func freeSpaceLabel(availableBytes: Int64?) -> String {
         guard let availableBytes else { return "" }
-        return MemoryInfo.format(availableBytes)
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false
+        return formatter.string(fromByteCount: availableBytes)
     }
 }

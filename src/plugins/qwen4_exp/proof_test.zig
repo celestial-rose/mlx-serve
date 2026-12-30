@@ -20,6 +20,7 @@ const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const q4 = @import("plugin.zig");
 const fixture = @import("fixture.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
+const weights_util = @import("../../engines/mlx/load/weights.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -65,6 +66,10 @@ const Twin = struct {
     m: *anyopaque,
 
     fn open(files: []const sdk.fixture.File) !*Twin {
+        return openWithSettings(files, "");
+    }
+
+    fn openWithSettings(files: []const sdk.fixture.File, settings: []const u8) !*Twin {
         const a = testing.allocator;
         const io = testing.io;
         const t = try a.create(Twin);
@@ -86,7 +91,7 @@ const Twin = struct {
         const pd = mem.packDir();
         try testing.expect(q4.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &t.parsed).isOk());
         var why: abi.Verdict = .{};
-        t.m = q4.table.load(&.{ .model_dir = .of(dir), .dir = &pd, .parsed = &t.parsed, .stream = .{ .ctx = mlx.gpuStream().ctx } }, &why) orelse {
+        t.m = q4.table.load(&.{ .model_dir = .of(dir), .dir = &pd, .parsed = &t.parsed, .settings_json = .of(settings), .stream = .{ .ctx = mlx.gpuStream().ctx } }, &why) orelse {
             std.debug.print("load: {s}\n", .{why.why.slice()});
             return error.PluginLoad;
         };
@@ -241,7 +246,26 @@ test "qwen4_exp plugin: PLE weights in a pack whose config names no PLE layer ar
     var stripped = fs[0..2].*;
     stripped[0].bytes = try std.mem.replaceOwned(u8, arena.allocator(), fs[0].bytes, "\"ple_layer_ids\":[3],", "");
     try testing.expect(stripped[0].bytes.len < fs[0].bytes.len);
-    try testing.expectError(error.Qwen4PleNotInstalled, Twin.open(&stripped));
+    try @import("../../sdk/testing/expect.zig").expectError(error.Qwen4PleNotInstalled, Twin.open(&stripped));
+}
+
+// Bar: a router wider than its bank is refused, trunk or MTP head; a narrower one and a head wider than its trunk load.
+test "qwen4_exp plugin: a router with more rows than experts is refused at load" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    for ([_]fixture.Opts{
+        .{ .experts = .{ .router = 8, .bank = 8 } },
+        .{ .experts = .{ .bank = 3 } },
+        .{ .mtp_experts = .{ .router = 8 } },
+    }) |opts| {
+        const files = try fixture.filesWith(arena.allocator(), 9, .bf16, opts);
+        try @import("../../sdk/testing/expect.zig").expectError(error.RouterRowsPastExperts, Twin.open(files));
+    }
+    for ([_]fixture.Opts{
+        .{ .experts = .{ .router = 3 } },
+        .{ .mtp_experts = .{ .router = 8, .bank = 8 } },
+    }) |opts| (try Twin.open(try fixture.filesWith(arena.allocator(), 9, .bf16, opts))).close();
 }
 
 /// Least cosine between `got` and `want` rows of `v` logits.
@@ -767,5 +791,202 @@ test "qwen4_exp plugin: DFlash next_layer_mix capture fills every slot including
     for (cap_bound, cap_with_logits) |a_drop, a_keep| {
         try testing.expect(a_keep.ctx != null);
         try testing.expectEqual(@as(f32, 0.0), try relErr(.{ .ctx = a_drop.ctx }, .{ .ctx = a_keep.ctx }));
+    }
+}
+
+/// One tensor rank's bare trunk over a pack on disk: its slice of every routed and shared expert.
+const TpRank = struct {
+    cfg: model.ModelConfig,
+    weights: model.Weights,
+    xfm: Trunk,
+
+    fn open(r: *TpRank, dir: []const u8, rank: u32, size: u32) !void {
+        const a = testing.allocator;
+        r.cfg = try model.parseConfigLegacy(testing.io, a, dir);
+        errdefer r.cfg.deinit(a);
+        try r.cfg.applyShard(.{ .rank = rank, .size = size });
+        r.weights = try model.loadModelWeights(testing.io, a, dir, &r.cfg, false);
+        errdefer r.weights.deinit();
+        model.resolveWeightPrefix(&r.cfg, &r.weights);
+        r.xfm = try Trunk.init(testing.io, a, r.cfg, &r.weights);
+    }
+
+    fn close(r: *TpRank) void {
+        r.xfm.deinit();
+        r.weights.deinit();
+        r.cfg.deinit(testing.allocator);
+    }
+};
+
+/// A group's `all_sum` seen from rank 0: its part plus every other rank's, counted.
+const GroupSum = struct {
+    others: []const Array,
+    calls: u32 = 0,
+
+    fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        const p: *GroupSum = @ptrCast(@alignCast(ctx.?));
+        p.calls += 1;
+        var acc: Array = .{ .ctx = x.ctx };
+        for (p.others) |o| {
+            var r = mlx.mlx_array_new();
+            mlx.check(mlx.mlx_add(&r, acc, o, mlx.gpuStream())) catch return .{ .code = .failed, .why = .of("add") };
+            if (acc.ctx != x.ctx) _ = mlx.mlx_array_free(acc);
+            acc = r;
+        }
+        out.* = .{ .ctx = acc.ctx };
+        return .ok;
+    }
+};
+
+// Bar: on a pair and on four Macs, each rank's MoE over its expert slices, summed across the group once per layer in
+// the graph, is the whole layer's MoE (routed and gated shared experts), at decode and prompt widths, bf16 and 4-bit.
+test "qwen4_exp tensor split: rank 0's experts plus every other rank's, summed once per layer, are the whole layer's MoE" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const s = mlx.gpuStream();
+    for ([_]fixture.Precision{ .bf16, .q4 }) |prec| {
+      for ([_]u32{ 2, 4 }) |size| {
+        const t = try Twin.open(try fixture.filesWith(arena.allocator(), 81, prec, .{ .expert_width = 256 }));
+        defer t.close();
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = buf[0..try t.tmp.dir.realPath(testing.io, &buf)];
+        var ranks: [4]TpRank = undefined;
+        var opened: u32 = 0;
+        defer for (ranks[0..opened]) |*r| r.close();
+        while (opened < size) : (opened += 1) try ranks[opened].open(dir, opened, size);
+        try testing.expectEqual(256 / size, @as(u32, @intCast(ranks[0].xfm.config.moe_intermediate_size)));
+        // The MTP head never loads on a tensor rank (the worker follows rank 0 only forward); the whole pack has one.
+        try testing.expect(t.xfm.qwen4_mtp != null);
+        try testing.expect(ranks[0].xfm.qwen4_mtp == null);
+        // The final mixer is resident before the first step: a lazy load there would hang the pair's first step.
+        {
+            const mixer = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(mixer);
+            weights_util.appendStructArrays(mixer, &ranks[0].xfm.qwen4_mixer);
+            try testing.expect(mlx.mlx_vector_array_size(mixer) > 0);
+            for (0..mlx.mlx_vector_array_size(mixer)) |i| {
+                var w = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(w);
+                try mlx.check(mlx.mlx_vector_array_get(&w, mixer, i));
+                var avail = false;
+                try mlx.check(mlx._mlx_array_is_available(&avail, w));
+                try testing.expect(avail);
+            }
+        }
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 5));
+        for ([_]c_int{ 1, 9 }) |rows| {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ 1, rows, @intCast(t.cfg.hidden_size) }, 3, .bfloat16, 0, 1, key, s));
+            const li = 1;
+            const want = try t.xfm.moeMLP(x, &t.xfm.moe_layers[li].mlp.moe);
+            defer _ = mlx.mlx_array_free(want);
+            var theirs: [3]Array = undefined;
+            for (1..size) |r| theirs[r - 1] = try ranks[r].xfm.moeMLP(x, &ranks[r].xfm.moe_layers[li].mlp.moe);
+            defer for (theirs[0 .. size - 1]) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            var group: GroupSum = .{ .others = theirs[0 .. size - 1] };
+            ranks[0].xfm.tp = .{ .ctx = &group, .rank = 0, .world_size = size, .all_sum = &GroupSum.sum, .all_gather = undefined };
+            defer ranks[0].xfm.tp = null;
+            const got = try ranks[0].xfm.moeTensorParallel(ranks[0].xfm.tp.?, x, &ranks[0].xfm.moe_layers[li].mlp.moe);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(@as(u32, 1), group.calls);
+            const err = try relErr(got, want);
+            errdefer std.debug.print("{s} {d} Macs rows={d}: rel err {d}\n", .{ @tagName(prec), size, rows, err });
+            try testing.expect(err < 1e-2);
+        }
+      }
+    }
+}
+
+test "qwen4_exp outside trunk: a whole prompt's axis positions match the engine's M-RoPE table" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.filesWith(arena.allocator(), 53, .bf16, .{ .vision = true }));
+    defer t.close();
+    const ids = [_]u32{ 3, 5, 8, 2, 4, 6, 12, 14, 3, 1, 7, 9 };
+    const axes = [_]i32{ 0, 1, 2, 2, 2, 2, 4, 5, 6, 7, 8, 9 } ++
+        [_]i32{ 0, 1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9 } ++
+        [_]i32{ 0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const pos = mlx.mlx_array_new_data(&axes, &.{ 3, ids.len }, 2, .int32);
+    defer _ = mlx.mlx_array_free(pos);
+    var f: abi.Forward = .{ .mode = .prefill, .rows = ids.len, .tokens = .{}, .logits = .none, .want_hidden = true, .mrope = .{ .ctx = pos.ctx } };
+    var out: abi.ForwardOut = .{};
+    defer q4.table.release_slot.?(t.m, 0);
+    const device_ids = mlx.mlx_array_new_data(&ids, &.{ 1, ids.len }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(device_ids);
+    f.ids = .{ .ctx = device_ids.ctx };
+    for ([_]c_int{ ids.len - 1, ids.len + 1 }) |n| {
+        const bad = mlx.mlx_array_new_data(&@as([3 * (ids.len + 1)]i32, @splat(0)), &.{ 3, n }, 2, .int32);
+        defer _ = mlx.mlx_array_free(bad);
+        f.mrope.ctx = bad.ctx;
+        try testing.expectEqual(.unsupported, q4.table.forward(t.m, &f, &out).code);
+    }
+    f.mrope.ctx = pos.ctx;
+    const short = mlx.mlx_array_new_data(&ids, &.{ 1, ids.len - 1 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(short);
+    f.ids.ctx = short.ctx;
+    try testing.expectEqual(.unsupported, q4.table.forward(t.m, &f, &out).code);
+    f.ids.ctx = device_ids.ctx;
+
+    var lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lazy);
+    try mlx.check(mlx.mlx_copy(&lazy, pos, mlx.gpuStream()));
+    f.mrope.ctx = lazy.ctx;
+    const refusal = q4.table.forward(t.m, &f, &out);
+    try testing.expectEqual(.unsupported, refusal.code);
+    try testing.expectEqualStrings("qwen4_exp: the M-RoPE position table is not evaluated on the host", refusal.why.slice());
+    try testing.expect(!mlx.arrayIsAvailable(lazy));
+
+    try mlx.check(mlx.mlx_array_eval(lazy));
+    try testing.expect(q4.table.forward(t.m, &f, &out).isOk());
+    const got = Array{ .ctx = out.hidden.ctx };
+    defer _ = mlx.mlx_array_free(got);
+    const m: *q4.Model = @ptrCast(@alignCast(t.m));
+    try testing.expect(m.trunk.qsa_pooled_rope.stale.load(.acquire));
+    out = .{};
+    try testing.expectEqual(.unsupported, q4.table.forward(t.m, &.{ .mode = .decode, .rows = 1, .tokens = .of(&.{1}), .positions = .of(&.{ids.len}) }, &out).code);
+    try testing.expectEqual(.unsupported, q4.table.forward(t.m, &f, &out).code);
+    q4.table.release_slot.?(t.m, 0);
+
+    var off: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = undefined, .ssm_entries = null, .moe_seq_offset = &off, .capture_hidden = null, .vision_embeddings = null };
+    q4.engineCtx().* = &ctx;
+    defer q4.engineCtx().* = null;
+    try testing.expect(q4.table.forward(t.m, &f, &out).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    try ops.expectBitEqual(got, .{ .ctx = out.hidden.ctx });
+    q4.table.release_slot.?(t.m, 0);
+
+    ctx.mrope_pos = &axes;
+    ctx.mrope_total = ids.len;
+    ctx.mrope_delta = -2;
+    f.mrope = .{};
+    var engine: abi.ForwardOut = .{};
+    try testing.expect(q4.table.forward(t.m, &f, &engine).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = engine.hidden.ctx });
+    try ops.expectBitEqual(got, .{ .ctx = engine.hidden.ctx });
+}
+
+test "qwen4_exp outside trunk: host PLE suppresses only this load's Metal table" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = @import("ple_gpu.zig");
+    if (!mlx.metalKernelsAvailable() or mlx.maxRecommendedWorkingSet() <= gpu.HEADROOM) return error.SkipZigTest;
+    const saved = gpu.pleGpu().mode;
+    defer gpu.pleGpu().mode = saved;
+    gpu.pleGpu().mode = .on;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.files(arena.allocator(), 51, .q4);
+    for ([_]bool{ true, false }) |host| {
+        const t = try Twin.openWithSettings(files, if (host) "{\"host_ple\":true}" else "{}");
+        defer t.close();
+        const m: *q4.Model = @ptrCast(@alignCast(t.m));
+        try testing.expectEqual(host, m.trunk.qwen4.?.gpu == null);
     }
 }

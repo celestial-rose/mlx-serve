@@ -2,8 +2,9 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const keyed_sample = @import("keyed_sample.zig");
+const gumbel_reject = @import("gumbel_reject.zig");
 const log = @import("../../../sdk/util/log.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("../../../host/gpu_thread/scheduler.zig");
 const testing = std.testing;
 const SamplingParams = @import("params.zig").SamplingParams;
 const applyMinP = @import("filters.zig").applyMinP;
@@ -13,6 +14,18 @@ const evalLazyToken = @import("params.zig").evalLazyToken;
 const filterTopKTopP = @import("filters.zig").filterTopKTopP;
 const pldOneHotRow = @import("spec_sampling.zig").pldOneHotRow;
 const sampleFromProbs = @import("spec_sampling.zig").sampleFromProbs;
+var unseeded_draw_ctr = std.atomic.Value(u64).init(1);
+
+fn nextUnseededKeys() [2]u32 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())));
+    const ctr = unseeded_draw_ctr.fetchAdd(1, .monotonic);
+    var z = (ns ^ (ctr *% 0x9E3779B97F4A7C15)) +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return .{ @truncate(z), @truncate(z >> 32) };
+}
 const sampleResidual = @import("spec_sampling.zig").sampleResidual;
 
 
@@ -52,12 +65,9 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     const shape = mlx.getShape(logits);
     const seq_len = shape[1];
 
-    // Greedy + seq_len==1 (the decode hot path): one mlx op total. argmax_axis
-    // over the vocab dim of a `[1, 1, V]` tensor yields a `[1, 1]` int array,
-    // which downstream (resolvePendingToken / lazyForward / async_eval vector)
-    // treats identically to `[1]`. Skipping the otherwise-needed reshape +
-    // argmax-on-2D combo cuts ~one FFI call per decode step.
+    // Preserve the [1,1] lazy id shape on the one-token greedy path.
     if (seq_len == 1 and sampling.temperature < 0.01) {
+        if (@import("../../../sdk/spec/mtp/mtp.zig").greedyTop1(s, logits) catch null) |ids| return ids;
         var result = mlx.mlx_array_new();
         _ = mlx.mlx_argmax_axis(&result, logits, -1, false, s);
         return result;
@@ -90,11 +100,19 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         return result;
     }
 
-    if (sampling.keyed and sampling.seed != null) {
+    if (sampling.keyed and sampling.seed != null and mlx.streamIsGpu(s) and !mlx.virtualGpu()) {
         defer _ = mlx.mlx_array_free(current);
         const p: keyed_sample.Params = .{ .seed = sampling.seed.?, .temperature = sampling.temperature, .top_p = sampling.top_p, .top_k = sampling.top_k, .min_p = sampling.min_p orelse 0 };
         const pos = [_]u32{@intCast(sampling.position_base + sampling.draw)};
         return keyed_sample.sample(current, p, &pos, s) catch mlx.mlx_array_new();
+    }
+    if (sampling.seed == null and mlx.streamIsGpu(s) and !mlx.virtualGpu()) {
+        // Unseeded 1-row draw: single-kernel GPU Gumbel-Max replaces multi-op divide/filter/categorical.
+        const k = nextUnseededKeys();
+        if (gumbel_reject.sample1Row(current, sampling, k[0], k[1], s)) |tok| {
+            _ = mlx.mlx_array_free(current);
+            return tok;
+        } else |err| log.warn("[sampling] GPU Gumbel-Max draw failed ({s}); this draw takes the multi-op path\n", .{@errorName(err)});
     }
 
     // Scale by 1/temperature
@@ -227,6 +245,16 @@ pub fn sampleRowsHomogeneous(params: []const SamplingParams) bool {
     return true;
 }
 
+/// A penalized row arrives float32 beside a model-dtype row; one stacked graph would need a cast that moves the
+/// plain row off its solo bits, so mixed dtypes take the per-row arm, whose concat joins ids, not logits.
+fn sampleRowsSameDtype(row_logits: []const mlx.mlx_array) bool {
+    const d0 = mlx.mlx_array_dtype(row_logits[0]);
+    for (row_logits[1..]) |r| {
+        if (mlx.mlx_array_dtype(r) != d0) return false;
+    }
+    return true;
+}
+
 fn sampleRowsAllGreedy(params: []const SamplingParams) bool {
     for (params) |p| {
         if (p.temperature >= 0.01) return false;
@@ -303,7 +331,7 @@ pub fn sampleRowsAnySeed(params: []const SamplingParams) bool {
 fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const n: c_int = @intCast(row_logits.len);
     const all_greedy = sampleRowsAllGreedy(params);
-    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or (sampleRowsAnySeed(params) and !all_greedy)) {
+    if (row_logits.len == 1 or !sampleRowsHomogeneous(params) or !sampleRowsSameDtype(row_logits) or (sampleRowsAnySeed(params) and !all_greedy)) {
         return sampleRowsLazyConcat(row_logits, params, s);
     }
     const stacked = try concatLogitRows(row_logits, s);
@@ -695,4 +723,69 @@ test "sampleRows: seeded greedy rows match unseeded greedy argmax" {
     try sampleRows(&out_unseeded, &rows, &unseeded, s);
     try testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, &out_seeded);
     try testing.expectEqualSlices(i32, &out_unseeded, &out_seeded);
+}
+
+test "sampleRows: a penalized float32 row beside a bf16 row draws each row's solo token" {
+    // The batched decode tick hands sampleRows a penalized row (float32 once presence/frequency apply) beside a
+    // plain model-dtype row. Each must draw what its solo draw does, in one sampling eval.
+    const applyPenaltiesCounted = @import("filters.zig").applyPenaltiesCounted;
+    const PenaltyCounts = @import("filters.zig").PenaltyCounts;
+    const s = mlx.gpuStream();
+    // Row 0's argmax (id 1) loses to id 2 once id 1 is seen under presence_penalty 1.0.
+    const data = [_]f32{
+        0.125, 5.0, 4.5, 0.25,
+        0.5,   0.5, 0.5, 9.0,
+    };
+    const row_shape = [_]c_int{ 1, 1, 4 };
+    const f0 = mlx.mlx_array_new_data(&data[0], &row_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(f0);
+    const f1 = mlx.mlx_array_new_data(&data[4], &row_shape, 3, .float32);
+    defer _ = mlx.mlx_array_free(f1);
+    var r0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r0);
+    try mlx.check(mlx.mlx_astype(&r0, f0, .bfloat16, s));
+    var r1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(r1);
+    try mlx.check(mlx.mlx_astype(&r1, f1, .bfloat16, s));
+
+    const greedy = SamplingParams{ .temperature = 0.0 };
+    for ([_]SamplingParams{
+        .{ .temperature = 0.0, .presence_penalty = 1.0 },
+        .{ .temperature = 0.0, .frequency_penalty = 1.0 },
+    }) |pen_params| {
+        var pc: PenaltyCounts = .{};
+        defer pc.deinit();
+        const seen = [_]u32{1};
+        var pen = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(pen);
+        try applyPenaltiesCounted(&pen, r0, &seen, pen_params, &pc, s);
+        try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(pen));
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(r1));
+
+        const solo0 = try evalLazyToken(sampleTokenLazy(pen, pen_params, s));
+        const solo1 = try evalLazyToken(sampleTokenLazy(r1, greedy, s));
+        try testing.expectEqual(@as(u32, 2), solo0);
+        try testing.expectEqual(@as(u32, 3), solo1);
+
+        // Same filters, so only the dtype keeps these rows off the stacked graph.
+        try testing.expect(sampleRowsHomogeneous(&[_]SamplingParams{ pen_params, greedy }));
+        try testing.expect(!sampleRowsSameDtype(&[_]mlx.mlx_array{ pen, r1 }));
+
+        sample_rows_evals = 0;
+        var ids: [2]i32 = undefined;
+        var params = [_]SamplingParams{ pen_params, greedy };
+        const rows = [_]mlx.mlx_array{ pen, r1 };
+        try sampleRows(&ids, &rows, &params, s);
+        try testing.expectEqual(@as(u64, 1), sample_rows_evals);
+        try testing.expectEqual(@as(i32, @intCast(solo0)), ids[0]);
+        try testing.expectEqual(@as(i32, @intCast(solo1)), ids[1]);
+
+        // Penalized row second: the order of the rows does not matter.
+        var ids_rev: [2]i32 = undefined;
+        var params_rev = [_]SamplingParams{ greedy, pen_params };
+        const rows_rev = [_]mlx.mlx_array{ r1, pen };
+        try sampleRows(&ids_rev, &rows_rev, &params_rev, s);
+        try testing.expectEqual(@as(i32, @intCast(solo1)), ids_rev[0]);
+        try testing.expectEqual(@as(i32, @intCast(solo0)), ids_rev[1]);
+    }
 }

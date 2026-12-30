@@ -55,12 +55,14 @@ enum KvQuantChoice: String, CaseIterable {
     case off
     case bits4 = "4"
     case bits8 = "8"
+    case sym8 = "sym8gs16"
 
     var label: String {
         switch self {
         case .off: "Off (bf16)"
         case .bits4: "4-bit"
         case .bits8: "8-bit"
+        case .sym8: "8-bit symmetric"
         }
     }
 }
@@ -93,6 +95,40 @@ enum LoopCdChoice: String, CaseIterable {
         case .hidden: "Hidden (no extra cost)"
         case .logits: "Logits (slower)"
         case .adaptive: "Adaptive (slower)"
+        }
+    }
+}
+
+/// The server's `stream_experts` (`streamed.Setting`): `true` keeps a quarter of each routed layer's experts in RAM, a
+/// number that many per layer; the rest are read from SSD. Absent loads the whole pack.
+enum StreamExperts: Equatable {
+    case quarter
+    case rows(Int)
+
+    /// `true` or a positive count; anything else (`false` included) is unset, as on the server.
+    init?(json: Any) {
+        if let n = json as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() {
+            guard n.boolValue else { return nil }
+            self = .quarter
+        } else if let n = json as? Int, n > 0 {
+            self = .rows(n)
+        } else {
+            return nil
+        }
+    }
+
+    var json: Any {
+        switch self {
+        case .quarter: true
+        case .rows(let n): n
+        }
+    }
+
+    /// Experts per layer kept in RAM, of a layer's `experts` (`Setting.slotRows`).
+    func rows(of experts: Int) -> Int {
+        switch self {
+        case .quarter: max(1, experts / 4)
+        case .rows(let n): min(n, experts)
         }
     }
 }
@@ -130,6 +166,7 @@ struct ModelOverride: Equatable {
     /// `engine`: what serves the model ("mlx", "ane", "llama"; the row's
     /// `engines` lists the choices). nil leaves it to the server.
     var engine: String?
+    var streamExperts: StreamExperts?
     /// `loopcd` as stored: a mode name (`LoopCdChoice`) or a tuned `{mode, omega, ref_pass}` object, kept as written.
     var loopCd: Any?
     /// `chat_template_kwargs`: variables handed to the model's Jinja template
@@ -140,6 +177,10 @@ struct ModelOverride: Equatable {
     /// Held as the text the sheet edits, canonicalized by `ConfigOverrides`.
     var configOverrides: String?
     var generationDefaults = GenerationDefaults()
+    /// `glp`: this model's GLP vector `{path, alpha?, enabled?}`, applied at load; a nil alpha is the file's own.
+    var glpPath: String?
+    var glpAlpha: Double?
+    var glpEnabled: Bool = true
     var extra: [String: Any] = [:]
 
     init(ctxSize: Int? = nil, kvQuant: KvQuantChoice? = nil, mtp: Bool? = nil,
@@ -162,7 +203,8 @@ struct ModelOverride: Equatable {
             if let n = c as? Int, n > 0 { ctxSize = n }
         }
         if let k = rest.removeValue(forKey: "kv_quant") {
-            if let s = k as? String { kvQuant = KvQuantChoice(rawValue: s) }
+            // The server also reads "sym8" and "sym_i8": keep them across a save.
+            if let s = k as? String { kvQuant = ["sym8", "sym_i8"].contains(s) ? .sym8 : KvQuantChoice(rawValue: s) }
             else if let n = k as? Int { kvQuant = KvQuantChoice(rawValue: n == 0 ? "off" : String(n)) }
         }
         if let m = rest.removeValue(forKey: "mtp") {
@@ -186,6 +228,7 @@ struct ModelOverride: Equatable {
             if let b = a as? Bool { ane = b }
         }
         if let e = rest.removeValue(forKey: "engine") { engine = e as? String }
+        if let s = rest.removeValue(forKey: "stream_experts") { streamExperts = StreamExperts(json: s) }
         loopCd = rest.removeValue(forKey: "loopcd")
         if let kw = rest.removeValue(forKey: "chat_template_kwargs") as? [String: Any] { templateKwargs = kw }
         // Only an object is the server's key; another shape stays in `extra` and survives untouched.
@@ -199,6 +242,12 @@ struct ModelOverride: Equatable {
            let parsed = try? JSONDecoder().decode(GenerationDefaults.self, from: data) {
             generationDefaults = parsed
             rest.removeValue(forKey: "generation_defaults")
+        }
+        if let g = rest["glp"] as? [String: Any], let path = g["path"] as? String, !path.isEmpty {
+            glpPath = path
+            glpAlpha = (g["alpha"] as? NSNumber)?.doubleValue
+            glpEnabled = (g["enabled"] as? Bool) ?? true
+            rest.removeValue(forKey: "glp")
         }
         extra = rest
     }
@@ -217,8 +266,8 @@ struct ModelOverride: Equatable {
     }
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
-        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil
-            || qwen4Mode != nil || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty
+        alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || streamExperts != nil || loopCd != nil
+            || qwen4Mode != nil || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty || glpPath != nil
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
 
@@ -235,10 +284,17 @@ struct ModelOverride: Equatable {
         if let qwen4Mode { out["qwen4_w8a8"] = qwen4Mode.rawValue }
         if let ane { out["ane"] = ane }
         if let engine { out["engine"] = engine }
+        if let streamExperts { out["stream_experts"] = streamExperts.json }
         if let loopCd { out["loopcd"] = loopCd }
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if let c = configOverrides, let o = ConfigOverrides.object(c) { out["config_overrides"] = o }
         if !generationDefaults.rules.isEmpty { out["generation_defaults"] = generationDefaults.json }
+        if let glpPath {
+            var g: [String: Any] = ["path": glpPath]
+            if let glpAlpha { g["alpha"] = glpAlpha }
+            if !glpEnabled { g["enabled"] = false }
+            out["glp"] = g
+        }
         return out
     }
 
@@ -270,9 +326,10 @@ struct ModelOverride: Equatable {
 
     static func == (a: ModelOverride, b: ModelOverride) -> Bool {
         a.alias == b.alias && a.ctxSize == b.ctxSize && a.kvQuant == b.kvQuant && a.mtp == b.mtp && a.mtpAcceptance == b.mtpAcceptance && a.mtpGreedyTail == b.mtpGreedyTail && a.drafter == b.drafter
-            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
+            && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && a.streamExperts == b.streamExperts && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
             && a.qwen4Mode == b.qwen4Mode && a.configOverrides == b.configOverrides
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
+            && a.glpPath == b.glpPath && a.glpAlpha == b.glpAlpha && (a.glpPath == nil || a.glpEnabled == b.glpEnabled)
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
     }
 }
@@ -295,6 +352,10 @@ struct ModelSettingsFile {
 
     func override(for path: String) -> ModelOverride? {
         entries[Self.key(path)]
+    }
+
+    func hasSettings(for path: String) -> Bool {
+        override(for: path)?.hasSettings ?? false
     }
 
     /// Another model that already answers to `alias`, if any.

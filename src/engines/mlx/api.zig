@@ -25,11 +25,13 @@ pub const table: host.Api = .{
     .admission = &@import("engine_admission.zig").table,
     .start = start,
     .stop = scheduler.deinit,
+    .stop_inference = scheduler.stopInference,
     .cancel_all = scheduler.cancelAllInFlight,
     .has_company = scheduler.hasCompany,
     .submit = submit,
     .complete = complete,
     .cancel = cancel,
+    .cancel_at_stop = cancelAtStop,
     .ensure_loaded = ensureLoaded,
     .release = scheduler.release,
     .release_status = scheduler.releaseStatus,
@@ -119,6 +121,11 @@ fn complete(sch: *Scheduler, slot: *Slot) void {
 }
 
 fn cancel(slot: *Slot) void {
+    slot.cancel();
+}
+
+fn cancelAtStop(slot: *Slot) void {
+    slot.stop_matched.store(true, .release);
     slot.cancel();
 }
 

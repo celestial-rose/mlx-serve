@@ -8,10 +8,11 @@ const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
 const testing = std.testing;
 
-const finishSlot = @import("../finish.zig").finishSlot;
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const scheduler_mod = @import("server_root").mlx_scheduler;
+const finishSlot = scheduler_mod.finish.finishSlot;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const Planner = @import("mtp_groups.zig").Planner;
+const Planner = scheduler_mod.Planner;
 
 /// What `runPrefill` arms in a slot's Generator init options.
 pub const SpecInitWiring = struct {
@@ -150,6 +151,11 @@ pub fn slotSpecMode(slot: *const Slot, gen: *const Generator) SpecTickMode {
         gen.pld_enabled,
         gen.dspark_enabled,
     );
+}
+
+/// Whether `slot` drafts in DSpark rounds, or gave them up to company only (`specYieldTick` gives them back).
+pub fn slotDraftsDspark(slot: *const Slot, gen: *const Generator) bool {
+    return (!gen.spec_disabled_runtime or gen.spec_disable_reason == .company) and slotSpecMode(slot, gen) == .dspark;
 }
 
 /// Drive one Generator step (regular / PLD / drafter) and push emitted

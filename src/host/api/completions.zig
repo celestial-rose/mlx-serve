@@ -51,6 +51,8 @@ const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
 const StopStream = @import("../chat/stops.zig").StopStream;
+const stopSequenceCut = @import("../chat/stops.zig").stopSequenceCut;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const StreamingTokenStream = @import("chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
@@ -131,9 +133,10 @@ pub const PROMPT_LOGPROBS_UNAVAILABLE_MSG = "'echo' with 'logprobs' is not suppo
 
 /// Prompt logprobs read every row of the MLX prefill's logits. An embedded engine never
 /// forwards the prompt row by row; the module-owned DeepSeek forwards return the last row only.
-const PromptLogprobsSupport = struct { engine_backed: bool = false, module_owned: bool = false };
+const PromptLogprobsSupport = struct { engine_backed: bool = false, module_owned: bool = false, splash: bool = false };
 
 fn promptLogprobsRejectReason(model: PromptLogprobsSupport) ?[]const u8 {
+    if (model.splash) return "This model runs on Splash, which does not serve prompt logprobs ('echo' with 'logprobs'). " ++ @import("../engines/refusal.zig").splash_to_mlx;
     return if (model.engine_backed or model.module_owned) PROMPT_LOGPROBS_UNAVAILABLE_MSG else null;
 }
 
@@ -186,7 +189,7 @@ pub fn handleCompletions(
     const cache_key = requestCacheKey(root);
     if (ablation.forRequest(stream, root, lm)) |r| {
         log.warn("POST /v1/completions -> {d} (ablation)\n", .{r.code});
-        try sendErrorResponse(allocator, stream, r.status, if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
+        try sendErrorResponse(allocator, stream, r.status, r.errorType(), r.msg, r.code);
         return;
     }
     var suppress_cjk = false;
@@ -221,6 +224,7 @@ pub fn handleCompletions(
     if (prompt_logprobs) if (promptLogprobsRejectReason(.{
         .engine_backed = lm.engineBacked(),
         .module_owned = mlx_engine.facts(lm).module_owned,
+        .splash = lm.engineKind() == .splash,
     })) |reason| {
         log.warn("POST /v1/completions -> 400 (echo logprobs: prefill returns no per-row logits)\n", .{});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -315,7 +319,7 @@ pub fn handleCompletions(
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("POST /v1/completions (max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}) \n", .{ describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream });
     switch (prompt) {
-        .text => |t| log.info("  > \"{s}{s}\"\n", .{ t[0..@min(t.len, 80)], if (t.len > 80) "..." else "" }),
+        .text => |t| log.promptPreview(t),
         .ids => |ids| log.info("  > [{d} token ids]\n", .{ids.len}),
         else => unreachable,
     }
@@ -439,7 +443,9 @@ fn handleNonStreamingCompletion(
     const use_pld = spec.use_pld;
 
     // Every failure class propagates to the surface's one error arm (`sendGenerationError`), shared with the streaming twin.
-    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, null, stream);
+    var watch: StopWatch = .{ .stops = stop_sequences };
+    defer watch.deinit(allocator);
+    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, .text, &watch, stream);
     _ = &result;
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
@@ -458,12 +464,9 @@ fn handleNonStreamingCompletion(
 
     var final_text: []const u8 = raw_text;
     var finish_reason = result.finish_reason;
-    for (stop_sequences) |stop_seq| {
-        if (std.mem.indexOf(u8, final_text, stop_seq)) |idx| {
-            final_text = final_text[0..idx];
-            finish_reason = "stop";
-            break;
-        }
+    if (stopSequenceCut(raw_text, raw_text.len, stop_sequences)) |cut| {
+        final_text = raw_text[0..cut.index];
+        finish_reason = "stop";
     }
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
@@ -574,10 +577,12 @@ fn handleStreamingCompletion(
         .kv_attn_verify_fused = kv_attn.verify_fused,
         .logprobs_n = logprobs_n,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
+        .glp = stream.glp,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);
 
@@ -603,6 +608,8 @@ fn handleStreamingCompletion(
     defer text_buf.deinit(allocator);
     var raw_buf = std.ArrayList(u8).empty;
     defer raw_buf.deinit(allocator);
+    var reply: log.ReplyTap = .{};
+    defer reply.flush(allocator);
     var tok_buf = std.ArrayList(u8).empty;
     defer tok_buf.deinit(allocator);
     var stopped = false;
@@ -667,6 +674,7 @@ fn handleStreamingCompletion(
             if (token_text.len == 0) continue;
         }
         lps.sent(token_text.len, utf8_carry_c_len);
+        reply.add(allocator, token_text);
 
         // Legacy `logprobs` is a sibling of `text` on the choice. OpenAI sends
         // `null` on a chunk that has none, never an absent key.
@@ -792,6 +800,7 @@ test "promptLogprobsRejectReason: only a prefill that returns every row can scor
     try std.testing.expect(promptLogprobsRejectReason(.{}) == null);
     try std.testing.expect(promptLogprobsRejectReason(.{ .engine_backed = true }) != null);
     try std.testing.expect(promptLogprobsRejectReason(.{ .module_owned = true }) != null);
+    try std.testing.expect(std.mem.indexOf(u8, promptLogprobsRejectReason(.{ .engine_backed = true, .splash = true }).?, "--no-splash") != null);
 }
 
 test "echoRejectReason: echo is served without stream, refused by name with it" {

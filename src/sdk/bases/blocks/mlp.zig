@@ -31,8 +31,7 @@ fn rowsOf(x: Array) c_int {
     return n;
 }
 
-/// The dense decoder's SwiGLU (`standardMlp`): gate|up joined only on a solo one-row step of a layer whose q|k|v
-/// group was built too (the legacy ties both groups to one flag).
+/// The dense decoder's SwiGLU. The quantized one-row join follows the layer's q|k|v group.
 pub const SwiGlu = struct {
     pub const kind: block.Kind = .mlp;
     pub const supports_batched_rows = true;
@@ -43,10 +42,26 @@ pub const SwiGlu = struct {
         gu: Joined = .{},
         /// The layer's q|k|v group is built: one-row steps join gate|up.
         rows_joined: bool = false,
+        /// Weights are tensor-sharded across `Ctx.tp`: run one `allSum` after `down`.
+        tp_sharded: bool = false,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
+        const y = try partial(w, c, x);
+        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(c.g, y) else y;
+    }
+
+    pub fn partial(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
+        if (w.gu.interleave8) {
+            const gemm = @import("../../blocks/linear/gemm_bf16_cuda.zig");
+            const act = try gemm.swiglu(g, x, w.gu.lin.w) orelse blk: {
+                const both = try w.gu.forwardInterleaved(g, x);
+                if (try fused_act.swigluJoinedLayout(g.s, both, .interleave8)) |y| break :blk try g.adopt(y);
+                break :blk try swiglu(g, try w.gu.part(g, both, 0), try w.gu.part(g, both, 1));
+            };
+            return w.down.forward(g, act);
+        }
         const joined = c.mode != .batched_rows and w.rows_joined and w.gu.built() and c.rows * c.slots <= FUSED_ROWS_MAX_M;
         var gate: Array = undefined;
         var up: Array = undefined;
@@ -72,20 +87,22 @@ pub const GatedMlp = struct {
         up: Linear,
         down: Linear,
         gu: Joined = .{},
+        /// Weights are tensor-sharded across `Ctx.tp`: bypass offload and run one `allSum` after `down`.
+        tp_sharded: bool = false,
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
-        if (try c.offloadMlp(x)) |y| return y;
+        if (!c.tp.active()) if (try c.offloadMlp(x)) |y| return y;
         const g = c.g;
         const lane = c.row_exact;
-        if (w.gu.built() and row_exact.groupServes(lane, rowsOf(x))) {
+        const y = if (w.gu.built() and row_exact.groupServes(lane, rowsOf(x))) blk: {
             const both = try row_exact.linear(lane, g, &w.gu.lin, x);
             if (w.gu.widths[0] == w.gu.widths[1]) {
-                if (try fused_act.swigluJoined(g.s, both)) |act| return row_exact.linear(lane, g, &w.down, try g.adopt(act));
+                if (try fused_act.swigluJoined(g.s, both)) |act| break :blk try row_exact.linear(lane, g, &w.down, try g.adopt(act));
             }
-            return row_exact.linear(lane, g, &w.down, try swiglu(g, try w.gu.part(g, both, 0), try w.gu.part(g, both, 1)));
-        }
-        return row_exact.linear(lane, g, &w.down, try swiglu(g, try row_exact.linear(lane, g, &w.gate, x), try row_exact.linear(lane, g, &w.up, x)));
+            break :blk try row_exact.linear(lane, g, &w.down, try swiglu(g, try w.gu.part(g, both, 0), try w.gu.part(g, both, 1)));
+        } else try row_exact.linear(lane, g, &w.down, try swiglu(g, try row_exact.linear(lane, g, &w.gate, x), try row_exact.linear(lane, g, &w.up, x)));
+        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
     }
 };
 

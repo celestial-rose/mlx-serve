@@ -38,9 +38,8 @@ pub const module_owned_state_fields = [_][]const u8{};
 /// Module pointer fields that hold READ-ONLY per-model state (qwen4: the trunk module with the
 /// n-gram hash + mmapped table). Every per-request thing lives on the
 /// slot's `SSMCacheEntry` (GDN pair, PLE window + tokens, QSA keys +
-/// pooled blocks), so slots interleave AND batch freely. The one
-/// module-owned piece on this arch is the MTP head's cache, and the
-/// scheduler makes the SLOT that uses it exclusive (`slotExclusiveDecode`).
+/// pooled blocks) and per-request `Qwen4MtpState`, so text and MTP slots
+/// interleave AND batch freely.
 pub const module_shared_readonly_fields = [_][]const u8{};
 
 /// A served model's caps; null on the legacy path.
@@ -54,7 +53,12 @@ pub fn ownsModuleDecodeState(self: *const Transformer) bool {
     inline for (module_owned_state_fields) |f| {
         if (@field(self, f) != null) return true;
     }
-    // A pipeline rank 0's worker holds the later layers' per-request state.
+    return servesWithWorker(self);
+}
+
+/// Rank 0 of a pair: the worker holds the later layers (pipeline) or the other expert halves (tensor), and its own
+/// per-request state.
+fn servesWithWorker(self: *const Transformer) bool {
     if (intree.trunk(self)) |t| if (t.dist_peer != null) return true;
     if (self.plugin) |b| if (b.dist_peer != null) return true;
     return false;
@@ -73,11 +77,12 @@ pub fn sharesModuleReadonlyState(self: *const Transformer) bool {
 /// Covers both the owned and the shared-readonly lists so a shared arch
 /// does not fall onto the generic wiring and pick up PLD by default.
 pub fn moduleSpecWiring(self: *const Transformer) bool {
-    // A tensor-parallel KV-cache plugin (`dist_peer.mode == .tensor`, `Caps.verify_truncates`) stays single-flight
-    // through `ownsModuleDecodeState` while rewinding rejected drafts via lockstep `cache.truncate`, so sidecar
-    // DFlash/DSpark speculation engages normally.
+    // A tensor-parallel plugin whose workers drop rejected drafts (a KV cache alone: `Caps.verify_truncates`; recurrent
+    // state too: `Caps.tensor_follows_verify`) stays single-flight through `ownsModuleDecodeState`, and speculation
+    // engages normally.
     if (self.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) {
-        if (servedCaps(self)) |c| if (c.verify_truncates and !c.owns_decode_state) return false;
+        if (p.tensor_slots != 0) return true;
+        if (servedCaps(self)) |c| if ((c.verify_truncates or c.tensor_follows_verify) and !c.owns_decode_state) return false;
     };
     return self.ownsModuleDecodeState() or self.sharesModuleReadonlyState();
 }
@@ -98,10 +103,13 @@ pub fn prefillsWholePrompt(self: *const Transformer) bool {
 }
 
 /// The plugin runs the prefill's last chunk and final span as one forward (`Caps.folds_prompt_tail`), and this device
-/// has the NAX verify kernels; anywhere else the engine runs its chunks and the tail span.
+/// has the NAX verify kernels; anywhere else the engine runs its chunks and the tail span. On a tensor group every
+/// rank's host must take the state (`HostPrefix.fold`).
 pub fn foldsPromptTail(self: *const Transformer) bool {
-    if (servedCaps(self)) |c| return c.folds_prompt_tail and @import("transformer.zig").verifyQmmNaxAvailable();
-    return false;
+    const caps = servedCaps(self) orelse return false;
+    if (!caps.folds_prompt_tail or !@import("transformer.zig").verifyQmmNaxAvailable()) return false;
+    const peer = plugin_driver.tensorPeer(self) orelse return true;
+    return if (self.plugin.?.host_prefix) |h| h.folds and peer.workersFold() else false;
 }
 
 /// DeepSeek's own DSpark draft stages (V4 or V4.1) loaded on this model.
@@ -113,6 +121,9 @@ pub fn dsparkStages(self: *const Transformer) usize {
 }
 
 pub fn moduleStateSpecRollback(self: *const Transformer) bool {
+    // A pipeline worker never rewinds, and a tensor worker goes back only over the rows of a verify it ran
+    // (`TensorWorker.rewind`), never over QSA state.
+    if (servesWithWorker(self)) return false;
     if (servedCaps(self)) |c| if (c.spec_rollback) return true;
     // qwen4_exp: GDN per-position capture + PLE window/token capture +
     // positional QSA key histories (`ssmRollbackFromCapture`), so the MTP
@@ -179,7 +190,7 @@ test "ownsModuleDecodeState covers every module-owned arch" {
     try testing.expect(t.ownsModuleDecodeState());
 }
 
-test "moduleSpecWiring returns false for tensor plugin peer with verify_truncates" {
+test "moduleSpecWiring returns false for a tensor plugin peer whose workers drop rejected drafts" {
     const dist_mod = @import("cluster/distributed.zig");
     var t: Transformer = undefined;
     t.rht = null;
@@ -205,6 +216,9 @@ test "moduleSpecWiring returns false for tensor plugin peer with verify_truncate
     // Tensor peer with KV-cache rollback (`verify_truncates`, not `owns_decode_state`) engages sidecar spec wiring.
     try testing.expect(t.ownsModuleDecodeState());
     try testing.expect(!t.moduleSpecWiring());
+    binding.parsed.caps = .{ .tensor_follows_verify = true };
+    try testing.expect(!t.moduleSpecWiring());
+    binding.parsed.caps = .{ .verify_truncates = true };
 
     // Pipeline peer, non-truncating plugin, or module-state-owning plugin stays on moduleSpecWiring.
     peer.mode = .pipeline;
@@ -215,6 +229,30 @@ test "moduleSpecWiring returns false for tensor plugin peer with verify_truncate
     binding.parsed.caps.verify_truncates = true;
     binding.parsed.caps.owns_decode_state = true;
     try testing.expect(t.moduleSpecWiring());
+}
+
+test "moduleStateSpecRollback: a plugin that rewinds its own state does not rewind a worker's" {
+    const dist_mod = @import("cluster/distributed.zig");
+    var t: Transformer = undefined;
+    t.rht = null;
+    var table: abi.ModelTable = undefined;
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table, .parsed = .{} };
+    binding.parsed.caps.spec_rollback = true;
+    var dummy_model: u8 = 0;
+    var peer: dist_mod.Peer = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 2 },
+        .mode = .tensor,
+        .model = "/m/Toy",
+        .split = null,
+    };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &dummy_model, .dist_peer = null };
+    t.config = .{ .plugin = &binding };
+    t.plugin = &bound;
+    try testing.expect(t.moduleStateSpecRollback());
+    bound.dist_peer = &peer;
+    try testing.expect(!t.moduleStateSpecRollback());
+    peer.mode = .pipeline;
+    try testing.expect(!t.moduleStateSpecRollback());
 }
 
 test "every optional pointer on Transformer is declared module-owned, shared read-only or engine-owned" {

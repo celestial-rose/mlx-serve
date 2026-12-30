@@ -26,7 +26,8 @@ fn blockOut(comptime B: type, w: *const B.Weights, c: *Ctx, x: Array) !struct { 
 /// `spec`: `.embed`, `.norm`, `.mixer`, `.mlp`, `.seam`, `.head` (block types) and optionally `.hooks`, a type with
 /// any of `Extra` (weights the hooks read), `afterEmbed`, `perLayer`, `beforeHead`, each
 /// `fn (x: *const Extra, c: *Ctx, h: Array) !Array`. A `perLayer` hook rewrites the residual after the layer's last
-/// seam, so the seam then never carries the next layer's norm.
+/// seam, so the seam then never carries the next layer's norm. An optional `overlap(layer, c, h, normed)`
+/// returns the whole layer's `End` or null for the ordinary mixer and MLP.
 pub fn Decoder(comptime spec: anytype) type {
     const Embed = spec.embed;
     const Norm = spec.norm;
@@ -73,8 +74,14 @@ pub fn Decoder(comptime spec: anytype) type {
             var c = run.ctx(g, shared);
             var memo: block.Memo = .{ .g = g };
             c.memo = &memo;
-            var h = try run.input(g, try Embed.forward(&w.embed, &c, ids), ids);
-            if (@hasDecl(Hooks, "afterEmbed")) h = try Hooks.afterEmbed(&w.extra, &c, h);
+            // Rows handed in skip the embedding: a pipeline worker's span holds none.
+            var h = try run.input(g, if (run.embeds.ctx == null) try Embed.forward(&w.embed, &c, ids) else .{}, ids);
+            if (run.stage == .head) {
+                var final = try Norm.forward(&w.final_norm, &c, h);
+                if (@hasDecl(Hooks, "beforeHead")) final = try Hooks.beforeHead(&w.extra, &c, final);
+                return run.finish(g, &c, final, Head, &w.head);
+            }
+            if (@hasDecl(Hooks, "afterEmbed") and (run.stage == .whole or run.embeds.ctx == null)) h = try Hooks.afterEmbed(&w.extra, &c, h);
             var dt = mlx.DtypeTrace.begin("decoder", h, null);
 
             var carried: ?Array = null;
@@ -84,11 +91,15 @@ pub fn Decoder(comptime spec: anytype) type {
                 c.g = &lg;
                 c.layer = @intCast(i);
                 const normed = carried orelse try Norm.forward(&L.input_norm, &c, h);
-                const mixed = try blockOut(Mixer, &L.mixer, &c, normed);
-                const mid = try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
-                const m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
-                const next: ?*const Norm.Weights = if (per_layer) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
-                var end = try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
+                var end = layer: {
+                    if (@hasDecl(Hooks, "overlap")) if (try Hooks.overlap(L, &c, h, normed)) |e| break :layer e;
+                    const mixed = try blockOut(Mixer, &L.mixer, &c, normed);
+                    const mid = try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
+                    const m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
+                    // A span's last layer hands the residual on unnormed: the final norm is the head stage's.
+                    const next: ?*const Norm.Weights = if (per_layer) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else if (run.stage == .layers) null else &w.final_norm;
+                    break :layer try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
+                };
                 if (per_layer) end.h = try Hooks.perLayer(&w.extra, &c, end.h);
 
                 c.g = g;
@@ -103,6 +114,7 @@ pub fn Decoder(comptime spec: anytype) type {
             }
             dt.end(h);
             c.g = g;
+            if (run.stage == .layers) return .{ .hidden = h };
             var final = carried orelse try Norm.forward(&w.final_norm, &c, h);
             if (@hasDecl(Hooks, "beforeHead")) final = try Hooks.beforeHead(&w.extra, &c, final);
             return run.finish(g, &c, final, Head, &w.head);

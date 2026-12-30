@@ -63,15 +63,15 @@ fn bankFrom(g: *ops.Graph, f: fp4.Format, e: usize, n: usize, k: usize, ctx: any
     };
 }
 
-const RandCtx = struct { rng: std.Random, f: fp4.Format };
+const RandCtx = struct { rng: *std.Random.DefaultPrng, f: fp4.Format };
 fn randCode(c: RandCtx, _: usize, _: usize, _: usize) u8 {
-    return c.rng.int(u8) & 15;
+    return @truncate(c.rng.next() & 15);
 }
 fn randScale(c: RandCtx, _: usize, _: usize, _: usize) u8 {
-    return nearOneCode(c.rng, c.f);
+    return nearOneCode(c.rng.random(), c.f);
 }
 
-fn randBank(g: *ops.Graph, rng: std.Random, f: fp4.Format, e: usize, n: usize, k: usize) !Bank {
+fn randBank(g: *ops.Graph, rng: *std.Random.DefaultPrng, f: fp4.Format, e: usize, n: usize, k: usize) !Bank {
     return bankFrom(g, f, e, n, k, RandCtx{ .rng = rng, .f = f }, randCode, randScale);
 }
 
@@ -192,9 +192,9 @@ fn matrixCase(sh: Shape, v: Variant, seed: u64) !void {
     const TOPK: c_int = @intCast(sh.topk);
     const R: c_int = 4;
     const dt: mlx.mlx_dtype = .bfloat16;
-    const gate = try randBank(&g, rng, f, sh.e, sh.inter, sh.hidden);
-    const up = try randBank(&g, rng, f, sh.e, sh.inter, sh.hidden);
-    const down = try randBank(&g, rng, f, sh.e, sh.hidden, sh.inter);
+    const gate = try randBank(&g, &prng, f, sh.e, sh.inter, sh.hidden);
+    const up = try randBank(&g, &prng, f, sh.e, sh.inter, sh.hidden);
+    const down = try randBank(&g, &prng, f, sh.e, sh.hidden, sh.inter);
     const scales: gq.Scales = .{
         .gate = if (v.gscale) try g.adopt(try testRandUniformBf16(rng, &.{E}, 0.5, 2.0, s)) else null,
         .up = if (v.uscale) try g.adopt(try testRandUniformBf16(rng, &.{E}, 0.5, 2.0, s)) else null,
@@ -289,6 +289,7 @@ fn matrixCase(sh: Shape, v: Variant, seed: u64) !void {
 }
 
 test "gqmv fp4 matrix: every kernel x {NVFP4, NVFP4 scaled, clamped} equals MLX's composed ops bit for bit" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     for (shapes, 0..) |sh, si| for (variants, 0..) |v, vi| {
         try matrixCase(sh, v, 0x6F40 + si * 16 + vi);
@@ -415,6 +416,7 @@ fn edgeCase(f: fp4.Format) !void {
 }
 
 test "gqmv fp4 edges: every e4m3 code (subnormals, -0, NaN 0x7f / 0xff) reads as MLX reads it through every kernel" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     try edgeCase(.nvfp4);
 }
@@ -430,6 +432,7 @@ fn oneScale(_: AllCodes, _: usize, _: usize, _: usize) u8 {
 }
 
 test "gqmv fp4 edges: all 16 e2m1 codes, -0 kept, as MLX reads them" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var g = ops.Graph.init(testing.allocator, s);
@@ -445,6 +448,7 @@ test "gqmv fp4 edges: all 16 e2m1 codes, -0 kept, as MLX reads them" {
 }
 
 test "gqmv fp4: MXFP4 banks decline these kernels; NVFP4 serves" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var g = ops.Graph.init(testing.allocator, s);
@@ -456,7 +460,7 @@ test "gqmv fp4: MXFP4 banks decline these kernels; NVFP4 serves" {
     const mx: Qp = .{ .bits = 4, .group_size = 32, .mode = .mxfp4 };
     const nv: Qp = .{ .bits = 4, .group_size = 16, .mode = .nvfp4 };
     for ([_]fp4.Format{ .mxfp4, .nvfp4 }) |f| {
-        const b = try randBank(&g, rng, f, 8, 64, 256);
+        const b = try randBank(&g, &prng, f, 8, 64, 256);
         const x = try halvesX(&g, rng, &.{256}, .bfloat16, false);
         const inds = try u32s(&g, &.{ 1, 4 }, &.{2});
         const y = try gq.gatherQmv(s, x, b.w, b.sc, none, inds, 4, f.group(), f.mode(), false);
@@ -486,11 +490,21 @@ test "gqmv fp4: refusals are by shape and format" {
     defer g.deinit();
     var prng = std.Random.DefaultPrng.init(0x7EF);
     const rng = prng.random();
-    const b = try randBank(&g, rng, .nvfp4, 8, 64, 256);
+    const b = try randBank(&g, &prng, .nvfp4, 8, 64, 256);
     const x = try halvesX(&g, rng, &.{256}, .bfloat16, false);
     const inds = try u32s(&g, &.{ 1, 4 }, &.{2});
     const short = try g.adopt(try testRandUniformBf16(rng, &.{4}, 0.5, 2.0, s));
     const f32sc = try g.astype(try g.adopt(try testRandUniformBf16(rng, &.{8}, 0.5, 2.0, s)), .float32);
     try testing.expect((try gq.gatherQmvGateUpScaled(s, x, b.w, b.sc, none, b.w, b.sc, none, inds, 4, 16, .nvfp4, .{ .gate = short })) == null);
     try testing.expect((try gq.gatherQmvGateUpScaled(s, x, b.w, b.sc, none, b.w, b.sc, none, inds, 4, 16, .nvfp4, .{ .up = f32sc })) == null);
+}
+
+test "contract fast path keeps seeded fp4 draws and scale alignment" {
+    var p = std.Random.DefaultPrng.init(37);
+    var q = p;
+    const ctx = RandCtx{ .rng = &p, .f = .nvfp4 };
+    for (0..8) |_| {
+        for (0..64) |i| try testing.expectEqual(q.random().int(u8) & 15, randCode(ctx, 0, 0, i));
+        try testing.expectEqual(nearOneCode(q.random(), .nvfp4), randScale(ctx, 0, 0, 0));
+    }
 }

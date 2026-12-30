@@ -45,7 +45,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // invariant, so this only fires for drafter→next runtime-gate
     // fallbacks (and any future spec methods that share drafter's shape).
     if (!self.has_pending_logits and !self.has_pending_token and
-        self.step < self.max_tokens and self.logprobs_n == 0)
+        self.max_tokens -| self.step > 1 and self.logprobs_n == 0)
     {
         const tok_i32: i32 = @intCast(self.next_token_id);
         const tok_shape = [_]c_int{ 1, 1 };
@@ -59,7 +59,7 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     // This forces the GPU to compute the pending token as a dependency,
     // so when we eval it in Phase 2, it's already ready.
     // A penalty stays on the slow path: here the pending token is not in `generated_ids` yet.
-    if (self.has_pending_logits and self.logprobs_n == 0 and !self.sampling.penalized() and self.step + 1 < self.max_tokens) {
+    if (self.has_pending_logits and self.logprobs_n == 0 and !self.sampling.penalized() and self.max_tokens -| self.step > 1) {
         const step_logits = self.pending_logits;
         self.has_pending_logits = false;
 
@@ -140,6 +140,22 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
     try self.generated_ids.append(allocator, token);
     self.syncThinkingTemperatureCommitted();
 
+    // Budget's last token: skip the unused successor forward and logprobs pass; keep it out of commit keys.
+    if (self.step >= self.max_tokens) {
+        self.invalidateSerialClock();
+        if (self.has_pending_logits) {
+            _ = mlx.mlx_array_free(self.pending_logits);
+            self.pending_logits = .{};
+            self.has_pending_logits = false;
+        } else self.unforwarded_tail = 1;
+        if (self.logprobs_n > 0) {
+            if (self.last_logprob) |*lp| allocator.free(lp.top_logprobs);
+            self.last_logprob = self.pending_logprob;
+            self.pending_logprob = null;
+        }
+        return token;
+    }
+
     const step_logits = if (self.has_pending_logits) blk: {
         const logits = self.pending_logits;
         self.has_pending_logits = false;
@@ -163,40 +179,32 @@ pub fn next(self: *Generator, allocator: std.mem.Allocator) !?u32 {
         if (self.last_logprob) |*lp| allocator.free(lp.top_logprobs);
         self.last_logprob = self.pending_logprob;
         self.pending_logprob = result.logprob_result;
-        if (self.step < self.max_tokens) self.startAsyncForward(result.token_id);
+        self.startAsyncForward(result.token_id);
         return token;
     }
 
-    // Last token or pipeline bootstrap
+    // Pipeline bootstrap (`self.step < self.max_tokens` holds after the budget-end return above).
     const lazy_token = self.sampleLazy(step_logits);
     _ = mlx.mlx_array_free(step_logits);
 
-    if (self.step < self.max_tokens) {
-        const next_logits = lazyForward(self.xfm, &self.ctx, lazy_token) catch {
-            try mlx.check(mlx.mlx_array_eval(lazy_token));
-            var val: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&val, lazy_token));
-            _ = mlx.mlx_array_free(lazy_token);
-            self.next_token_id = @intCast(val);
-            return token;
-        };
-
-        const arr = [_]mlx.mlx_array{ lazy_token, next_logits };
-        const vec = mlx.mlx_vector_array_new_data(&arr, 2);
-        _ = mlx.mlx_async_eval(vec);
-        _ = mlx.mlx_vector_array_free(vec);
-
-        self.pending_token = lazy_token;
-        self.has_pending_token = true;
-        self.pending_logits = next_logits;
-        self.has_pending_logits = true;
-    } else {
+    const next_logits = lazyForward(self.xfm, &self.ctx, lazy_token) catch {
         try mlx.check(mlx.mlx_array_eval(lazy_token));
         var val: i32 = 0;
         try mlx.check(mlx.mlx_array_item_int32(&val, lazy_token));
         _ = mlx.mlx_array_free(lazy_token);
         self.next_token_id = @intCast(val);
-    }
+        return token;
+    };
+
+    const arr = [_]mlx.mlx_array{ lazy_token, next_logits };
+    const vec = mlx.mlx_vector_array_new_data(&arr, 2);
+    _ = mlx.mlx_async_eval(vec);
+    _ = mlx.mlx_vector_array_free(vec);
+
+    self.pending_token = lazy_token;
+    self.has_pending_token = true;
+    self.pending_logits = next_logits;
+    self.has_pending_logits = true;
 
     return token;
 }
@@ -462,6 +470,7 @@ pub fn nextConstrained(self: *Generator, allocator: std.mem.Allocator) !?u32 {
 }
 
 pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u32 {
+    if (self.unforwarded_tail != 0) try self.forwardOwed();
     if (!self.has_pending_logits) {
         self.done = true;
         return null;
@@ -482,21 +491,7 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
     }
     const s = self.xfm.s;
 
-    var allowed = (try token_mask.buildMask(constraint.grammar, constraint.token_bytes, constraint.mask_buf)).allowed;
-    // The tokenizer's EOS is not necessarily the model's only stop id.
-    if (constraint.grammar.isComplete()) {
-        for (self.eos_token_ids) |eos_id| {
-            if (eos_id < constraint.mask_buf.len and !constraint.mask_buf[eos_id]) {
-                constraint.mask_buf[eos_id] = true;
-                allowed += 1;
-            }
-        }
-    }
-    if (allowed == 0) {
-        log.warn("[grammar] no token satisfies the schema at this position — disabling further mask enforcement\n", .{});
-        constraint.grammar.dead = true;
-        @memset(constraint.mask_buf, true);
-    }
+    try self.constrainedMask(constraint);
 
     const step_logits = self.pending_logits;
     self.has_pending_logits = false;
@@ -529,48 +524,12 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
     var val: i32 = 0;
     try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
     const token: u32 = @intCast(val);
-    self.next_token_id = token;
 
-    // Stop on EOS — do not advance grammar or include in output. A
-    // dispatched forward on the stop token is dropped, as on the lazy path.
-    for (self.eos_token_ids) |eos_id| {
-        if (token == eos_id) {
-            if (next_logits) |nl| _ = mlx.mlx_array_free(nl);
-            self.done = true;
-            self.finish_reason = "stop";
-            return null;
-        }
+    // A stop drops the forward dispatched on it, as on the lazy path.
+    if (!try self.acceptConstrained(allocator, constraint, token)) {
+        if (next_logits) |nl| _ = mlx.mlx_array_free(nl);
+        return null;
     }
-    if (token == 0) {
-        self.consecutive_pad += 1;
-        if (self.consecutive_pad >= 3) {
-            if (next_logits) |nl| _ = mlx.mlx_array_free(nl);
-            self.done = true;
-            self.finish_reason = "stop";
-            return null;
-        }
-    } else {
-        self.consecutive_pad = 0;
-    }
-
-    // Advance the grammar by the sampled token's byte sequence. The mask
-    // guarantees every byte is accepted (or the token has no byte form, e.g. a
-    // special tag) — so a rejection here means a bug we want to surface.
-    if (token < constraint.token_bytes.bytes.len) {
-        if (constraint.token_bytes.bytes[token]) |bytes| {
-            for (bytes) |b| {
-                const ok = try constraint.grammar.acceptByte(b);
-                if (!ok) {
-                    log.warn("[grammar] sampled token {d} produced byte 0x{x} that was rejected — disabling further mask enforcement\n", .{ token, b });
-                    constraint.grammar.dead = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    self.advanceStep(1);
-    try self.generated_ids.append(allocator, token);
 
     if (next_logits) |nl| {
         self.pending_logits = nl;
@@ -589,11 +548,130 @@ pub fn nextConstrainedToken(self: *Generator, allocator: std.mem.Allocator) !?u3
         self.pending_logits = nl;
         self.has_pending_logits = true;
     } else {
+        self.unforwarded_tail = 1;
         self.done = true;
         self.finish_reason = "length";
     }
 
     return token;
+}
+
+/// The grammar's mask for the token at this position, into `constraint.mask_buf`. The model's stop ids join once the
+/// grammar is complete (the tokenizer's EOS is not necessarily the only one); a position no token satisfies drops the
+/// enforcement for the rest of the request.
+pub fn constrainedMask(self: *Generator, constraint: *Constraint) !void {
+    var allowed = (try token_mask.buildMask(constraint.grammar, constraint.token_bytes, constraint.mask_buf)).allowed;
+    if (constraint.grammar.isComplete()) {
+        for (self.eos_token_ids) |eos_id| {
+            if (eos_id < constraint.mask_buf.len and !constraint.mask_buf[eos_id]) {
+                constraint.mask_buf[eos_id] = true;
+                allowed += 1;
+            }
+        }
+    }
+    if (allowed == 0) {
+        log.warn("[grammar] no token satisfies the schema at this position — disabling further mask enforcement\n", .{});
+        constraint.grammar.dead = true;
+        @memset(constraint.mask_buf, true);
+    }
+}
+
+/// `token`, sampled under the grammar's mask, taken: false when it stops the request (a stop id, which neither
+/// advances the grammar nor joins the output, or a third pad in a row); else the grammar advances by its bytes and the
+/// token is emitted.
+pub fn acceptConstrained(self: *Generator, allocator: std.mem.Allocator, constraint: *Constraint, token: u32) !bool {
+    self.next_token_id = token;
+    for (self.eos_token_ids) |eos_id| {
+        if (token == eos_id) {
+            self.done = true;
+            self.finish_reason = "stop";
+            return false;
+        }
+    }
+    if (token == 0) {
+        self.consecutive_pad += 1;
+        if (self.consecutive_pad >= 3) {
+            self.done = true;
+            self.finish_reason = "stop";
+            return false;
+        }
+    } else {
+        self.consecutive_pad = 0;
+    }
+    // The mask guarantees every byte is accepted (or the token has no byte form, e.g. a special tag), so a rejection
+    // here is a bug we want to surface.
+    if (token < constraint.token_bytes.bytes.len) {
+        if (constraint.token_bytes.bytes[token]) |bytes| {
+            for (bytes) |b| {
+                const ok = try constraint.grammar.acceptByte(b);
+                if (!ok) {
+                    log.warn("[grammar] sampled token {d} produced byte 0x{x} that was rejected — disabling further mask enforcement\n", .{ token, b });
+                    constraint.grammar.dead = true;
+                    break;
+                }
+            }
+        }
+    }
+    self.advanceStep(1);
+    try self.generated_ids.append(allocator, token);
+    return true;
+}
+
+/// A batched tick's constrained row: its `logits` under the grammar's mask at this position (caller frees).
+pub fn constrainedRowLogits(self: *Generator, allocator: std.mem.Allocator, logits: mlx.mlx_array) !mlx.mlx_array {
+    const constraint = self.sampling.constraint.?;
+    try self.constrainedMask(constraint);
+    var masked = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(masked);
+    try applyGrammarMask(allocator, &masked, logits, constraint.mask_buf, self.xfm.s);
+    return masked;
+}
+
+/// A batched tick's constrained row takes the token it sampled and emits it at once, as the serial step does; the
+/// token's forward is the next tick's, or the serial step's (`forwardOwed`). Null: the request stopped.
+pub fn commitConstrainedRow(self: *Generator, allocator: std.mem.Allocator, token: u32) !?u32 {
+    if (!try self.acceptConstrained(allocator, self.sampling.constraint.?, token)) return null;
+    self.unforwarded_tail = 1;
+    if (self.step >= self.max_tokens) {
+        self.done = true;
+        self.finish_reason = "length";
+    }
+    return token;
+}
+
+/// A constrained slot joining a batched tick from the serial step: the token its pending logits hold is sampled under
+/// the mask and emitted now (null: it stopped), so the tick forwards it as the row's `next_token_id`.
+pub fn drainConstrainedForBatch(self: *Generator, allocator: std.mem.Allocator) !?u32 {
+    try self.xfm.flushDeferredPle(&self.ctx);
+    const step_logits = self.pending_logits;
+    self.has_pending_logits = false;
+    defer _ = mlx.mlx_array_free(step_logits);
+    if (self.step >= self.max_tokens or self.stall.expired(self.timer.read(), self.generated_ids.items.len, self.timeout_ns)) {
+        self.done = true;
+        self.finish_reason = "length";
+        return null;
+    }
+    const masked = try self.constrainedRowLogits(allocator, step_logits);
+    defer _ = mlx.mlx_array_free(masked);
+    const lazy = self.sampleLazy(masked);
+    defer _ = mlx.mlx_array_free(lazy);
+    try mlx.check(mlx.mlx_array_eval(lazy));
+    var val: i32 = 0;
+    try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
+    return self.commitConstrainedRow(allocator, @intCast(val));
+}
+
+/// A constrained slot back from a batched tick: the token it emitted there is forwarded now, seeding the logits the
+/// serial step samples from.
+pub fn forwardOwed(self: *Generator) !void {
+    if (self.done or self.step >= self.max_tokens) return;
+    const tok_i32: i32 = @intCast(self.next_token_id);
+    const tok_shape = [_]c_int{ 1, 1 };
+    const tok_input = mlx.mlx_array_new_data(&tok_i32, &tok_shape, 2, .int32);
+    defer _ = mlx.mlx_array_free(tok_input);
+    self.pending_logits = try self.xfm.forwardWith(&self.ctx, tok_input);
+    self.has_pending_logits = true;
+    self.unforwarded_tail = 0;
 }
 
 /// Check all stop conditions. Returns true if generation should stop.
@@ -710,12 +788,9 @@ pub fn lazyForward(xfm: *Transformer, ctx: *ForwardCtx, lazy_token: mlx.mlx_arra
     return logits;
 }
 
-test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending_logits is live" {
-    const testing = std.testing;
-    const plugin_cfg = @import("../plugin/config.zig");
-    const plugin_drv = @import("../plugin/driver.zig");
-    const plugin_abi = @import("../../../abi/plugin.zig");
-    const table: plugin_abi.ModelTable = .{
+/// A Generator over a model table with no entry points: a test that reaches any forward crashes.
+const FakeStep = struct {
+    const table: @import("../../../abi/plugin.zig").ModelTable = .{
         .name = .of("step_fake"),
         .claims = undefined,
         .parse = undefined,
@@ -727,40 +802,58 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
         .cache = undefined,
         .weights = undefined,
     };
-    var binding = plugin_cfg.Binding{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
-    var bound: plugin_drv.Bound = .{ .table = &table, .model = undefined, .dist_peer = null };
-    var xfm: Transformer = undefined;
-    inline for (@import("../dispatch.zig").module_owned_state_fields) |f| @field(xfm, f) = null;
-    xfm.ssm_entries = null;
-    xfm.moe_seq_offset = 0;
-    xfm.vision_embeddings = null;
-    xfm.plugin = &bound;
-    xfm.config = .{ .plugin = &binding };
-
     const eos = [_]u32{2};
-    var gen: Generator = undefined;
-    gen.penalty_counts = .{};
-    gen.xfm = &xfm;
-    gen.ctx = xfm.defaultCtx();
-    gen.done = false;
-    gen.sampling = .{};
-    gen.logprobs_n = 0;
+
+    binding: @import("../plugin/config.zig").Binding,
+    bound: @import("../plugin/driver.zig").Bound,
+    xfm: Transformer,
+    gen: Generator,
+
+    fn init(self: *FakeStep) void {
+        self.binding = .{ .table = &table, .parsed = .{} };
+        self.bound = .{ .table = &table, .model = undefined, .dist_peer = null };
+        self.xfm = undefined;
+        inline for (@import("../dispatch.zig").module_owned_state_fields) |f| @field(self.xfm, f) = null;
+        self.xfm.ssm_entries = null;
+        self.xfm.moe_seq_offset = 0;
+        self.xfm.vision_embeddings = null;
+        self.xfm.plugin = &self.bound;
+        self.xfm.config = .{ .plugin = &self.binding };
+
+        const gen = &self.gen;
+        gen.* = undefined;
+        gen.penalty_counts = .{};
+        gen.xfm = &self.xfm;
+        gen.ctx = self.xfm.defaultCtx();
+        gen.done = false;
+        gen.sampling = .{};
+        gen.logprobs_n = 0;
+        gen.timeout_ns = 0;
+        gen.stall = .{};
+        gen.timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        gen.generated_ids = .empty;
+        gen.eos_token_ids = &eos;
+        gen.consecutive_pad = 0;
+        gen.has_pending_token = false;
+        gen.forwarded_stop = .{ 0, 0 };
+        gen.forwarded_stop_len = 0;
+    }
+};
+
+test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending_logits is live" {
+    const testing = std.testing;
+    var fs: FakeStep = undefined;
+    fs.init();
+    fs.binding.parsed.caps.owns_decode_state = true;
+    const binding = &fs.binding;
+    const gen = &fs.gen;
     gen.step = 2;
-    gen.timeout_ns = 0;
-    gen.stall = .{};
-    gen.timer = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    gen.generated_ids = .empty;
-    gen.eos_token_ids = &eos;
-    gen.consecutive_pad = 0;
-    gen.has_pending_token = false;
-    gen.forwarded_stop = .{ 0, 0 };
-    gen.forwarded_stop_len = 0;
 
     // [stop] in Phase 2 with pending_logits live (pending token was forwarded, no lookahead): records 1 stop token.
     gen.max_tokens = 3;
     gen.next_token_id = 2;
     gen.has_pending_logits = true;
-    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(?u32, null), try next(gen, testing.allocator));
     try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
 
@@ -772,7 +865,7 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
     gen.has_pending_logits = false;
     gen.forwarded_stop = .{ 0, 0 };
     gen.forwarded_stop_len = 0;
-    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(?u32, null), try next(gen, testing.allocator));
     try testing.expectEqual(@as(u32, 0), gen.forwarded_stop_len);
 
     // [stop] on plain KV cache (not owns_decode_state, not in-place SSM): leaves forwarded_stop_len at 0.
@@ -784,7 +877,7 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
     gen.has_pending_logits = true;
     gen.forwarded_stop = .{ 0, 0 };
     gen.forwarded_stop_len = 0;
-    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(?u32, null), try next(gen, testing.allocator));
     try testing.expectEqual(@as(u32, 0), gen.forwarded_stop_len);
 
     // [stop] on in-place SSM (not owns_decode_state): records forwarded_stop_len=1.
@@ -798,7 +891,76 @@ test "Generator.next Phase 2 stop records forwarded_stop_len=1 only when pending
     gen.has_pending_logits = true;
     gen.forwarded_stop = .{ 0, 0 };
     gen.forwarded_stop_len = 0;
-    try testing.expectEqual(@as(?u32, null), try next(&gen, testing.allocator));
+    try testing.expectEqual(@as(?u32, null), try next(gen, testing.allocator));
     try testing.expectEqual(@as(u32, 1), gen.forwarded_stop_len);
     try testing.expectEqual(@as(u32, 2), gen.forwarded_stop[0]);
+}
+
+test "Generator.next: budget's last token skips forward, publishes logprobs, and tracks unforwarded_tail" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const TokenLogprob = @import("../../../sdk/request/logprob.zig").TokenLogprob;
+    var fs: FakeStep = undefined;
+    fs.init();
+    const gen = &fs.gen;
+    defer gen.generated_ids.deinit(a);
+
+    for ([_]u32{ 0, 2 }) |logprobs_n| {
+        gen.done = false;
+        gen.step = 0;
+        gen.max_tokens = 1;
+        gen.completion_tokens = 0;
+        gen.last_cache_clear_step = 0;
+        gen.next_token_id = 7;
+        gen.has_pending_logits = false;
+        gen.unforwarded_tail = 0;
+        gen.logprobs_n = logprobs_n;
+        gen.last_logprob = null;
+        gen.pending_logprob = null;
+        gen.mtp_serial_clock = gen.timer;
+        gen.mtp_serial_warm = 5;
+        gen.generated_ids.clearRetainingCapacity();
+        if (logprobs_n > 0) gen.pending_logprob = .{ .token_logprob = -0.25, .top_logprobs = try a.alloc(TokenLogprob, 1) };
+
+        try testing.expectEqual(@as(?u32, 7), try next(gen, a));
+        try testing.expectEqual(@as(u32, 1), gen.unforwarded_tail);
+        try testing.expect(gen.mtp_serial_clock == null);
+        try testing.expectEqual(@as(u32, 0), gen.mtp_serial_warm);
+        if (logprobs_n > 0) {
+            try testing.expectEqual(@as(f32, -0.25), gen.last_logprob.?.token_logprob);
+            try testing.expect(gen.pending_logprob == null);
+            a.free(gen.last_logprob.?.top_logprobs);
+        }
+        try testing.expectEqual(@as(?u32, null), try next(gen, a));
+        try testing.expectEqualStrings("length", gen.finish_reason);
+    }
+
+    // Already-forwarded last token (`has_pending_logits == true`, e.g. end of a multi-token pipeline):
+    // drop its unused logits without sampling a successor and keep unforwarded_tail=0.
+    for ([_]u32{ 0, 2 }) |logprobs_n| {
+        gen.done = false;
+        gen.step = 1;
+        gen.max_tokens = 2;
+        gen.completion_tokens = 1;
+        gen.last_cache_clear_step = 0;
+        gen.next_token_id = 9;
+        gen.pending_logits = mlx.mlx_array_new();
+        gen.has_pending_logits = true;
+        gen.unforwarded_tail = 0;
+        gen.logprobs_n = logprobs_n;
+        gen.last_logprob = null;
+        gen.pending_logprob = null;
+        gen.generated_ids.clearRetainingCapacity();
+        if (logprobs_n > 0) gen.pending_logprob = .{ .token_logprob = -0.5, .top_logprobs = try a.alloc(TokenLogprob, 1) };
+        try testing.expectEqual(@as(?u32, 9), try next(gen, a));
+        try testing.expect(!gen.has_pending_logits);
+        try testing.expectEqual(@as(u32, 0), gen.unforwarded_tail);
+        if (logprobs_n > 0) {
+            try testing.expectEqual(@as(f32, -0.5), gen.last_logprob.?.token_logprob);
+            try testing.expect(gen.pending_logprob == null);
+            a.free(gen.last_logprob.?.top_logprobs);
+        }
+        try testing.expectEqual(@as(?u32, null), try next(gen, a));
+        try testing.expectEqualStrings("length", gen.finish_reason);
+    }
 }

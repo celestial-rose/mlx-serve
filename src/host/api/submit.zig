@@ -24,7 +24,16 @@ const loopTrimmedIds = @import("../chat/tools/pipeline.zig").loopTrimmedIds;
 const slotFailure = @import("../http/errors.zig").slotFailure;
 const nonStreamFinishReason = @import("../chat/stops.zig").nonStreamFinishReason;
 const MropeData = @import("../media/encode.zig").MropeData;
+const StopWatch = @import("../chat/reasoning/request.zig").StopWatch;
 const SpeechRequest = @import("../../sdk/request/speech.zig").Request;
+
+/// Atomic reasoning replay decodes the emitted IDs itself.
+const Output = union(enum) { text, token_ids, partial_ids: *const std.atomic.Value(bool), speech: Speech };
+const Speech = struct {
+    request: SpeechRequest = .{},
+    /// Sends the samples out as they become final; the result still holds them all.
+    live: ?*@import("speech_stream.zig").Live = null,
+};
 
 /// Run a non-streaming generation through the scheduler. Returns the same
 /// shape as `generate.generate` so the calling handler's response builder
@@ -54,6 +63,7 @@ pub fn nonStreamingViaScheduler(
     timeout_ns: u64,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     cache_key: u64,
     mrope: MropeData,
     logprobs_n: u32,
@@ -62,44 +72,12 @@ pub fn nonStreamingViaScheduler(
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
     kv_quant_override: ?kv_quant.KVQuantConfig,
     kv_attn_explicit: ?bool,
-    /// A spoken reply (the model's `SpeechFacts`); its samples and codes come back in the result.
-    speech: ?SpeechRequest,
+    output: Output,
+    /// Ends the generation at the stop string the caller will cut the reply at.
+    stops: ?*StopWatch,
     /// When non-null, the peer socket is probed on idle wakeups during the
     /// wait — a vanished client cancels the slot (aborting its prefill)
     /// instead of grinding out a ghost generation nobody will read.
-    conn: ?*Conn,
-) !request_mod.GenerationResult {
-    return nonStreamingViaSchedulerWithEngineMedia(allocator, sch, lm, tok, prompt_ids, full_prompt, max_tokens, sampling, eos_token_ids, cached_tokens, has_tools, enable_thinking, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, timeout_ns, vision_embeddings, media, &.{}, cache_key, mrope, logprobs_n, prompt_logprobs, kv_quant_override, kv_attn_explicit, speech, conn);
-}
-
-pub fn nonStreamingViaSchedulerWithEngineMedia(
-    allocator: std.mem.Allocator,
-    sch: *Scheduler,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    full_prompt: []const u32,
-    max_tokens: u32,
-    sampling: request_mod.SamplingParams,
-    eos_token_ids: []const u32,
-    cached_tokens: u32,
-    has_tools: bool,
-    enable_thinking: bool,
-    enable_pld: bool,
-    enable_drafter: bool,
-    enable_mtp: bool,
-    allow_batch_mtp: bool,
-    timeout_ns: u64,
-    vision_embeddings: ?mlx.mlx_array,
-    media: []const MediaSpan,
-    engine_media: []const abi.Media,
-    cache_key: u64,
-    mrope: MropeData,
-    logprobs_n: u32,
-    prompt_logprobs: bool,
-    kv_quant_override: ?kv_quant.KVQuantConfig,
-    kv_attn_explicit: ?bool,
-    speech: ?SpeechRequest,
     conn: ?*Conn,
 ) !request_mod.GenerationResult {
     const kv_attn = resolveKvAttnFlags(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override);
@@ -132,18 +110,20 @@ pub fn nonStreamingViaSchedulerWithEngineMedia(
         .media = media,
         .engine_media = engine_media,
         .cache_key = cache_key,
+        .cache_group = if (conn) |c| c.cache_group else 0,
         .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
         .client = if (conn) |c| c.client else .other,
         .priority = if (conn) |c| c.priority else false,
         .ablation = if (conn) |c| c.ablation else null,
         .adapter_id = if (conn) |c| c.adapter_id else 0,
+        .glp = if (conn) |c| c.glp else false,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
         .logprobs_n = logprobs_n,
         .prompt_logprobs = prompt_logprobs,
         .kv_quant_config = kv_quant_override,
-        .speech = speech,
+        .speech = if (output == .speech) output.speech.request else null,
     });
     defer running.done();
     const slot = running.stream;
@@ -152,8 +132,16 @@ pub fn nonStreamingViaSchedulerWithEngineMedia(
     defer output_ids.deinit(allocator);
 
     var client_gone = false;
+    var stopped = false;
+    // A committed utterance replaces its interim caption. While waiting
+    // for the first token, check once per 20 ms microphone frame.
+    const wait_ms: i64 = if (output == .partial_ids) 20 else Conn.STREAM_KEEPALIVE_MS;
     wait: while (true) {
-        const nr = slot.waitNextTimeout(Conn.STREAM_KEEPALIVE_MS) orelse {
+        if (output == .partial_ids and output.partial_ids.load(.acquire)) {
+            slot.cancel();
+            return error.Superseded;
+        }
+        const nr = slot.waitNextTimeout(wait_ms) orelse {
             // Idle (long prefill). If the client is gone, cancel and serve
             // whatever accumulated — the response write will fail upstream,
             // which is fine; the win is freeing the GPU.
@@ -167,8 +155,20 @@ pub fn nonStreamingViaSchedulerWithEngineMedia(
             }
             continue :wait;
         };
+        if (output == .speech) if (output.speech.live) |live| live.send(allocator, slot) catch {
+            slot.cancel();
+            client_gone = true;
+            break :wait;
+        };
         switch (nr) {
-            .token => |t| try output_ids.append(allocator, t),
+            .token => |t| {
+                try output_ids.append(allocator, t);
+                if (stops) |watch| if (try watch.push(allocator, lm, tok, t)) {
+                    mlx_engine.api().cancel_at_stop(running.slot);
+                    stopped = true;
+                    break :wait;
+                };
+            },
             .done => break :wait,
             .err => return slotFailure(slot),
         }
@@ -180,6 +180,12 @@ pub fn nonStreamingViaSchedulerWithEngineMedia(
                 break :wait;
             }
         }
+    }
+
+    // Until its `finished` the engine still writes the slot's timings and logprobs.
+    if (stopped) {
+        while (!slot.awaitFinished(Conn.STREAM_KEEPALIVE_MS)) {}
+        while (slot.logprobs_buf.items.len > output_ids.items.len) slot.allocator.free(slot.logprobs_buf.pop().?.top_logprobs);
     }
 
     // The scheduler measures prefill_ns / decode_ns per-slot directly. Pull
@@ -196,13 +202,20 @@ pub fn nonStreamingViaSchedulerWithEngineMedia(
     // Only reachable non-streaming: a delta cannot be retracted, so a
     // streaming client has already received the tail.
     const emit_ids = loopTrimmedIds(output_ids.items, slot.loop_trim_start);
+    const emitted_tokens = emit_ids.len;
     // A spoken reply's text is its transcript: the frame slots and the mode markers are not text.
     var spoken: std.ArrayList(u32) = .empty;
     defer spoken.deinit(allocator);
-    if (speech != null) if (lm.config.?.speech()) |f| for (emit_ids) |t| {
+    if (output == .speech) if (lm.config.?.speech()) |f| for (emit_ids) |t| {
         if (t != f.frame_token and t != f.audio_start and t != f.mixed_start and t != f.text_end) try spoken.append(allocator, t);
     };
-    const text = try decodeTokens(allocator, lm, tok, if (speech != null) spoken.items else emit_ids, strip_leading);
+    const text: []u8 = switch (output) {
+        .token_ids, .partial_ids => &[_]u8{},
+        .speech => try decodeTokens(allocator, lm, tok, spoken.items, strip_leading),
+        .text => try decodeTokens(allocator, lm, tok, emit_ids, strip_leading),
+    };
+    // Tokens decoded between the stop and the cancel are not the reply's.
+    const completion_tokens: u32 = if (stopped) @intCast(output_ids.items.len) else slot.completion_tokens;
     const token_ids = try output_ids.toOwnedSlice(allocator);
 
     // Convert the generator's (token index, byte offset) payload boundary
@@ -212,8 +225,8 @@ pub fn nonStreamingViaSchedulerWithEngineMedia(
     if (slot.constraintPayloadStart()) |ps| {
         var pb: ?usize = ps.byte_offset;
         if (ps.token_index > 0) {
-            if (ps.token_index <= emit_ids.len) {
-                const prefix = decodeTokens(allocator, lm, tok, emit_ids[0..ps.token_index], strip_leading) catch null;
+            if (ps.token_index <= emitted_tokens) {
+                const prefix = decodeTokens(allocator, lm, tok, token_ids[0..ps.token_index], strip_leading) catch null;
                 if (prefix) |p| {
                     pb = p.len + ps.byte_offset;
                     allocator.free(p);
@@ -247,9 +260,10 @@ pub fn nonStreamingViaSchedulerWithEngineMedia(
         .audio_codes = audio_codes,
         .sample_rate = slot.sample_rate,
         .token_ids = token_ids,
+        .emitted_tokens = emitted_tokens,
         .prompt_tokens = slot.prompt_tokens,
-        .completion_tokens = slot.completion_tokens,
-        .finish_reason = nonStreamFinishReason(client_gone, slot.finish_reason),
+        .completion_tokens = completion_tokens,
+        .finish_reason = if (stopped) "stop" else nonStreamFinishReason(client_gone, slot.finish_reason),
         .prefill_tps = prefill_tps,
         .decode_tps = decode_tps,
         .prefill_ns = slot.prefill_ns,

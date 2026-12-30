@@ -2,10 +2,33 @@
 
 const prefillHeadDimFused = @import("../blocks/attention/attn256.zig").prefillHeadDimFused;
 const PREFILL_DQ_GEMM_MIN_M = @import("../blocks/linear/prefill_dq_gemm.zig").PREFILL_DQ_GEMM_MIN_M;
+const kv_quant = @import("../blocks/attention/kv_quant.zig");
 
+/// Per-token KV bytes at `kv_bits`: 16+ = dense BF16, 9 = `sym_i8` gs=16 (`9/16` of dense),
+/// 4/8 = affine gs=64 (`(2*bits + 1)/32` of dense).
 pub fn kvBytesPerTokenAtBits(dense: u64, kv_bits: u64) u64 {
     if (kv_bits >= 16) return dense;
+    if (kv_bits == 9) return dense * 9 / 16;
     return dense * (2 * kv_bits + 1) / 32;
+}
+
+/// Exact per-token KV bytes for a `KVQuantConfig`: dense (`1`), affine (`(2*bits + 1)/32`),
+/// or `sym_i8` (`(gs + 2)/(2*gs)` = `9/16` at gs=16).
+pub fn kvBytesPerTokenForConfig(dense: u64, cfg: kv_quant.KVQuantConfig) u64 {
+    return switch (cfg.scheme) {
+        .off => dense,
+        .affine => dense * (2 * @as(u64, cfg.bits) + 1) / 32,
+        .sym_i8 => dense * (@as(u64, cfg.group_size) + 2) / (2 * @as(u64, cfg.group_size)),
+    };
+}
+
+/// Effective per-element bit width for `kvBytesPerTokenAtBits`: 16 dense, 4/8 affine, 9 for `sym_i8` (gs=16).
+pub fn billedKvBits(cfg: kv_quant.KVQuantConfig) u64 {
+    return switch (cfg.scheme) {
+        .off => 16,
+        .affine => cfg.bits,
+        .sym_i8 => 9,
+    };
 }
 
 /// The chunk-independent floor every prefill pays: MLX runtime scratch, the
@@ -41,15 +64,21 @@ pub const PrefillRequestTerms = struct {
     mtp_head_kv_bytes: u64 = 0,
     /// Forward width from which the dequant+GEMM route fires (`prefillDqGemmMinRows`).
     dq_min_rows: u64 = PREFILL_DQ_GEMM_MIN_M,
+    /// Actual forward rows remaining to process (<= seq). Null defaults to `seq` (cold prefill).
+    /// After a warm prefix restore only the unmatched suffix enters the trunk forward, so
+    /// activation envelopes, score sheets and dequant-weight thresholds scale with this width
+    /// while KV, dequantized history and attention keys stay on full `seq`.
+    fwd_rows: ?u64 = null,
 };
 
+/// Forward rows remaining after a warm restore (floored at 1 for the final-token forward).
+pub fn warmForwardRows(seq: u64, matched: u64) u64 {
+    return @max(seq -| matched, 1);
+}
+
 pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) u64 {
-    // A forward is never wider than the prompt: a prompt shorter than the
-    // chunk runs ONE seq-wide forward, so the per-chunk transient envelope
-    // scales with min(chunk, seq) — billing the raw chunk cap rejected a
-    // 31-token prompt for "needing" 6.2 GB on a memory-squeezed hy_v3 host
-    // No-op for prompts >= one chunk.
-    const fwd: u64 = @min(chunk, @max(seq, 1));
+    // Transient envelopes scale with the forwarded width min(chunk, fwd_rows), never wider than the unmatched tail.
+    const fwd: u64 = @min(chunk, @max(req.fwd_rows orelse seq, 1));
     const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);
     const scores: u64 = if (!prefillHeadDimFused(@intCast(score_hdim))) heads * fwd * @min(attn_keys, seq) * 2 else 0;
     const dequant: u64 = if (kv_bits < 16) (if (req.dequant_width_per_token) |width| seq * width else 2 * seq * kv_heads * hdim * 2) else 0;

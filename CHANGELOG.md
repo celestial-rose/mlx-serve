@@ -1,14 +1,140 @@
 # Changelog
 
-## v26.12.4 — Qwen4 long-context fix
+## v27.1.1 — Splash, voices and a safer server
 
-**Fixes Qwen4 answers going wrong in long agent sessions.** In v26.12.3, when a request reused a cached prompt prefix and then added more than about 32,000 new tokens (a coding agent reading many files, for example), Qwen4's prefill on NAX Macs (M5 family) read the wrong cached values. Answers could then hallucinate, including made-up tool calls. Prompts that share a cached prefix now take the two-segment attention path that reads both parts correctly (#1752). Prefill of such turns is slower than in v26.12.3, but it is correct.
+### Highlights
 
-If you run Qwen4 with long contexts on v26.12.3, update.
+- **Splash, a second engine for Apple Silicon.** On M3 and later with macOS 26.4+, Qwen4-35B, Qwen3.8-27B, Qwen3.6-35B, Qwen3.5-122B and Muse-Glimmer 1.5 run on Splash when their DFlash2 draft is on disk. Qwen4-35B on an M5 Ultra read a 17,000-token prompt about **1.5x faster** and counted out numbers about **1.6x faster** than on MLX; ordinary prose gains far less. Without the draft, on a Mac with the memory for it (64 GB for the recommended Qwen4-35B), the app offers to download it, showing its license, and the server logs the `mlx-serve pull` command and stays on MLX.
+- **Meta's own INT4 Muse Glimmer.** `meta-models/Muse-Glimmer-1.5-30B-INT4` now loads on both the MLX and Splash engines, and the app recommends it for 36 GB and 48 GB Macs.
+- **New speech.** Phonon and Supertonic 3 voices, a live microphone conversation API, live face, head and body motion from speech, and system-wide dictation in the app. Phonon speaks on the CPU, so 12 listeners cost a running chat about 3% of its speed instead of 14%.
+- **Photo to 3D in seconds** with FLiTo Gaussian splats (research and non-commercial use only).
+- **Share one prompt cache between machines** through Valkey or Redis (trusted networks only), size it per model while the server runs, and partition it with `X-Cache-Group`.
+- **Faster everyday work.** Long chats start their next turn sooner, edits that repeat a file draft faster (Qwen3.6-27B with MTP on an M5 Ultra: 28% more tokens per second over five file edits), and Muse-Glimmer 1.5 writes code about 4x faster with its DFlash2 assistant.
+- **More room on big and multiple Macs.** NemoChonk Flash frees 31 GiB when it needs the space, takes images and drafts across machines, and Nemotron Labs Dory 2.0 4B is new.
+
+### Fixes
+
+- **Security:** other websites can no longer use your server, saved provider keys cannot be spent from the network, and unattended agent runs stay inside their working folder. On Linux the server no longer looks for libraries in the folder you start it from.
+- **Qwen4 packs converted with mlx-vlm** that leave the n-gram table unquantized (BF16) now load instead of failing with `EmbeddedPleMissing`.
+- **Tool calls** are more reliable: no stalls or cut-offs on replies that merely mention a tool, arguments containing `<parameter=` arrive whole, a required call (`tool_choice`) to NemoChonk or Mistral no longer arrives with empty arguments, and Qwen3.5+ and Qwen4 on MLX call only the tools you declared.
+- **Requests sent together** no longer fail or break each other's replies.
+- **Memory:** large GGUF files count against the limit, idle models and old cached prompts make room first, and oversized pictures, video and audio are refused by name.
+- **Sushi and engine plugins** count against `--max-resident-mem` too: loading one unloads idle models first instead of running out of GPU memory.
+- **The app** keeps your prompt after a quit or crash, uses far less memory with a long media-filled history, and Stop now stops the running command.
+- **Chat model pickers no longer offer Qwen3-Embedding** and other MLX embedding packs, whether or not the server is running; they stay in My Models (#983).
+- **The app** counts tokens while a model thinks, and voice mode, the Models list and long replies hold up the window less.
+- **Plugins** built for an earlier release are offered a rebuild after the update instead of showing a loader error.
+- **Downloads** no longer leave corrupt or half-installed models, and cancelling one keeps the models you already had.
+- **NVIDIA and Linux:** faster music generation (lossy MXFP8 by default on RTX 50 cards; `--no-w8a8` turns it off), no VRAM lost to a host-RAM reserve, compiled kernels survive a reboot, and long prompts no longer fail with `--kv-quant 4` or `8`.
+- **Homebrew:** STQ packs find their engine instead of failing to load.
+- **Every model Sushi supports now runs on it without an update here**: the server asks the bundled Sushi engine which packs it serves instead of keeping its own list, which adds Mistral 5 (NemoChonk) STQ packs. Packs MLX already serves stay on MLX.
+- **New recommended models for every Mac**, the same list on the welcome screen, the first-run card and the Recommended tab: Qwen4 (Sushi) from 24 GB, Mistral 5 Nano from 36 GB and DeepSeek-V4.1-Flash on 256 and 512 GB. A model that does not fit your Mac is no longer suggested first.
+- **Sushi packs** now download with their optional looped-reasoning adapter.
+- **A rescan removes inactive, auto-discovered models whose folders are gone** from `/v1/models`, so clients stop offering them without a server restart.
+- **A warm-up that a busy server cut short runs again at the next load**, instead of never.
+- **A streamed chat or `/v1/messages` reply logs how long it took**: its `<- N+M tokens streamed (Nms)` line carries the time, as a streamed `/v1/completions` reply's already did.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| The server from another device or a container | It now answers this Mac only. Set Settings → Server → Host to `0.0.0.0` (`--host 0.0.0.0`). |
+| A web app from another origin | List it in Settings → “Allowed web origins” (`--allow-origins`): `app://…` for desktop apps, `null` for `file://` pages. Pages served from `localhost` need nothing. |
+| The console or API in a browser under a domain name (Tailscale `*.ts.net`, your own DNS) | List that origin there too. IP addresses, `localhost` and `.local` or `.lan` names need nothing. |
+| A reverse proxy on the same machine | Its clients no longer count as this Mac: with an API key set, they now need it. |
+| A supported model with a DFlash2 draft | On M3+ with macOS 26.4+ it runs on Splash, which refuses JSON mode and JSON schemas, forced tool choice, log probabilities, video input and embeddings. Pick `MLX (GPU)` in the model’s settings, or start with `--no-splash`. |
+| LAN sharing with a key | Update every Mac together. |
+| Hy4-Flash STQ packs | They no longer load. |
+| `--prefix-cache-mem`, `--prefix-cache-disk`, `--max-resident-mem` | A number with no unit now means GB. |
+| The SSD prompt cache | At load, older prompts of other models beyond the disk limit are removed. |
+| Qwen3-TTS speech | Text over 4,096 characters is now refused; send it in parts. |
+| `--lora` or `--glp` with a GGUF model | Refused instead of silently ignored. |
+| Apple Intelligence chat or Quick Create | Both are removed. |
+
+### Thank you
+
+@altoption, @beamivalice, @bitworks-io, @cango91, @CerebralCoding, @chrisunderscorek, @chrisvil, @d-b, @ddalcu, @dellathefella, @deZeus89, @dmumber, @elkaix, @etal37, @Fe2-O3, @joshuaswarren, @jsirish, @nicosuave, @nikolai-vysotskyi, @Rhystic1, @STRML, @Teejer, @thoro, @trbutler, @trigger2k20 and @zjinh.
 
 ---
 
-## v26.12.3 — One Mac, 64 chats
+## v26.12.6 — NemoChonk, lighter and faster
+
+> **v26.12.6 updates v26.12.5 for NemoChonk.** NemoChonk Nano now reads long prompts and large pictures without running out of memory, and answers many chats at once about five times faster. Everything else is v26.12.5, below.
+
+![MLX-Serve v26.12.5 — NemoChonk](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
+
+**564 tokens per second across 24 simultaneous NemoChonk Nano chats**, up from **104** in v26.12.5, on one M5 Ultra with 256 GB of memory.
+
+### Highlights
+
+- **Serve many NemoChonk chats at once.** Chats running at the same time now share expert and output-head reads and draft their MTP tokens together. Each chat keeps its own history and rolls back its own rejected drafts. At 24 chats, total output went from **104 to 564 tokens per second**. One chat on its own went from about **121 to 128**.
+- **Read long prompts faster.** On the same Mac, NemoChonk Nano read a 30,000-token prompt at **3,930 tokens per second**, up from **2,760**.
+- **Faster MXFP4 experts on M5 Macs.** NemoChonk’s experts use a dedicated Metal MXFP4 path on NAX-capable Macs, and MTP drafts are shortlisted with a 2-bit head before the model’s own head scores the top 32.
+
+### Fixes
+
+- **NemoChonk no longer runs out of memory on its first long prompt.** Each prompt chunk used to keep every layer’s temporary arrays alive, so a 4,096-token chunk could need about 50 GB on top of the weights. The request failed with `Insufficient Memory` and every request after it failed too (#1863). A 30,000-token prompt now peaks at about **70 GB** instead of about **130 GB**.
+- **One large picture no longer needs 150 GB.** A 1540 × 1540 image went from a **147.7 GB** peak to **67.4 GB**, and the request from **3.32 s** to **2.03 s**.
+- **NVIDIA:** fixed an occasional CUDA error 700 in quantized matrix multiplies with a short inner dimension, seen on GB10 when prefilling MTP proof packs.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| MTP with a 2-bit draft shortlist | Drafts now use the shortlist on dense BF16 output heads too. A shortlist miss can lower draft acceptance. Every token is still checked against the model’s own head. |
+
+### Thank you
+
+**Thank you to @d-b, @ddalcu, @ivanfioravanti and @thoro** for the fixes in this release, and to @luijoc for spotting the large-image memory peak.
+
+---
+
+## v26.12.5 — Meet NemoChonk
+
+![MLX-Serve v26.12.5 — NemoChonk, DeepSeek-V4.1 expert streaming from SSD, GLP steering and Thunderbolt](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
+
+**Mistral 5 Nano has 95 billion parameters and uses about 7 billion for each token.** Find NemoChonk Nano in **Recommended → Largest models**. Mistral’s original download weighs in at **63 GB** and fits on a Mac with **96 GB** of memory.
+
+Already have **NemoChonk Nano or Flash**? Open Mistral’s original files or an MLX conversion. Both models can call tools and reason through a problem, and the vision versions can answer questions about pictures.
+
+### Highlights
+
+- **Run DeepSeek-V4.1 even when the whole model won’t fit in RAM.** Turn on `stream_experts` to keep the original MXFP4 experts on your SSD and load just the ones needed for each token.
+- **Steer one chat at a time.** Choose a [GLP control vector](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) in Model Settings or load it with `--glp`. Your client will see two names for the same model. Pick `<model>+glp` to apply the vector or the plain name to leave steering off. Works with Qwen4, Qwen3.8-Flash-Next and DeepSeek-V4.1.
+- **Put both Macs to work over Thunderbolt.** Two Macs now split the work inside each Qwen4 expert and run both halves in parallel. Even when the 4-bit MiniMax-H3 FL2VA video model can’t stay loaded between jobs, two 36 GB Macs can share each video generation step.
+- **Get memory back when your agent goes idle.** In our test, a 4 GB Agent Sandbox went from **4,152 MB to 710 MB** on the Mac. The sidebar now shows how much memory the VM is using and lets you stop or start it.
+- **Embed more text on NVIDIA Blackwell.** On an RTX 5060 Ti, EmbeddingGemma 2 processed 64 texts of 243 tokens each at **71,000 tokens per second**, up from **63,000**, with identical vectors.
+- **Load plugins on Linux.** You can now build the plugin kit on Linux and enable trusted `.so` plugins. Linux lists the signer as `unknown` and won’t show a quarantine prompt.
+
+### Fixes
+
+- **DeepSeek-V4.1** no longer occasionally returns a start token instead of an answer when reusing a saved prompt.
+- **Qwen4-35B-A3B's Unsloth Q8_K_XL GGUF loads.** It opens on the MLX engine with `--mlx-gguf` even though its attention is stored in BF16, and the built-in llama.cpp (now b13435) reads its `qwen4` tokenizer.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| Thunderbolt clusters | Update all Macs together. Pairing removes the selected ports from Thunderbolt Bridge and doesn’t add them back automatically. |
+| GB10 or RTX 5060 Ti | EmbeddingGemma 2’s first load takes about 3.9 seconds instead of 0.8 while it compiles kernels. Restarts use the disk cache. Faster BF16 mixture-of-experts prompt processing can change generated text. |
+| `/v1/completions` | In `top_logprobs`, fragments of a character now appear as `bytes:\xNN` so clients keep every alternative for text such as Hindi, Korean and emoji. |
+| GGUF files | The loader now rejects corrupt files whose tensor sizes overflow. |
+
+### Thank you
+
+**Thank you to the 17 [contributors](https://github.com/ddalcu/mlx-serve/graphs/contributors) whose pull requests went into this release.** You brought NemoChonk to MLX-Serve, made large models fit on smaller Macs and sped up inference on NVIDIA cards.
+
+@alber70g, @AsyncAlchemist, @chrisvil, @davidtai, @ddalcu, @dmumber, @elkaix, @ivanfioravanti, @janag0uda, @joshuaswarren, @jsirish, @msuiche, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
+
+Thank you to everyone who reported bugs, shared model files, reviewed changes and tested fixes on your own machines.
+
+---
+
+## v26.12.4 — One Mac, 64 chats (hotfix)
+
+> **v26.12.4 is a hotfix for v26.12.3.** It fixes Qwen4 reading the wrong KV cache values on long prompts that reuse a cached prefix (more than about 32,000 new tokens on an M5-family Mac, such as a coding agent reading many files), which made answers and tool calls hallucinate (#1752). Everything else is v26.12.3, below.
+
+![MLX-Serve v26.12.3](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.3/banner.png)
 
 **2,371 tokens per second at peak across 64 simultaneous chats.** We asked all 64 chats to “Build a simple website.” Running entirely on one M5 Ultra with 256 GB of memory, Qwen4-35B-A3B oQ4e hit that peak over two seconds and generated **120,928 tokens in the first minute**, averaging **2,015 tokens per second**.
 
@@ -36,6 +162,49 @@ In a separate coding test, we gave both versions the same short prompt. Across 6
 ### Thank you
 
 **Thank you to every [contributor](https://github.com/ddalcu/mlx-serve/graphs/contributors).** More than 150 commits went into this release. Thank you for the code, translations, reviews, bug reports and hours spent testing on your own machines.
+
+@abm9111, @alexborhani, @bberenberg, @beamivalice, @brandondyal, @CerebralCoding, @chrisvil, @cowboycoderhq, @daniel-bale, @davidtai, @ddalcu, @h9q2cyxvgm-ui, @huzi96, @jasontitus, @joshuaswarren, @jsirish, @lborloz, @Rhystic1, @sinanbinay, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
+
+**A huge thank you to our Ko-fi donors** — jacklty, Ashley Hart, `@earwaen`, Paul, Hermit, JP, ifioravanti, Kev, kcwolfy, JM, Ayhan Cicek, R0xr1te, Hatsuri Shinonome, pp, fc, Ethpunker, Adam, Dejan, Alin, `@xm4st3r_`, BEAMSTERS, Mike, and everyone who gave anonymously. You’re helping us test MLX-Serve on the machines people actually use.
+
+**[Donate on Ko-fi](https://ko-fi.com/ddalcu)** to help us buy more Macs, test community pull requests on different chips and catch regressions before we ship.
+
+---
+
+## v26.12.3 — One Mac, 64 chats
+
+**2,371 tokens per second at peak across 64 simultaneous chats.** We asked all 64 chats to “Build a simple website.” Running entirely on one M5 Ultra with 256 GB of memory, Qwen4-35B-A3B oQ4e hit that peak over two seconds and generated **120,928 tokens in the first minute**, averaging **2,015 tokens per second**.
+
+In a separate coding test, we gave both versions the same short prompt. Across 64 chats, **oQ4e reached 1,858 tokens per second** and **8-bit reached 1,534**. With just one chat, oQ4e went from **240 to 258 tokens per second** in our side-by-side coding benchmark against v26.12.2.
+
+### Highlights
+
+- **One chat. Up to 578 tokens a second.** In llmprobe’s single-user test on the same Mac, Qwen4 oQ4e hit **578.2 tokens per second** repeating a supplied passage and **222.9** writing original prose. In a separate coding test, the 8-bit model reached **276** on automatic settings.
+- **Qwen4 read an 8,166-token prompt in just over half a second.** The 8-bit model reached **14,734 input tokens per second** on the M5 Ultra with **INT8 + Experts** in Model Settings. This optional mode uses about 31 GiB of extra memory and can change answers. Exact stays the default.
+- **Keep more conversations ready.** You can now set up to 64 simultaneous requests and save up to 64 chat prefixes for faster follow-ups. Gemma 4 models with experts can generate multiple replies in parallel. On Macs with enough memory, Qwen3.8-Flash-Next also wrote replies 9–10% faster in our tests with 50,000 tokens of chat history.
+- **Turn a few lines of lyrics into a full song.** ACE-Music-V1-Flash can sing or play up to 10 minutes of stereo music. Pick the tempo and key yourself or let the Music pane take it from there.
+- **Watch your image take shape.** Turn on live previews with supported image models, try Krea 2 Raw, or use LoKr styles with FLUX.2 and Krea 2. If an image or video won’t start for lack of memory, the app can unload idle models and try again.
+- **Ask 16 questions in one go.** LiquidAI’s d1-2B and d1-Omni-2B can choose between options, estimate numbers and tell you how confident they are. d1-2B can answer questions about pictures, too.
+- **Free up memory between tasks.** Pause an agent session to stop its virtual machine and resume it when you’re ready. You can also enable automatic restarts after a crash in Settings → Server and opt into beta releases in Settings → Updates.
+
+### New options and upgrade notes
+
+| If you use | What’s changed |
+|---|---|
+| OpenCode | Launch version 2 or newer with `opencode`. We’ve retired the separate `opencode2` launcher, the monitor plugin and support for 1.x. |
+| Qwen4 or Qwen3.8 Flash-Next | Leave **N-gram table (PLE)** on **Auto** to let the server choose based on available memory. Qwen4 can now use compatible DFlash2 drafts. For our Flash-Next packs, use the built-in MTP. Manually attaching `incoai/Qwen3.8-Flash-Next-DFlash2` prevents them from loading. |
+| DeepSeek or GGUF files | DeepSeek-V4-Flash and V4.1 still run on native MLX. GGUF files use llama.cpp by default. Try `--mlx-gguf` if a Qwen4 GGUF fails to load. Remove `--engine ds4`, `--ssd-streaming` and `--no-ds4-mtp` from older launch commands. |
+| Older models | We’ve retired native support for Hunyuan 3, MiMo-V2.6-Flash, Kolibri-1, Inkling Small, Laya and Kev. Hunyuan 3 GGUFs still work with llama.cpp. |
+| Sushi’s EXL3 packs for Qwen3.8-Flash-Next or GLM-5.3-Flash | Switch to MLX or ModelOpt. Qwen EXL3 packs served by an external plugin still work. |
+| Custom models | You can now use LoRA adapters with Gemma 4 and Ling 3.0 models loaded fully into memory. |
+| Two Macs | Connect the same pair with multiple Thunderbolt cables to split large transfers across them. Select the matching ports in the same order on both Macs. |
+| Repeated prompts or code | Optional `--recall` can speed up repeated passages. It saves prompts and replies on disk in a form that can be converted back to text. It’s off by default. |
+| The API | Set `thinking_temperature` to adjust randomness during reasoning separately from the final answer. Turn on `--strict-model-ids` to get a 404 for an unknown model instead of a reply from the default model. |
+| Health checks | `/health` now returns 503 with `warming` while the model gets ready. Wait for 200 before sending traffic. |
+
+### Thank you
+
+**Thank you to every [contributor](https://github.com/ddalcu/mlx-serve/graphs/contributors).** This release spans more than 150 commits, including **149 pull requests from 24 contributors**. Thank you for the code, translations, reviews, bug reports and hours spent testing on your own machines.
 
 @abm9111, @alexborhani, @bberenberg, @beamivalice, @brandondyal, @CerebralCoding, @chrisvil, @cowboycoderhq, @daniel-bale, @davidtai, @ddalcu, @h9q2cyxvgm-ui, @huzi96, @jasontitus, @joshuaswarren, @jsirish, @lborloz, @Rhystic1, @sinanbinay, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
 

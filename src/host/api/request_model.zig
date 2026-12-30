@@ -3,56 +3,25 @@
 const std = @import("std");
 const model_registry_mod = @import("../registry/registry.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
+const LoadedModel = model_registry_mod.LoadedModel;
+const glp = @import("../../sdk/weights/glp.zig");
 const multipart = @import("../http/multipart.zig");
+const topLevelValueStart = @import("../http/request.zig").topLevelValueStart;
+const jsonStringEnd = @import("../http/request.zig").jsonStringEnd;
 const model_settings_mod = @import("../registry/model_settings.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const testing = std.testing;
 
 const ollamaResolveRegistryId = @import("ollama_routes.zig").ollamaResolveRegistryId;
 
-/// Plan 05 — extract the `"model":"..."` value from a JSON request body
-/// without doing a full parse. Returns a borrowed slice into `body` (valid
-/// until the body buffer is freed) or null if the field is missing or
-/// malformed. Used by `handleConnection` to route each POST to the right
-/// LoadedModel before invoking the handler.
-///
-/// Cheap (single linear scan, ~tens of nanoseconds for typical bodies);
-/// the per-handler full JSON parse runs immediately after and rejects any
-/// truly malformed body, so robustness here is fine.
+/// The body's own `"model"` string, without a full parse: a borrowed slice into `body` (the
+/// proxies splice over it), or null when it is missing or not a string. `handleConnection` routes
+/// each POST on it; the handler's full parse rejects malformed bodies.
 pub fn parseModelFromBody(body: []const u8) ?[]const u8 {
-    var idx: usize = 0;
-    while (idx < body.len) {
-        const key_start = std.mem.indexOfPos(u8, body, idx, "\"model\"") orelse return null;
-        // Must be JSON object key: preceded by `{` or `,` (skipping whitespace).
-        var prev = key_start;
-        while (prev > 0) {
-            prev -= 1;
-            const c = body[prev];
-            if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
-            if (c == '{' or c == ',') break;
-            // Not a top-level key — keep searching after this match.
-            idx = key_start + 1;
-            return parseModelFromBody(body[idx..]);
-        }
-        // Skip past the key + the colon.
-        var pos = key_start + "\"model\"".len;
-        while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t')) pos += 1;
-        if (pos >= body.len or body[pos] != ':') return null;
-        pos += 1;
-        while (pos < body.len and (body[pos] == ' ' or body[pos] == '\t' or body[pos] == '\n' or body[pos] == '\r')) pos += 1;
-        if (pos >= body.len) return null;
-        // Accept "string" only — null/numbers/etc fall back to default.
-        if (body[pos] != '"') return null;
-        pos += 1;
-        const val_start = pos;
-        while (pos < body.len and body[pos] != '"') {
-            if (body[pos] == '\\' and pos + 1 < body.len) pos += 1; // skip escape
-            pos += 1;
-        }
-        if (pos >= body.len) return null;
-        return body[val_start..pos];
-    }
-    return null;
+    const start = topLevelValueStart(body, "model") orelse return null;
+    if (body[start] != '"') return null;
+    const end = jsonStringEnd(body, start + 1);
+    return if (end < body.len) body[start + 1 .. end] else null;
 }
 
 pub const RequestModel = union(enum) {
@@ -100,6 +69,31 @@ pub fn resolveRequestModelId(registry: *ModelRegistry, aliases: *model_settings_
     }
     if (ollama) if (ollamaResolveRegistryId(registry.io, registry, id)) |r| return .{ .id = r };
     return .unknown_name;
+}
+
+/// What a model id ends with to name the model's GLP-steered variant (`qwen4+glp`).
+pub const glp_suffix = "+glp";
+
+/// The model a `+glp` id names, null for any other id. An Ollama client tags the name it sends
+/// (`qwen4+glp:latest`), so on `/api/` the tag-stripped form names it too.
+pub fn glpBase(id: []const u8, path: []const u8) ?[]const u8 {
+    const untagged = if (std.mem.startsWith(u8, path, "/api/")) id[0 .. std.mem.lastIndexOfScalar(u8, id, ':') orelse id.len] else id;
+    for ([_][]const u8{ id, untagged }) |n| {
+        if (n.len > glp_suffix.len and std.mem.endsWith(u8, n, glp_suffix)) return n[0 .. n.len - glp_suffix.len];
+    }
+    return null;
+}
+
+/// Whether `entry` serves its `+glp` variant: the launch's `--glp` on it, or a saved vector that is enabled. A resident
+/// model needs the vector its load armed (one saved after the load arms on the next); an unloaded one, the file on disk.
+pub fn glpOffered(io: std.Io, aliases: *model_settings_mod.Cache, entry: *const LoadedModel) bool {
+    const origin = glp.armedOrigin(entry.path);
+    if (origin == .launch) return true;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = aliases.glpPathFor(io, .{ .path = entry.path, .real = entry.real_path }, &buf) orelse return false;
+    if (entry.state == .ready) return origin != null;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
 }
 
 /// The adapter a client string selects (`--lora-module` alias → its id, else 0).
@@ -226,6 +220,60 @@ test "resolveRequestModelId: a --lora-module alias resolves through its base, th
     try std.testing.expect(resolveRequestModelId(reg, &aliases, "pi", chat) == .unknown_path);
 }
 
+test "glpBase: a +glp id names its base, on /api/ under an Ollama tag too; any other id names none" {
+    const chat = "/v1/chat/completions";
+    try std.testing.expectEqualStrings("qwen4", glpBase("qwen4+glp", chat).?);
+    try std.testing.expectEqualStrings("org/Qwen4-8bit", glpBase("org/Qwen4-8bit+glp", chat).?);
+    try std.testing.expectEqualStrings("qwen4", glpBase("qwen4+glp:latest", "/api/chat").?);
+    try std.testing.expect(glpBase("qwen4+glp:latest", chat) == null);
+    try std.testing.expect(glpBase("qwen4", chat) == null);
+    try std.testing.expect(glpBase("+glp", chat) == null);
+}
+
+test "glpOffered: an enabled vector on disk or the launch's offers +glp; a resident model the enabled vector it armed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const reg = try ModelRegistry.init(a, io, null, 8, 0, null);
+    defer reg.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "v.gguf", .data = "GGUF" });
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rbuf[0..try tmp.dir.realPath(io, &rbuf)];
+    const body = try std.fmt.allocPrint(a,
+        \\{{"/m/on": {{"glp": {{"path": "{s}/v.gguf"}}}}, "/m/off": {{"glp": {{"path": "{s}/v.gguf", "enabled": false}}}},
+        \\ "/m/gone": {{"glp": {{"path": "{s}/missing.gguf"}}}}}}
+    , .{ root, root, root });
+    defer a.free(body);
+    var aliases: model_settings_mod.Cache = .{ .path = "", .settings = try model_settings_mod.parse(a, body) };
+    defer aliases.deinit();
+    const on = try reg.registerStub("on", "/m/on", 1);
+    try std.testing.expect(glpOffered(io, &aliases, on));
+    for ([_][]const u8{ "/m/off", "/m/gone", "/m/bare" }, [_][]const u8{ "off", "gone", "bare" }) |path, id| {
+        try std.testing.expect(!glpOffered(io, &aliases, try reg.registerStub(id, path, 1)));
+    }
+    // Resident: only with the vector its load armed.
+    on.state = .ready;
+    try std.testing.expect(!glpOffered(io, &aliases, on));
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    var v: glp.Vector = .{ .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t" };
+    try std.testing.expect(glp.setSettings("/m/on", .{ .vector = &v, .alpha = 1 }));
+    defer glp.setLaunch("", null);
+    try std.testing.expect(glpOffered(io, &aliases, on));
+    // What it armed still steers when the file is gone; switched off, the row goes.
+    try tmp.dir.deleteFile(io, "v.gguf");
+    try std.testing.expect(glpOffered(io, &aliases, on));
+    const off = reg.peek("off").?;
+    off.state = .ready;
+    try std.testing.expect(glp.setSettings("/m/off", .{ .vector = &v, .alpha = 1 }));
+    try std.testing.expect(!glpOffered(io, &aliases, off));
+    // The launch's `--glp` offers it whatever the saved settings say.
+    v.refs.store(2, .monotonic);
+    glp.setLaunch("/m/bare", .{ .vector = &v, .alpha = 1 });
+    try std.testing.expect(glpOffered(io, &aliases, reg.peek("bare").?));
+}
+
 test "resolveRequestModelId: a path names its own entry, never the default model" {
     const a = std.testing.allocator;
     const reg = try ModelRegistry.init(a, std.Io.Threaded.global_single_threaded.io(), null, 8, 0, null);
@@ -291,4 +339,14 @@ test "queryModel: GET /props?model=<id> routes to that model, percent-decoded" {
     try testing.expectEqualStrings("mlx-community/Qwen3.5-0.8B", queryModel(&buf, "/props?x=1&model=mlx-community%2FQwen3.5-0.8B").?);
     try testing.expect(queryModel(&buf, "/props") == null);
     try testing.expect(queryModel(&buf, "/props?models=a") == null);
+}
+
+test "parseModelFromBody reads the top-level model, not a nested key or an array value of that name" {
+    const body =
+        \\{"messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"model":"opus"}}]}],
+        \\ "tools":[{"input_schema":{"required":["path","model"]}}],"model":"qwen"}
+    ;
+    try testing.expectEqualStrings("qwen", parseModelFromBody(body) orelse "");
+    try testing.expectEqualStrings("qwen", parseModelFromBody("{\"stop\":[\"x\",\"model\"],\"model\":\"qwen\"}") orelse "");
+    try testing.expect(parseModelFromBody("{\"metadata\":{\"model\":\"opus\"}}") == null);
 }

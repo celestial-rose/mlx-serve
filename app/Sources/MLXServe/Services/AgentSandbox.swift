@@ -49,12 +49,12 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     var transcript: [Entry] { transcriptStore.entries }
     /// Whether a guest is currently booted (for the tray/terminal status).
     @Published private(set) var guestRunning = false
-    /// Coarse guest RAM readout for the tray ("384 MB / 987 MB RAM"), fed by
-    /// the guest's once-a-second /proc/meminfo report. QUANTIZED to 16 MB steps
-    /// and published only when the string changes, so the per-second snapshots
-    /// don't re-render the tray (the MenuBarExtra churn class). nil while no
-    /// guest is running.
-    @Published private(set) var guestMemoryText: String?
+    /// True while a guest is booting (provisioning included).
+    @Published private(set) var guestBooting = false
+    /// Guest RAM for the sidebar's VM row, fed by the guest's once-a-second
+    /// /proc/meminfo report and published only when its label moves. nil while
+    /// no guest is running.
+    @Published private(set) var guestMemory: GuestMemory?
     /// Host loopback port mirroring the guest's sshd. nil until a NETWORKED
     /// guest with ssh support has booted. Changes at boot/teardown cadence
     /// (same as `guestRunning`) — safe for the tray to observe.
@@ -90,26 +90,17 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     private func setGuestRunning(_ v: Bool) {
         DispatchQueue.main.async {
             if self.guestRunning != v { self.guestRunning = v }
-            if !v, self.guestMemoryText != nil { self.guestMemoryText = nil }
+            if !v, self.guestMemory != nil { self.guestMemory = nil }
         }
     }
-    private func setGuestMemoryText(_ v: String?) {
-        DispatchQueue.main.async { if self.guestMemoryText != v { self.guestMemoryText = v } }
+    private func setGuestBooting(_ v: Bool) {
+        DispatchQueue.main.async { if self.guestBooting != v { self.guestBooting = v } }
+    }
+    private func setGuestMemory(_ v: GuestMemory?) {
+        DispatchQueue.main.async { if self.guestMemory != v { self.guestMemory = v } }
     }
     private func setSshPort(_ v: UInt16?) {
         DispatchQueue.main.async { if self.sshPort != v { self.sshPort = v } }
-    }
-
-    /// Tray RAM readout: used (total − available) quantized to 16 MB so nearby
-    /// readings map to the SAME string (no per-second tray re-render); totals
-    /// ≥ 1000 MB read in GB with one decimal.
-    /// Used-only readout ("384 MB RAM") — the "/ total" suffix was tray
-    /// noise. `totalKB` still feeds the used computation (meminfo reports
-    /// available, not used).
-    static func memoryDisplayText(availableKB: Int, totalKB: Int) -> String {
-        let usedMB = Double(max(0, totalKB - availableKB)) / 1024.0
-        let quantized = Int((usedMB / 16.0).rounded()) * 16
-        return "\(quantized) MB RAM"
     }
 
     // Live guest + the host dir it shares at /workspace. Guarded by `bootLock`.
@@ -131,6 +122,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     /// close the ssh mapping. Zero changes to SandboxPortForwarder itself —
     /// `targetPortOverride` is the seam.
     private var sshForwarder: SandboxPortForwarder?
+    /// Carries the guest to a server bound to this Mac only (created per networked boot).
+    private var hostRelay: SandboxHostRelay?
+    /// That server's port; nil when the launched one listens wider. Guarded by `lock`.
+    private var localServerPort: UInt16?
     /// Live CLI sessions (embedded terminal / agent TUIs) pinning the guest —
     /// while non-empty, a workspace switch that needs a remount is DECLINED
     /// instead of silently rebooting the VM out from under the session.
@@ -155,6 +150,11 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     // MARK: Configuration (from Settings)
 
     var isEnabled: Bool { lock.lock(); defer { lock.unlock() }; return enabled }
+
+    /// The server just launched: its port when it listens on this Mac only, else nil.
+    func setLocalServer(port: UInt16?) {
+        lock.lock(); localServerPort = port; lock.unlock()
+    }
 
     /// A build with no host shell (the App Store build) cannot have the sandbox
     /// off: `ShellHandler.route` already forces every command into the guest,
@@ -229,6 +229,18 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         DispatchQueue.global(qos: .utility).async { shutdownBlocking(g) }
     }
 
+    /// Boot the guest ahead of any command (the sidebar's VM row). A failure
+    /// lands in the transcript, as a command's boot failure does.
+    func start() {
+        let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
+        DispatchQueue.global(qos: .userInitiated).async {
+            do { _ = try self.ensureBooted(image: image, workingDirectory: nil) } catch {
+                self.record(Entry(source: .system, command: "", output: error.localizedDescription,
+                                  exitCode: 1, at: Date()))
+            }
+        }
+    }
+
     /// Free the guest VM when no terminal CLI session holds a pin (`cliPins`).
     func teardownIfUnpinned() {
         teardownIfUnpinned(shutdownBlocking: { $0.shutdown() })
@@ -252,16 +264,19 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         let g = guest
         let fwd = forwarder
         let sfwd = sshForwarder
+        let relay = hostRelay
         guest = nil
         sharedRoot = nil
         mountedProjects = [:]
         forwarder = nil
         sshForwarder = nil
+        hostRelay = nil
         currentSshPort = nil
         rootfsPath = nil
         bootLock.unlock()
         fwd?.stop()
         sfwd?.stop()
+        relay?.stop()
         setGuestRunning(false)
         setSshPort(nil)
         return g
@@ -836,8 +851,10 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
     func runForeground(command: String, workingDirectory: String?, timeout: Double) async throws -> String {
         let image = { lock.lock(); defer { lock.unlock() }; return baseImage }()
         let hostCwd = workingDirectory ?? Self.fallbackSharedRoot()
+        let hook = CancelHook()
 
-        return try await withCheckedThrowingContinuation { cont in
+        return try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
                 self.pinGuestUse()
                 defer { self.unpinGuestUse() }
@@ -849,7 +866,9 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                                                          hostPath: workingDirectory ?? hostCwd,
                                                          defaultRoot: root)
                     let wrapped = Self.wrap(command: command, guestCwd: gp.path)
-                    let r = try g.exec(wrapped, timeout: timeout)
+                    // Booting can take long enough for the turn to be stopped first.
+                    if hook.isCancelled { throw CancellationError() }
+                    let r = try g.exec(wrapped, timeout: timeout, cancel: hook)
                     // hvc1 is a tty → tools emit ANSI color + progress animations;
                     // strip them so the terminal AND the agent see clean text.
                     let cleaned = TerminalOutput.sanitize(r.output)
@@ -871,6 +890,9 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                     cont.resume(throwing: error)
                 }
             }
+          }
+        } onCancel: {
+            hook.cancel()
         }
     }
 
@@ -1210,9 +1232,12 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
         guest?.shutdown(); guest = nil; sharedRoot = nil; mountedProjects = [:]
         forwarder?.stop(); forwarder = nil
         sshForwarder?.stop(); sshForwarder = nil
+        hostRelay?.stop(); hostRelay = nil
         currentSshPort = nil; rootfsPath = nil
         setSshPort(nil)
         terminalCwd = "/workspace" // a fresh guest starts in its workdir
+        setGuestBooting(true)
+        defer { setGuestBooting(false) }
 
         #if !arch(arm64)
         throw SandboxError(message: "the Agent Sandbox requires Apple Silicon (the guest kernel is arm64)")
@@ -1304,6 +1329,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
                                    exitCode: 0, at: Date()))
             }
             forwarder = fwd
+            hostRelay = SandboxHostRelay()
         }
         if bootSshPort != nil {
             // Own forwarder for ssh: same class, fixed mapping localhost:<port> →
@@ -1315,11 +1341,23 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             sshForwarder = sfwd
         }
         var announcedIP: String?
-        g.onNetSnapshot = { [weak self, weak fwd = forwarder, weak sshFwd = sshForwarder] text in
+        var reclaim: GuestMemoryReclaim?
+        g.onNetSnapshot = { [weak self, weak g, weak fwd = forwarder, weak sshFwd = sshForwarder, weak relay = hostRelay] text in
             guard let self else { return }
             let snap = GuestNetParser.parse(text)
+            // Before the ssh mirror: a session must find the server when it lands.
+            if let relay, let ip = snap.ip {
+                let port = { self.lock.lock(); defer { self.lock.unlock() }; return self.localServerPort }()
+                relay.update(port.flatMap { SandboxHostRelay.route(guest: ip, serverPort: $0) })
+            }
             if let total = snap.memTotalKB, let avail = snap.memAvailableKB {
-                self.setGuestMemoryText(Self.memoryDisplayText(availableKB: avail, totalKB: total))
+                self.setGuestMemory(GuestMemory(totalKB: total, availableKB: avail))
+                if let g, let free = snap.memFreeKB, g.memoryBytes > 0 {
+                    if reclaim == nil { reclaim = GuestMemoryReclaim(memoryBytes: g.memoryBytes) }
+                    if let target = reclaim?.next(totalKB: total, freeKB: free, availableKB: avail, now: Date()) {
+                        g.setBalloonTarget(target)
+                    }
+                }
             }
             if let sshFwd, let ip = snap.ip, let sp = bootSshPort {
                 sshFwd.setTarget(host: ip)
@@ -1349,6 +1387,7 @@ final class AgentSandbox: ObservableObject, @unchecked Sendable {
             g.shutdown()
             forwarder?.stop(); forwarder = nil
             sshForwarder?.stop(); sshForwarder = nil
+            hostRelay?.stop(); hostRelay = nil
             NSLog("[sandbox] boot failed: \(error)\n--- guest console tail ---\n\(tail)\n--- end ---")
             throw SandboxError(message: L10n.format("sandbox failed to start: %@. Turn off the Agent Sandbox in Settings to run on the host, or check the base image. (guest console tail written to the server log)", String(describing: error)))
         }

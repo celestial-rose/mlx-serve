@@ -10,18 +10,17 @@ const isJsonLiteral = @import("../../../sdk/util/json_text.zig").isJsonLiteral;
 const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
 
-/// End of a `<parameter=…>` value: the LAST `</parameter>` before the next opener (a value may
-/// spell its own close tag); an unclosed parameter falls back to the first close.
+/// End of a `<parameter=…>` value: the LAST `</parameter>` before the next opener that follows a
+/// close. A value may spell its own close tag, and name the opener before closing anything (a file
+/// that documents the format).
 fn hermesValueEnd(body: []const u8, val_start: usize) ?usize {
-    const bound = std.mem.indexOfPos(u8, body, val_start, "<parameter=") orelse body.len;
-    var best: ?usize = null;
-    var i = val_start;
-    while (std.mem.indexOfPos(u8, body, i, "</parameter>")) |at| {
+    var end = std.mem.indexOfPos(u8, body, val_start, "</parameter>") orelse return null;
+    const bound = std.mem.indexOfPos(u8, body, end, "<parameter=") orelse body.len;
+    while (std.mem.indexOfPos(u8, body, end + 1, "</parameter>")) |at| {
         if (at >= bound) break;
-        best = at;
-        i = at + 1;
+        end = at;
     }
-    return best orelse std.mem.indexOfPos(u8, body, val_start, "</parameter>");
+    return end;
 }
 
 /// If `at` falls inside a `<parameter=…>` value, the position just past that value's close; else null.
@@ -67,22 +66,43 @@ pub fn hermesCollapsedOpenerRepair(allocator: std.mem.Allocator, body: []const u
     return try std.mem.concat(allocator, u8, &.{ body[0..open], "<function=", body[open + tag.len ..] });
 }
 
+pub const HermesOpener = union(enum) {
+    unresolved,
+    empty: usize,
+    named: struct { name: []const u8, body_start: usize },
+};
+
+/// Classify a `<function=` opener starting right past `=`: unresolved until a
+/// `>`, `\n`, `\r`, or `<` terminator arrives, empty when trimmed name is
+/// blank (recording terminator index), or named with its body start index.
+pub fn classifyHermesOpener(text: []const u8, after_eq: usize) HermesOpener {
+    var name_start = after_eq;
+    while (name_start < text.len and std.ascii.isWhitespace(text[name_start])) name_start += 1;
+    // A name never spans a line or a tag: a newline or `<` before `>` means
+    // the model dropped `>`, so the name ends there and the body starts there.
+    const name_end = std.mem.indexOfAnyPos(u8, text, name_start, ">\n\r<") orelse return .unresolved;
+    const fn_name = std.mem.trim(u8, text[name_start..name_end], " \t");
+    if (fn_name.len == 0) return .{ .empty = name_end };
+    return .{ .named = .{
+        .name = fn_name,
+        .body_start = if (text[name_end] == '>') name_end + 1 else name_end,
+    } };
+}
+
 pub fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?ParsedToolCall {
     const fn_start_tag = "<function=";
     const fn_start = std.mem.indexOf(u8, block, fn_start_tag) orelse return null;
-    var name_start = fn_start + fn_start_tag.len;
-    while (name_start < block.len and std.ascii.isWhitespace(block[name_start])) name_start += 1;
-    // A name never spans a line or a tag: a newline or `<` before the `>` means
-    // the model dropped the `>`, so the name ends there and the body starts there.
-    const name_end = std.mem.indexOfAnyPos(u8, block, name_start, ">\n\r<") orelse return null;
-    const fn_name = std.mem.trim(u8, block[name_start..name_end], " \t");
-    if (fn_name.len == 0) return null;
+    const fn_info = switch (classifyHermesOpener(block, fn_start + fn_start_tag.len)) {
+        .named => |n| n,
+        .unresolved, .empty => return null,
+    };
+    const fn_name = fn_info.name;
 
     var args_map = std.ArrayList(u8).empty;
     defer args_map.deinit(allocator);
     args_map.append(allocator, '{') catch return null;
 
-    const fn_body_start = if (block[name_end] == '>') name_end + 1 else name_end;
+    const fn_body_start = fn_info.body_start;
     const fn_end = blk: {
         var from = fn_body_start;
         while (std.mem.indexOfPos(u8, block, from, "</function>")) |found| {
@@ -700,4 +720,27 @@ test "a collapsed call whose tool name arrives as the first <parameter=> still n
     // A first parameter that carries a value is a parameter; a body with its opener is left alone.
     try std.testing.expect((try hermesCollapsedOpenerRepair(allocator, "<parameter=path>\nsrc\n</parameter>")) == null);
     try std.testing.expect((try hermesCollapsedOpenerRepair(allocator, "<function=x>\n<parameter=a>\n<parameter=b>")) == null);
+}
+
+test "parseHermesToolCall keeps a value that documents the parameter format whole" {
+    const allocator = testing.allocator;
+    const doc = "Call format:\n<parameter=path>\n/tmp/x\n</parameter>\n</function>\nDone.";
+    const text = "<tool_call>\n<function=write>\n<parameter=content>\n" ++ doc ++
+        "\n</parameter>\n<parameter=path>\n./a.md\n</parameter>\n</function>\n</tool_call>";
+    const calls = (try parseToolCalls(allocator, text)).?;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings(doc, parsed.value.object.get("content").?.string);
+    try testing.expectEqualStrings("./a.md", parsed.value.object.get("path").?.string);
+}
+
+test "parseToolCalls keeps back-to-back parameter calls apart" {
+    const allocator = testing.allocator;
+    const call = "<tool_call>\n<function=read>\n<parameter=path>\n./a\n</parameter>\n</function>\n</tool_call>";
+    const calls = (try parseToolCalls(allocator, call ++ "\n" ++ call)).?;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 2), calls.len);
+    for (calls) |c| try testing.expectEqualStrings("{\"path\":\"./a\"}", c.arguments);
 }

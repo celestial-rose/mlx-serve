@@ -83,9 +83,11 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
         }
 
         /// Layers of different segments keep separate transient scratches when the bank declares
-        /// `per_geometry_transients` (GLM-5.3's EXL3 bank: its K3 and K4 bank layers), at most two; otherwise every layer
-        /// shares one at the widest layer's geometry.
+        /// `per_geometry_transients` (e.g. mixed-quant MLX packs or EXL3 banks), up to `max_geoms`; otherwise every
+        /// layer shares one at the widest layer's geometry.
         pub const per_geometry = @hasDecl(B, "per_geometry_transients") and B.per_geometry_transients;
+        pub const max_geoms: usize = 8;
+        const max_alts: usize = max_geoms - 1;
         /// A bank of several bank layers per routed layer (`B.banks_per_layer`, its `Bank.streamLayer`): the
         /// lookahead reads ahead over all the next routed layer's bank layers.
         pub const multi_bank = @hasDecl(B, "banks_per_layer") and B.banks_per_layer > 1;
@@ -97,7 +99,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
 
         /// A bank whose records' parts live apart (`B.scatter`: an MLX pack's stacked tensors): every read goes part by
         /// part (`Bank.parts(layer, expert)`, a `B.Records.Part` per component); one record per id, and no read is
-        /// speculative, pre-read or direct (those are keyed by one file's record spans). Its `sidecar` is unread.
+        /// pre-read or direct (those are keyed by one file's record spans); scatter speculative lookahead reads part by
+        /// part when `opt.lookahead` is set. Its `sidecar` is unread.
         pub const scatter = @hasDecl(B, "scatter") and B.scatter;
         comptime {
             if (scatter and @hasField(Layer, "minis")) @compileError("expert stream: a scatter bank has one record per id");
@@ -534,6 +537,9 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             /// live route owns a window of `max_route_ids` transient rows, so the
             /// transient rows must hold `wide_depth` windows.
             wide_depth: u8 = 1,
+            /// Concurrent route depth configured after `grow` (decode phase).
+            /// Values > 1 require `transient_release == false` and `<= wide_depth`.
+            decode_wide_depth: u8 = 1,
             /// The phase change's transient release installed (`releaseTransient`, then the grow's window 0); off: the whole
             /// scratch stays through decode.
             transient_release: bool = false,
@@ -613,14 +619,14 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             decode_rows: []u32 = &.{},
             window_rows: u32 = 0,
             transient: Group = @splat(.{}),
-            alt: Group = @splat(.{}),
+            alts: [max_alts]Group = @splat(@splat(.{})),
             spare: []Pooled = &.{},
             window0: Group = @splat(.{}),
-            alt0: Group = @splat(.{}),
+            alts0: [max_alts]Group = @splat(@splat(.{})),
             /// [layer]: the ext arrays the pool holds (`arr` null: allocated at the grow).
             ext: []Group = &.{},
 
-            fn init(a: std.mem.Allocator, bank: *const B.Bank, opt: Options, po: PoolOptions, widest: usize, alt_layer: ?usize, n0: u32) !*BankPool {
+            fn init(a: std.mem.Allocator, bank: *const B.Bank, opt: Options, po: PoolOptions, widest: usize, alt_layers: []const usize, n0: u32) !*BankPool {
                 if (opt.slot_memory != .mlx) return error.BankPoolNeedsMlxRows;
                 if (!opt.transient_release) return error.BankPoolNeedsRelease;
                 if (po.decode_rows.len != bank.layers.len) return error.InvalidRows;
@@ -643,10 +649,10 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 var ext: std.ArrayList(pool_plan.Item) = .empty;
                 defer ext.deinit(a);
                 for (0..n_components) |c| try prompt.append(a, .{ .bytes = arrayBytes(&bank.layers[widest], c, opt.transient_rows) });
-                if (alt_layer) |al| for (0..n_components) |c| try prompt.append(a, .{ .bytes = arrayBytes(&bank.layers[al], c, opt.transient_rows) });
+                for (alt_layers) |al| for (0..n_components) |c| try prompt.append(a, .{ .bytes = arrayBytes(&bank.layers[al], c, opt.transient_rows) });
                 for (po.spare) |sa| try prompt.append(a, .{ .bytes = spareBytes(sa) });
                 for (0..n_components) |c| try window.append(a, .{ .bytes = arrayBytes(&bank.layers[widest], c, n0) });
-                if (alt_layer) |al| for (0..n_components) |c| try window.append(a, .{ .bytes = arrayBytes(&bank.layers[al], c, n0) });
+                for (alt_layers) |al| for (0..n_components) |c| try window.append(a, .{ .bytes = arrayBytes(&bank.layers[al], c, n0) });
                 for (bank.layers, opt.rows, po.decode_rows) |*geom, pr, dr| {
                     for (0..n_components) |c| try ext.append(a, .{ .bytes = if (dr > pr) arrayBytes(geom, c, dr - pr) else 0 });
                 }
@@ -665,15 +671,17 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 var k: usize = 0;
                 try bp.aliasGroup(&bp.transient, &bank.layers[widest], opt.transient_rows, prompt.items[k..][0..n_components]);
                 k += n_components;
-                if (alt_layer) |al| {
-                    try bp.aliasGroup(&bp.alt, &bank.layers[al], opt.transient_rows, prompt.items[k..][0..n_components]);
+                for (alt_layers, 0..) |al, ai| {
+                    try bp.aliasGroup(&bp.alts[ai], &bank.layers[al], opt.transient_rows, prompt.items[k..][0..n_components]);
                     k += n_components;
                 }
                 for (bp.spare, po.spare, prompt.items[k..][0..po.spare.len]) |*s, sa, it| {
                     s.* = .{ .arr = try aliasOf(bp.base, it.offset, sa.shape[0..sa.ndim], sa.dtype), .offset = it.offset, .bytes = it.bytes };
                 }
                 try bp.aliasGroup(&bp.window0, &bank.layers[widest], n0, window.items[0..n_components]);
-                if (alt_layer) |al| try bp.aliasGroup(&bp.alt0, &bank.layers[al], n0, window.items[n_components..][0..n_components]);
+                for (alt_layers, 0..) |al, ai| {
+                    try bp.aliasGroup(&bp.alts0[ai], &bank.layers[al], n0, window.items[(ai + 1) * n_components ..][0..n_components]);
+                }
                 for (bp.ext, bank.layers, opt.rows, po.decode_rows, 0..) |*g, *geom, pr, dr, l| {
                     if (dr <= pr) continue;
                     const items = ext.items[l * n_components ..][0..n_components];
@@ -717,7 +725,9 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (x.ctx != null) _ = mlx.mlx_array_free(x);
             }
             fn deinit(bp: *BankPool, a: std.mem.Allocator) void {
-                for ([_]*Group{ &bp.transient, &bp.alt, &bp.window0, &bp.alt0 }) |g| for (g) |s| free(s.arr);
+                for ([_]*Group{ &bp.transient, &bp.window0 }) |g| for (g) |s| free(s.arr);
+                for (&bp.alts) |*g| for (g) |s| free(s.arr);
+                for (&bp.alts0) |*g| for (g) |s| free(s.arr);
                 for (bp.spare) |s| free(s.arr);
                 for (bp.ext) |g| for (g) |s| free(s.arr);
                 free(bp.base);
@@ -884,7 +894,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             n_parts: u32 = 0,
             parts: [max_route_ids]Part = undefined,
             state: enum { free, live, released } = .free,
-            /// Its transient window (prefill routes beside a live one: `Options.wide_depth`).
+            /// Its transient window (concurrent routes beside a live one: `Options.wide_depth`).
             window: u8 = 0,
             /// Decode layer calls with the lookahead class: this call's settle value.
             tag: i64 = 0,
@@ -940,9 +950,11 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             transient_meta: []SlotMeta,
             /// The widest layer: the transient rows' geometry (decode's window 0 is allocated in it at the grow).
             transient_layer: u32,
-            /// `per_geometry`: the other geometry's transient scratch (the layers `geom_of` marks 1), beside `transient`.
-            alt: ?AltTransient = null,
-            geom_of: []u1 = &.{},
+            /// `per_geometry`: additional geometries' transient scratches (`geom_of[l] == 0` reads `transient`; `g > 0`
+            /// reads `alts[g - 1]`).
+            alts: [max_alts]AltTransient = undefined,
+            n_alts: u8 = 0,
+            geom_of: []u8 = &.{},
             /// `releaseTransient` ran: the scratch is freed until the grow allocates window 0.
             transient_released: bool = false,
             /// The release route, installed at construction (`Options.transient_release`).
@@ -962,6 +974,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             decode_window_rows: u32 = 0,
             records_per_part: u32,
             wide_depth: u8 = 1,
+            decode_wide_depth: u8 = 1,
             phase: Phase = .prefill,
             failed: bool = false,
             routes: [route_capacity]Route = @splat(.{}),
@@ -1151,29 +1164,37 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (opt.rows.len != n_layers) return error.InvalidRows;
                 for (opt.rows) |r| if (r > bank.n_experts) return error.InvalidRows;
                 if (opt.wide_depth < 1 or opt.wide_depth > max_wide_depth or opt.transient_rows < @as(u32, opt.wide_depth) * opt.max_route_ids) return error.InvalidOptions;
+                if (opt.decode_wide_depth < 1 or opt.decode_wide_depth > opt.wide_depth or (opt.transient_release and opt.decode_wide_depth > 1)) return error.InvalidOptions;
                 const minis = maxMinis(bank);
                 if (opt.decode_route_ids > opt.max_route_ids) return error.InvalidOptions;
                 if (opt.max_route_ids == 0 or opt.max_route_ids > max_route_ids or opt.transient_rows < opt.max_route_ids or minis > max_minis or
                     opt.records_per_part == 0 or opt.records_per_part * minis > expert_io.max_items) return error.InvalidOptions;
-                // One transient row must hold any layer's record; per geometry, each of the two geometries has its scratch.
+                // One transient row must hold any layer's record; per geometry, each distinct geometry has its scratch.
                 var widest: usize = 0;
                 for (bank.layers, 0..) |*l, i| if (spanOf(l) > spanOf(&bank.layers[widest])) {
                     widest = i;
                 };
-                var alt_layer: ?usize = null;
+                var alt_layers: [max_alts]usize = undefined;
+                var n_alts: usize = 0;
                 for (bank.layers, 0..) |*l, i| {
                     if (sameGeometry(l, &bank.layers[widest])) continue;
                     if (per_geometry) {
-                        if (alt_layer) |al| {
-                            if (!sameGeometry(l, &bank.layers[al])) return error.MixedGeometry;
-                        } else alt_layer = i;
+                        const seen = for (alt_layers[0..n_alts]) |al| {
+                            if (sameGeometry(l, &bank.layers[al])) break true;
+                        } else false;
+                        if (!seen) {
+                            if (n_alts == max_alts) return error.MixedGeometry;
+                            alt_layers[n_alts] = i;
+                            n_alts += 1;
+                        }
                     } else {
                         if (minisOf(l) != minisOf(&bank.layers[widest])) return error.MixedGeometry;
                         for (l.segments, bank.layers[widest].segments) |sg, w| if (sg.length > w.length) return error.MixedGeometry;
                     }
                 }
                 if (opt.event != null and opt.lookahead == null) return error.InvalidOptions;
-                if (scatter and (opt.lookahead != null or opt.pool.direct)) return error.InvalidOptions;
+                if (scatter and (opt.pool.direct or opt.event != null)) return error.InvalidOptions;
+                if (scatter) if (opt.lookahead) |la| if (la.preread) return error.InvalidOptions;
                 if (opt.event) |ev| if (ev.watchdog_ms < 50 or ev.watchdog_ms > 60_000) return error.InvalidOptions;
                 const staging_bytes = if (opt.staging_from_bank) stagingBytes(bank) else opt.pool.staging_bytes;
                 var spec = opt.pool.spec;
@@ -1253,7 +1274,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 var bank_pool: ?*BankPool = null;
                 if (opt.bank_pool) |po| {
                     const route_ids: u32 = if (opt.decode_route_ids == 0) opt.max_route_ids else opt.decode_route_ids;
-                    bank_pool = try BankPool.init(a, bank, opt, po, widest, alt_layer, windowRowsOf(opt.decode_window_rows, route_ids, po.decode_rows) + decode_staging_rows);
+                    bank_pool = try BankPool.init(a, bank, opt, po, widest, alt_layers[0..n_alts], windowRowsOf(opt.decode_window_rows, route_ids, po.decode_rows) + decode_staging_rows);
                 }
                 errdefer if (bank_pool) |bp| bp.deinit(a);
                 var transient = if (bank_pool) |bp| try bp.rows(&bank.layers[widest], opt.transient_rows, &bp.transient, .unfilled, opt.slot_memory.mlx, false) else try Rows.init(&bank.layers[widest], opt.transient_rows, opt.slot_memory);
@@ -1261,14 +1282,31 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 const transient_meta = try a.alloc(SlotMeta, opt.transient_rows);
                 errdefer a.free(transient_meta);
                 @memset(transient_meta, .{});
-                var alt_rows: ?Rows = if (alt_layer) |al| (if (bank_pool) |bp| try bp.rows(&bank.layers[al], opt.transient_rows, &bp.alt, .unfilled, opt.slot_memory.mlx, false) else try Rows.init(&bank.layers[al], opt.transient_rows, opt.slot_memory)) else null;
-                errdefer if (alt_rows) |*x| x.deinit();
-                const alt_meta: []SlotMeta = if (alt_layer != null) try a.alloc(SlotMeta, opt.transient_rows) else &.{};
-                errdefer a.free(alt_meta);
-                @memset(alt_meta, .{});
-                const geom_of = try a.alloc(u1, n_layers);
+                var alts: [max_alts]AltTransient = undefined;
+                var n_alts_init: usize = 0;
+                errdefer for (alts[0..n_alts_init]) |*x| {
+                    x.rows.deinit();
+                    a.free(x.meta);
+                };
+                for (alt_layers[0..n_alts], 0..) |al, ai| {
+                    var rows = if (bank_pool) |bp| try bp.rows(&bank.layers[al], opt.transient_rows, &bp.alts[ai], .unfilled, opt.slot_memory.mlx, false) else try Rows.init(&bank.layers[al], opt.transient_rows, opt.slot_memory);
+                    errdefer rows.deinit();
+                    const meta = try a.alloc(SlotMeta, opt.transient_rows);
+                    @memset(meta, .{});
+                    alts[ai] = .{ .rows = rows, .meta = meta, .layer = @intCast(al) };
+                    n_alts_init += 1;
+                }
+                const geom_of = try a.alloc(u8, n_layers);
                 errdefer a.free(geom_of);
-                for (bank.layers, geom_of) |*l, *gm| gm.* = @intFromBool(alt_layer != null and !sameGeometry(l, &bank.layers[widest]));
+                for (bank.layers, geom_of) |*l, *gm| {
+                    if (sameGeometry(l, &bank.layers[widest])) {
+                        gm.* = 0;
+                    } else {
+                        gm.* = for (alt_layers[0..n_alts], 0..) |al, ai| {
+                            if (sameGeometry(l, &bank.layers[al])) break @intCast(ai + 1);
+                        } else 0;
+                    }
+                }
                 const ahead_loads = try a.alloc(LayerPolicy.ReadAhead, bank.n_experts);
                 errdefer a.free(ahead_loads);
                 const ahead_reads = try a.alloc(bool, bank.n_experts);
@@ -1285,7 +1323,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (opt.prompt_ahead != .head and opt.prompt_reads != .overlap) return error.InvalidOptions;
                 // Relocation copies a layer's persistent row into a transient row: one geometry, rows interchangeable.
                 if (opt.prompt_relocate) {
-                    if (opt.prompt_reads != .overlap or alt_layer != null) return error.InvalidOptions;
+                    if (opt.prompt_reads != .overlap or n_alts > 0) return error.InvalidOptions;
                     for (bank.layers) |*l| if (!sameGeometry(l, &bank.layers[widest])) return error.InvalidOptions;
                 }
                 const p7_rows: []P7Row = if (opt.prompt_reads == .overlap) try a.alloc(P7Row, bank.n_experts + opt.transient_rows) else &.{};
@@ -1312,7 +1350,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     .transient = transient,
                     .transient_meta = transient_meta,
                     .transient_layer = @intCast(widest),
-                    .alt = if (alt_layer) |al| .{ .rows = alt_rows.?, .meta = alt_meta, .layer = @intCast(al) } else null,
+                    .alts = alts,
+                    .n_alts = @intCast(n_alts),
                     .geom_of = geom_of,
                     .release_installed = opt.transient_release,
                     .grow_fill = opt.grow_fill,
@@ -1325,6 +1364,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     .decode_window_rows = opt.decode_window_rows,
                     .records_per_part = opt.records_per_part,
                     .wide_depth = opt.wide_depth,
+                    .decode_wide_depth = opt.decode_wide_depth,
                     .selector = selector,
                     .la_base = if (opt.lookahead) |la| (if (la.wide == 0) la.budget else @min(la.base, la.budget)) else 0,
                     .la_credit = if (opt.lookahead) |la| la_wide.Credit.of(la.wide, bank.layers.len / (if (comptime multi_bank) B.banks_per_layer else 1)) else .{},
@@ -1365,7 +1405,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 self.promote_copies.deinit(a);
                 self.transient.deinit();
                 a.free(self.transient_meta);
-                if (self.alt) |*x| {
+                for (self.alts[0..self.n_alts]) |*x| {
                     x.rows.deinit();
                     a.free(x.meta);
                 }
@@ -1396,10 +1436,10 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 return .{ .rows = &self.transient, .row = t, .meta = &self.transient_meta[t] };
             }
 
-            /// The second geometry's scratch when `layer` has that geometry (null: the layer reads `transient`).
+            /// The extra geometry's scratch when `layer` does not share `transient`'s geometry (null: reads `transient`).
             fn altOf(self: *Stream, layer: u32) ?*AltTransient {
-                if (self.alt) |*x| if (self.geom_of[layer] == 1) return x;
-                return null;
+                const g = self.geom_of[layer];
+                return if (g > 0) &self.alts[g - 1] else null;
             }
 
             /// One component row of a layer's slot (for the kernels' binding and tests).
@@ -1452,7 +1492,10 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 const rows: *const Rows = switch (kind) {
                     .base => &self.layers[layer].base,
                     .ext => if (self.layers[layer].ext) |*e| e else return null,
-                    .transient => if (self.alt != null and self.geom_of[layer] == 1) &self.alt.?.rows else &self.transient,
+                    .transient => blk: {
+                        const g = self.geom_of[layer];
+                        break :blk if (g > 0) &self.alts[g - 1].rows else &self.transient;
+                    },
                 };
                 const m = switch (rows.backing) {
                     .mlx => |*m| m,
@@ -1820,7 +1863,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (self.n_free == 0) return self.fail(error.RoutesExhausted);
                 self.n_free -= 1;
                 const r = &self.routes[self.free[self.n_free]];
-                // A prefill route beside live ones of its layer: their slots are held,
+                // A route beside live ones of its layer: their slots are held,
                 // its transient loads take the first window no route holds; so are the
                 // slots a deferred call still reads (`holdBase`).
                 const held_set = &self.held_scratch;
@@ -1958,31 +2001,36 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
 
             /// Settles every record read ahead for this call that it did not claim,
-            /// then reads ahead the next layer's predicted records (keyed by offset).
+            /// then reads ahead the next layer's predicted records (keyed by offset or scatter parts).
             fn speculate(self: *Stream, r: *const Route, scores: []const f32) Error!void {
                 if (comptime multi_bank) return self.speculateBanks(r, scores);
                 const next = r.layer + 1;
-                var bases: [expert_lookahead.max_budget]i64 = undefined;
-                var n: usize = 0;
-                var len: u64 = 0;
-                if (scores.len > 0 and next < self.layers.len) {
+                var chosen: [expert_lookahead.max_budget]u16 = undefined;
+                var picked: []const u16 = &.{};
+                const scores_ok = scores.len > 0 and (!scatter or (scores.len % self.bank.n_experts == 0 and scores.len / self.bank.n_experts <= expert_lookahead.max_rows));
+                if (scores_ok and next < self.layers.len) {
                     const sel = &self.selector.?;
-                    var chosen: [expert_lookahead.max_budget]u16 = undefined;
                     var ranks: [expert_lookahead.max_budget]u8 = undefined;
                     // The lookahead credit: the call's base, past it what its credit allows; the credit spent by what
                     // was read past the base.
                     const n_pick = self.laCount(sel.budget);
-                    const picked = sel.selectWith(scores, &self.layers[next].policy, expert_lookahead.residentIn, chosen[0..n_pick], ranks[0..n_pick]);
+                    picked = sel.selectWith(scores, &self.layers[next].policy, expert_lookahead.residentIn, chosen[0..n_pick], ranks[0..n_pick]);
                     self.la_credit.spend(@intCast(picked.len -| self.la_base));
                     if (comptime recording) if (self.recorder) |rec| rec.spec(r.rec, picked);
-                    for (picked) |e| {
-                        bases[n] = @intCast(self.bank.recordOffset(next, e));
-                        n += 1;
-                    }
                     self.notePending(next, picked, ranks[0..picked.len], null);
-                    len = spanOf(&self.bank.layers[next]);
                 }
-                _ = self.pool.specStep(self.bank.sidecar, r.tag, bases[0..n], len) catch
+                if (comptime scatter) {
+                    var parts: [expert_lookahead.max_budget][n_components]B.Records.Part = undefined;
+                    for (picked, 0..) |e, i| parts[i] = self.bank.parts(next, e);
+                    const lens_layer: u32 = if (picked.len > 0) next else r.layer;
+                    _ = B.Records.specStepScatter(r.tag, parts[0..picked.len], &self.layers[lens_layer].lens) catch
+                        return self.fail(error.SpecRefused);
+                    return;
+                }
+                var bases: [expert_lookahead.max_budget]i64 = undefined;
+                for (picked, 0..) |e, i| bases[i] = @intCast(self.bank.recordOffset(next, e));
+                const len: u64 = if (picked.len > 0) spanOf(&self.bank.layers[next]) else 0;
+                _ = self.pool.specStep(self.bank.sidecar, r.tag, bases[0..picked.len], len) catch
                     return self.fail(error.SpecRefused);
             }
             /// A route's read-ahead step after its waves, its scores read then (the scores off the routing
@@ -3559,16 +3607,16 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 for (&self.routes) |*r| if (r.state != .free) return error.RoutesLive;
                 if (self.held_base.items.len > 0) return error.RoutesLive;
                 var bytes: u64 = self.transient.allocBytes(&self.bank.layers[self.transient_layer]);
-                if (self.alt) |*x| bytes += x.rows.allocBytes(&self.bank.layers[x.layer]);
+                for (self.alts[0..self.n_alts]) |*x| bytes += x.rows.allocBytes(&self.bank.layers[x.layer]);
                 // The bank pool: the pool's arrays stay its own (only their references go): MLX's active bytes drop by
                 // the rest.
                 var freed: u64 = self.transient.freshBytes(&self.bank.layers[self.transient_layer]);
-                if (self.alt) |*x| freed += x.rows.freshBytes(&self.bank.layers[x.layer]);
+                for (self.alts[0..self.n_alts]) |*x| freed += x.rows.freshBytes(&self.bank.layers[x.layer]);
                 const before = if (self.memory == .mlx) mlxActive() else 0;
                 self.transient.deinit();
                 self.allocator.free(self.transient_meta);
                 self.transient_meta = self.transient_meta[0..0];
-                if (self.alt) |*x| {
+                for (self.alts[0..self.n_alts]) |*x| {
                     x.rows.deinit();
                     self.allocator.free(x.meta);
                     x.meta = x.meta[0..0];
@@ -3630,34 +3678,42 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     w.deinit();
                     a.free(meta0);
                 };
-                var alt0: ?Rows = null;
-                var alt_meta0: []SlotMeta = &.{};
-                errdefer if (alt0) |*w| {
+                var alt0s: [max_alts]?Rows = @splat(null);
+                var alt_meta0s: [max_alts][]SlotMeta = @splat(&.{});
+                errdefer for (0..self.n_alts) |ai| if (alt0s[ai]) |*w| {
                     w.deinit();
-                    a.free(alt_meta0);
+                    a.free(alt_meta0s[ai]);
                 };
                 // window 0's rows, the decode plans' transient bound (the whole
                 // scratch, kept without the release, bounds nothing below the widest route).
                 const w0 = self.decodeWindow(decode_rows);
                 const w_plan: u32 = if (self.transient_released) w0 else max_route_ids;
                 if (self.transient_released) {
-                    // Decode's window 0 holds the widest decode route (`decode_route_ids`), per geometry (a bank of two
-                    // stream geometries keeps a window of each); decode window 0: `w0` rows.
+                    // Decode's window 0 holds the widest decode route (`decode_route_ids`), per geometry; decode window 0: `w0` rows.
                     const n0 = w0 + decode_staging_rows;
-                    const geoms = [2]?u32{ self.transient_layer, if (self.alt) |x| x.layer else null };
-                    for (geoms, [2]*?Rows{ &window0, &alt0 }, [2]*[]SlotMeta{ &meta0, &alt_meta0 }) |gl, w, m| {
-                        const geom = &self.bank.layers[gl orelse continue];
-                        // The bank pool: window 0 is the pool's (references to its arrays).
-                        w.* = if (self.bank_pool) |bp| try bp.rows(geom, n0, if (gl.? == self.transient_layer) &bp.window0 else &bp.alt0, self.grow_fill, self.memory.mlx, false) else switch (self.grow_fill) {
+                    const primary = &self.bank.layers[self.transient_layer];
+                    window0 = if (self.bank_pool) |bp| try bp.rows(primary, n0, &bp.window0, self.grow_fill, self.memory.mlx, false) else switch (self.grow_fill) {
+                        .zeros => try Rows.init(primary, n0, self.memory),
+                        .unfilled => try Rows.initUnfilled(primary, n0, self.memory),
+                    };
+                    meta0 = a.alloc(SlotMeta, window0.?.rows) catch |e| {
+                        window0.?.deinit();
+                        window0 = null;
+                        return e;
+                    };
+                    @memset(meta0, .{});
+                    for (self.alts[0..self.n_alts], 0..) |x, ai| {
+                        const geom = &self.bank.layers[x.layer];
+                        alt0s[ai] = if (self.bank_pool) |bp| try bp.rows(geom, n0, &bp.alts0[ai], self.grow_fill, self.memory.mlx, false) else switch (self.grow_fill) {
                             .zeros => try Rows.init(geom, n0, self.memory),
                             .unfilled => try Rows.initUnfilled(geom, n0, self.memory),
                         };
-                        m.* = a.alloc(SlotMeta, w.*.?.rows) catch |e| {
-                            w.*.?.deinit();
-                            w.* = null;
+                        alt_meta0s[ai] = a.alloc(SlotMeta, alt0s[ai].?.rows) catch |e| {
+                            alt0s[ai].?.deinit();
+                            alt0s[ai] = null;
                             return e;
                         };
-                        @memset(m.*, .{});
+                        @memset(alt_meta0s[ai], .{});
                     }
                 }
                 const exts = try a.alloc(?Rows, self.layers.len);
@@ -3683,11 +3739,11 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     self.transient_released = false;
                     window0 = null;
                 }
-                if (alt0) |w| {
-                    self.alt.?.rows = w;
-                    self.alt.?.meta = alt_meta0;
-                    alt0 = null;
-                }
+                for (self.alts[0..self.n_alts], 0..) |*x, ai| if (alt0s[ai]) |w| {
+                    x.rows = w;
+                    x.meta = alt_meta0s[ai];
+                    alt0s[ai] = null;
+                };
                 for (self.layers, decode_rows, exts) |*ls, rows, *e| {
                     ls.ext = e.*;
                     e.* = null;
@@ -3698,9 +3754,9 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     ls.policy.refreshPins();
                 }
                 self.phase = .decode;
-                // Decode routes take one window: no decode plan ever runs beside a live route's held slots (the decode
-                // policy has no held set; `shrink` restores the prompt's depth).
-                self.wide_depth = 1;
+                // Default decode depth is 1; callers opting into `decode_wide_depth = 2` keep disjoint
+                // transient windows while `policy.planWith` protects the live route's held slots.
+                self.wide_depth = self.decode_wide_depth;
                 self.route_lookahead = self.selector != null;
                 self.route_preread = self.route_lookahead and self.preread;
                 if (self.direct_block != 0) self.checkRowsDirect(.grow) catch |e| return self.failDirect(e);
@@ -3729,7 +3785,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     bytes += e.freshBytes(geom);
                 };
                 if (self.release_installed) bytes += self.transient.freshBytes(&self.bank.layers[self.transient_layer]);
-                if (self.release_installed) if (self.alt) |*x| {
+                if (self.release_installed) for (self.alts[0..self.n_alts]) |*x| {
                     bytes += x.rows.freshBytes(&self.bank.layers[x.layer]);
                 };
                 const before = if (self.memory == .mlx) mlxActive() else 0;
@@ -3754,7 +3810,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     self.transient.deinit();
                     self.allocator.free(self.transient_meta);
                     self.transient_meta = self.transient_meta[0..0];
-                    if (self.alt) |*x| {
+                    for (self.alts[0..self.n_alts]) |*x| {
                         x.rows.deinit();
                         self.allocator.free(x.meta);
                         x.meta = x.meta[0..0];
@@ -3795,7 +3851,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             pub fn promptTransientBytes(self: *const Stream) u64 {
                 var n: u64 = 0;
                 for (0..n_components) |c| n += arrayBytes(&self.bank.layers[self.transient_layer], c, self.prompt_transient_rows);
-                if (self.alt) |x| for (0..n_components) |c| {
+                for (self.alts[0..self.n_alts]) |x| for (0..n_components) |c| {
                     n += arrayBytes(&self.bank.layers[x.layer], c, self.prompt_transient_rows);
                 };
                 return n;
@@ -3817,15 +3873,25 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 const meta = try self.allocator.alloc(SlotMeta, t.rows);
                 errdefer if (!installed) self.allocator.free(meta);
                 @memset(meta, .{});
+                var new_alts: [max_alts]?Rows = @splat(null);
+                var new_metas: [max_alts][]SlotMeta = @splat(&.{});
+                errdefer if (!installed) for (0..self.n_alts) |ai| if (new_alts[ai]) |*r| {
+                    r.deinit();
+                    if (new_metas[ai].len > 0) self.allocator.free(new_metas[ai]);
+                };
                 var bytes: u64 = 0;
-                if (self.alt) |*x| {
-                    var t2 = if (self.bank_pool) |bp| try bp.rows(&self.bank.layers[x.layer], self.prompt_transient_rows, &bp.alt, .unfilled, self.memory.mlx, false) else try Rows.init(&self.bank.layers[x.layer], self.prompt_transient_rows, self.memory);
+                for (self.alts[0..self.n_alts], 0..) |x, ai| {
+                    var t2 = if (self.bank_pool) |bp| try bp.rows(&self.bank.layers[x.layer], self.prompt_transient_rows, &bp.alts[ai], .unfilled, self.memory.mlx, false) else try Rows.init(&self.bank.layers[x.layer], self.prompt_transient_rows, self.memory);
                     errdefer t2.deinit();
                     const meta2 = try self.allocator.alloc(SlotMeta, t2.rows);
                     @memset(meta2, .{});
+                    new_alts[ai] = t2;
+                    new_metas[ai] = meta2;
                     bytes += t2.allocBytes(&self.bank.layers[x.layer]);
-                    x.rows = t2;
-                    x.meta = meta2;
+                }
+                for (self.alts[0..self.n_alts], 0..) |*x, ai| {
+                    x.rows = new_alts[ai].?;
+                    x.meta = new_metas[ai];
                 }
                 self.transient = t;
                 self.transient_meta = meta;
@@ -3845,7 +3911,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     if (ls.ext) |*e| try self.directRowsAt(site, e, "ext", l);
                 }
                 if (!self.transient_released) try self.directRowsAt(site, &self.transient, "transient", self.transient_layer);
-                if (self.alt) |*x| try self.directRowsAt(site, &x.rows, "alt", x.layer);
+                if (!self.transient_released) for (self.alts[0..self.n_alts]) |*x| try self.directRowsAt(site, &x.rows, "alt", x.layer);
             }
 
             /// Where `checkRowsDirect` runs: the refusal line names it.

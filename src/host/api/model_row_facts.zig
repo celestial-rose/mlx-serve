@@ -1,13 +1,14 @@
 //! The `/v1/models` row fields clients used to derive for themselves: `agent_budget` (what an agent CLI declares,
 //! `launch/budget.zig`), `modality` (which create pane a media pack opens in), `engines` (what can serve the pack:
-//! the Model Settings engine picker's choices) and `plugin` (the outside plugin serving it, a badge). The same fields
-//! on a ready row and an unloaded stub.
+//! the Model Settings engine picker's choices), `plugin` (the outside plugin serving it, a badge) and `stream_experts`
+//! (the expert bank the Model Settings RAM split draws). The same fields on a ready row and an unloaded stub.
 
 const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const agent_budget = @import("../launch/budget.zig");
 const modality = @import("../registry/modality.zig");
 const discovery = @import("../registry/discovery.zig");
+const stub_cache = @import("../registry/stub_cache.zig");
 const gen = @import("../media_jobs/gen.zig");
 const served = @import("../engines/served.zig");
 const ane_rt = @import("../../engines/ane/rt.zig");
@@ -42,8 +43,21 @@ pub fn enginesFor(io: std.Io, allocator: std.mem.Allocator, path: []const u8, mo
         return set;
     }
     set.insert(.mlx);
-    if (modality.fromType(model_type) == null and ane_rt.available() and
-        accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
+    if (modality.fromType(model_type) == null) {
+        if (ane_rt.available() and accepts(served.table(.ane).?.probe, path)) set.insert(.ane);
+        // Listed where pinning it would load.
+        const pick = served.splashPick(io, allocator, path, "", .{
+            .setting = true,
+            .launch_on = true,
+            .ane = false,
+            .drafter = served.launchDrafter(path, null),
+            .roots = @import("../http/server.zig").launch().modelRoots(),
+        });
+        if (pick == .takes) {
+            allocator.free(pick.takes.draft);
+            set.insert(.splash);
+        }
+    }
     return set;
 }
 
@@ -52,9 +66,11 @@ fn accepts(probe: anytype, path: []const u8) bool {
     return probe(abi.span(u8, path), abi.span(u8, ""), &verdict);
 }
 
-/// `,"agent_budget":{…},"modality":"…","engines":[…],"plugin":"…"`: the budget only on a row serving chat (`chat_ctx`
-/// its advertised context, 0 when unknown), the modality only on a media row, the plugin only on an outside plugin's.
-pub fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), chat_ctx: ?u64, modality_name: ?[]const u8, engines: Engines, plugin: ?[]const u8) !void {
+/// `,"agent_budget":{…},"modality":"…","engines":[…],"plugin":"…","stream_experts":{…},"splash_draft":{…}`: the budget
+/// only on a row serving chat (`chat_ctx` its advertised context, 0 when unknown), the modality only on a media row,
+/// the plugin only on an outside plugin's, the bank only on a pack that can stream its experts, the draft only on a
+/// pack it would move to Splash.
+pub fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), chat_ctx: ?u64, modality_name: ?[]const u8, engines: Engines, plugin: ?[]const u8, bank: ?discovery.ExpertBank, draft: ?served.DraftOffer) !void {
     if (chat_ctx) |ctx| {
         var buf: [256]u8 = undefined;
         try out.print(allocator, ",\"agent_budget\":{s}", .{agent_budget.json(&buf, ctx)});
@@ -71,14 +87,19 @@ pub fn write(allocator: std.mem.Allocator, out: *std.ArrayList(u8), chat_ctx: ?u
     try out.append(allocator, ']');
     // A plugin name is [a-z0-9_] (`abi.dylib.validName`): no escaping.
     if (plugin) |p| try out.print(allocator, ",\"plugin\":\"{s}\"", .{p});
+    if (bank) |b| try out.print(allocator, ",\"stream_experts\":{{\"experts\":{d},\"row_bytes\":{d},\"scratch_bytes\":{d}}}", .{ b.experts, b.row_bytes, b.scratch_bytes });
+    // Our own constants: no escaping.
+    if (draft) |d| try out.print(allocator, ",\"splash_draft\":{{\"repo\":\"{s}\",\"license\":\"{s}\",\"bytes\":{d}}}", .{ d.repo, d.license, d.bytes });
 }
 
 /// The facts of one registry entry, its engines answered once (`LoadedModel.engines`). Registry mutex held.
 pub fn forEntry(allocator: std.mem.Allocator, io: std.Io, entry: anytype, model_type: []const u8, chat_ctx: ?u64, mlx_gguf: bool) ![]u8 {
     if (entry.engines == null) entry.engines = enginesFor(io, allocator, entry.path, model_type, mlx_gguf).bits.mask;
+    var set: Engines = .{ .bits = .{ .mask = @intCast(entry.engines.?) } };
+    if (entry.engine) |eng| if (eng.kind == .splash) set.insert(.splash);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), .{ .bits = .{ .mask = @intCast(entry.engines.?) } }, outside.servingName(io, entry.path));
+    try write(allocator, &out, chat_ctx, modalityName(io, entry.path, model_type), set, outside.servingName(io, entry.path), stub_cache.peek(io, entry.path).expert_bank, entry.splash_offer);
     return out.toOwnedSlice(allocator);
 }
 
@@ -92,14 +113,28 @@ test "write: the budget on chat rows, the modality on media rows, the engines on
     var two = Engines.empty;
     two.insert(.ane);
     two.insert(.mlx);
-    try write(t.allocator, &out, 24576, null, two, null);
+    try write(t.allocator, &out, 24576, null, two, null, null, null);
     try t.expectEqualStrings(",\"agent_budget\":{\"context\":24576,\"output\":12288,\"compaction_reserve\":6144,\"too_small_for\":{\"claude\":65536,\"opencode\":32768}},\"engines\":[\"mlx\",\"ane\"]", out.items);
     out.clearRetainingCapacity();
-    try write(t.allocator, &out, null, "3d", Engines.initOne(.mlx), "toy_3d");
+    try write(t.allocator, &out, null, "3d", Engines.initOne(.mlx), "toy_3d", null, null);
     try t.expectEqualStrings(",\"modality\":\"3d\",\"engines\":[\"mlx\"],\"plugin\":\"toy_3d\"", out.items);
     out.clearRetainingCapacity();
-    try write(t.allocator, &out, 0, null, Engines.empty, null);
+    try write(t.allocator, &out, 0, null, Engines.empty, null, null, null);
     try t.expectEqualStrings(",\"agent_budget\":{\"context\":32768,\"output\":8192,\"compaction_reserve\":8192,\"too_small_for\":{\"claude\":65536}},\"engines\":[]", out.items);
+}
+
+test "write: a pack that can stream its experts carries the bank's sizes" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    try write(t.allocator, &out, null, null, Engines.initOne(.mlx), null, .{ .experts = 384, .row_bytes = 752_025_600, .scratch_bytes = 902_430_720 }, null);
+    try t.expectEqualStrings(",\"engines\":[\"mlx\"],\"stream_experts\":{\"experts\":384,\"row_bytes\":752025600,\"scratch_bytes\":902430720}", out.items);
+}
+
+test "write: a pack that lacks only its Splash draft names the repo, its license and its size" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t.allocator);
+    try write(t.allocator, &out, null, null, Engines.initOne(.mlx), null, null, .{ .repo = "org/draft", .license = "Apache 2.0", .bytes = 790 });
+    try t.expectEqualStrings(",\"engines\":[\"mlx\"],\"splash_draft\":{\"repo\":\"org/draft\",\"license\":\"Apache 2.0\",\"bytes\":790}", out.items);
 }
 
 test "modalityName: the capability spelling, audio split by the route its backend serves" {

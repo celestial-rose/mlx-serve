@@ -373,9 +373,19 @@ pub const Model = struct {
                     loop_blocks = n_blocks;
                 } else {
                     // Materialize the axis-2 slice once per pass so `pre_kernel` sees a dense bank on every visit.
-                    bank = try g.contiguous(try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
-                    bank_partial = try layers.passOutput(g, &w.body, h);
+                    const old_bank = bank;
+                    const old_bank_partial = bank_partial;
+                    const old_blocks = blocks;
+                    {
+                        var bg = g.scope();
+                        defer bg.deinit();
+                        bank = try g.keep(try bg.contiguous(try bg.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks)));
+                        bank_partial = try g.keep(try layers.passOutput(&bg, &w.body, h));
+                    }
+                    if (old_bank.ctx != null) g.drop(old_bank);
+                    if (old_bank_partial.ctx != null) g.drop(old_bank_partial);
                     if (h.ctx != loop_in.ctx) g.drop(h);
+                    if (old_blocks) |ob| if (loop_stack == null or ob.ctx != loop_stack.?.ctx) g.drop(ob);
                     h = loop_in;
                     blocks = loop_stack;
                     n_blocks = loop_blocks;
@@ -399,8 +409,10 @@ pub const Model = struct {
             const old = h;
             h = try g.keep(out.h);
             if (out.blocks) |stack| {
+                const old_blocks = blocks;
                 blocks = try g.keep(stack);
                 n_blocks += 1;
+                if (old_blocks) |ob| if (loop_stack == null or ob.ctx != loop_stack.?.ctx) g.drop(ob);
             }
             if (old.ctx != loop_in.ctx) g.drop(old);
             try run.capture(g, @intCast(v), h);
@@ -408,21 +420,55 @@ pub const Model = struct {
                 if (at.pass == lc.ref_pass - 1) {
                     ref_h = try g.keep(h);
                     if (lc.mode == .hidden) {
-                        if (n_blocks > loop_blocks + 1) ref_bank = try g.keep(try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
+                        if (n_blocks > loop_blocks + 1) {
+                            var rg = g.scope();
+                            defer rg.deinit();
+                            ref_bank = try g.keep(try rg.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
+                        }
                     } else if (blocks) |bk| {
                         ref_blocks = try g.keep(bk);
                     }
                 }
-                if (lc.mode == .hidden and lc.omega > 0 and at.pass == cfg.passes - 1) {
-                    const old_h = h;
-                    h = try loopcdHidden(g, h, ref_h, lc.omega);
-                    if (old_h.ctx != loop_in.ctx) g.drop(old_h);
-                    if (ref_bank.ctx != null and n_blocks > loop_blocks + 1) {
-                        const prefix = try g.sliceAxis(blocks.?, 2, 0, loop_blocks + 1);
-                        const cur_bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
-                        const guided_bank = try layers.passOutput(g, &w.body, try loopcdExtrapolateF32(g, cur_bank, ref_bank, lc.omega));
-                        blocks = try g.concat(&.{ prefix, guided_bank }, 2);
+                if (lc.mode == .hidden and at.pass == cfg.passes - 1) {
+                    if (lc.omega > 0) {
+                        const old_h = h;
+                        {
+                            var hg = g.scope();
+                            defer hg.deinit();
+                            h = try g.keep(try loopcdHidden(&hg, h, ref_h, lc.omega));
+                        }
+                        if (old_h.ctx != loop_in.ctx) g.drop(old_h);
+                        if (ref_bank.ctx != null and n_blocks > loop_blocks + 1) {
+                            const old_blocks = blocks;
+                            {
+                                var cg = g.scope();
+                                defer cg.deinit();
+                                const prefix = try cg.sliceAxis(blocks.?, 2, 0, loop_blocks + 1);
+                                const cur_bank = try cg.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
+                                const guided_bank = try layers.passOutput(&cg, &w.body, try loopcdExtrapolateF32(&cg, cur_bank, ref_bank, lc.omega));
+                                blocks = try g.keep(try cg.concat(&.{ prefix, guided_bank }, 2));
+                            }
+                            if (old_blocks) |ob| if (loop_stack == null or ob.ctx != loop_stack.?.ctx) g.drop(ob);
+                        }
                     }
+                    if (ref_h.ctx != null) {
+                        g.drop(ref_h);
+                        ref_h = .{};
+                    }
+                    if (ref_bank.ctx != null) {
+                        g.drop(ref_bank);
+                        ref_bank = .{};
+                    }
+                }
+            }
+            if (cfg.core() > 0 and at.layer == cfg.core_end - 1 and at.pass == cfg.passes - 1) {
+                if (bank.ctx != null) {
+                    g.drop(bank);
+                    bank = .{};
+                }
+                if (bank_partial.ctx != null) {
+                    g.drop(bank_partial);
+                    bank_partial = .{};
                 }
             }
             try run.cadence(v, cfg.cacheEntries(), h);
@@ -463,7 +509,11 @@ pub const Model = struct {
                 c.g = g;
                 const old_r = rh;
                 rh = try g.keep(post.h);
-                if (post.blocks) |stack| rblocks = try g.keep(stack);
+                if (post.blocks) |stack| {
+                    const old_rblocks = rblocks;
+                    rblocks = try g.keep(stack);
+                    if (old_rblocks) |ob| g.drop(ob);
+                }
                 g.drop(old_r);
                 try run.cadence(v_ref, cfg.cacheEntries(), rh);
             }
@@ -1694,6 +1744,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (!abi.declaresMode(.{ .batches_decode = config.fusedOn() }, f.mode)) return abi.Verdict.refuse(.unsupported, "forward mode not declared");
     kernels.setHost(m.host);
     // The request's adapter (`--lora-module` alias, the engine stamps `Forward.adapter_id`): its
     // 1-based position on the layers' refs (0 = none), read once here. An unknown id refuses — it
@@ -2339,8 +2390,12 @@ const BufferSplit = sdk_host.BufferSplit;
 
 /// Whether the bundled drafter loads: with the kernels on (only they serve a verify) and on an Apple9+ GPU (M3 on) or
 /// an unknown one. On an M1 a few-row verify costs so much more than a step that drafted decode ran under serial.
+/// M2 (gen 14) drafts only under `MLX_SERVE_INKLING2_DRAFT=1`: it wins on repetitive text and loses on prose.
 fn draftsOn(gen: u32, fused: bool) bool {
-    return fused and (gen == 0 or gen >= 15);
+    if (!fused) return false;
+    if (gen == 0 or gen >= 15) return true;
+    if (gen == 14) return env.one(.MLX_SERVE_INKLING2_DRAFT);
+    return false;
 }
 
 fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
@@ -2676,6 +2731,15 @@ test "inkling2: the bundled drafter loads on Apple9 and later only" {
     for ([_]u32{ 13, 14 }) |g| try std.testing.expect(!draftsOn(g, true));
     for ([_]u32{ 0, 15, 16, 17 }) |g| try std.testing.expect(draftsOn(g, true));
     try std.testing.expect(!draftsOn(17, false));
+}
+
+test "inkling2: MLX_SERVE_INKLING2_DRAFT=1 opts M2 (gen 14) in only, and never M1" {
+    const ov = env.override(.MLX_SERVE_INKLING2_DRAFT, "1");
+    defer ov.restore();
+    try std.testing.expect(draftsOn(14, true));
+    try std.testing.expect(!draftsOn(13, true));
+    try std.testing.expect(!draftsOn(14, false));
+    try std.testing.expect(draftsOn(15, true));
 }
 
 // Bar: a GPU that loads no drafter keeps no drafter context, so its memory plan holds no bytes a token for one.
