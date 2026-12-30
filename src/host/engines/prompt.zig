@@ -2,13 +2,95 @@
 //! else by the host's Jinja over the GGUF's embedded template (llama.cpp), tokenized by the engine.
 
 const std = @import("std");
+const abi = @import("../../abi/engine.zig");
 const log = @import("../../sdk/util/log.zig");
 const Served = @import("served.zig").Served;
 const types = @import("../chat/types.zig");
 const render = @import("../chat/render.zig");
+const serialize = @import("../chat/serialize.zig");
 const Message = types.Message;
 const ChatConfig = types.ChatConfig;
 
+/// Unique sentinel injected for each image part when rendering for an engine with `Caps.images` (llama.cpp mtmd).
+pub const MEDIA_MARKER = "\x1e__MLX_ENGINE_MEDIA__\x1e";
+
+pub const EncodedWithImages = struct {
+    prompt_ids: []u32,
+    media: []abi.Media,
+};
+
+/// Render `messages` with `MEDIA_MARKER` in place of each image, split around the markers, tokenize each text
+/// segment with `s.tokenize`, and return concatenated token ids plus `abi.Media` descriptors positioned at the
+/// exact token offsets where each image is spliced.
+pub fn encodeChatWithImages(
+    gpa: std.mem.Allocator,
+    s: *const Served,
+    chat_config: *const ChatConfig,
+    messages: []const Message,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+) !EncodedWithImages {
+    var images = std.ArrayList(types.ImageData).empty;
+    defer images.deinit(gpa);
+    for (messages) |m| {
+        for (m.images orelse &.{}) |img| {
+            if (!serialize.isImageItemStart(img)) continue;
+            try images.append(gpa, img);
+        }
+    }
+    var cfg = chat_config.*;
+    cfg.image_placeholder = MEDIA_MARKER;
+    const rendered = try render.renderChatTemplate(gpa, messages, &cfg, tools_json, tool_choice_instruction, enable_thinking, effort, continue_final);
+    defer gpa.free(rendered);
+
+    var ids = std.ArrayList(u32).empty;
+    errdefer ids.deinit(gpa);
+    var media = std.ArrayList(abi.Media).empty;
+    errdefer media.deinit(gpa);
+
+    var rest: []const u8 = rendered;
+    var img_idx: usize = 0;
+    while (std.mem.indexOf(u8, rest, MEDIA_MARKER)) |pos| {
+        if (img_idx >= images.items.len) return error.MediaPlaceholderMismatch;
+        const seg = rest[0..pos];
+        if (seg.len > 0) {
+            const seg_ids = try s.tokenize(gpa, seg, false);
+            defer gpa.free(seg_ids);
+            try ids.appendSlice(gpa, seg_ids);
+        }
+        const img = images.items[img_idx];
+        const rgb_len = @as(usize, img.width) * @as(usize, img.height) * 3;
+        if (rgb_len == 0 or img.pixels.len < rgb_len) return error.MediaPlaceholderMismatch;
+        const rgb = img.pixels[0..rgb_len];
+        var h = std.hash.Wyhash.init(0x1a0a);
+        h.update(std.mem.asBytes(&[_]u32{ img.width, img.height }));
+        h.update(rgb);
+        try media.append(gpa, .{
+            .kind = .image,
+            .at = @intCast(ids.items.len),
+            .width = img.width,
+            .height = img.height,
+            .data = abi.span(u8, rgb),
+            .hash = h.final() | 1,
+        });
+        img_idx += 1;
+        rest = rest[pos + MEDIA_MARKER.len ..];
+    }
+    if (img_idx != images.items.len) return error.MediaPlaceholderMismatch;
+    if (rest.len > 0) {
+        const tail_ids = try s.tokenize(gpa, rest, false);
+        defer gpa.free(tail_ids);
+        try ids.appendSlice(gpa, tail_ids);
+    }
+    log.info("  Multimodal ({s}): {d} image(s), {d} text tokens\n", .{ @tagName(s.kind), media.items.len, ids.items.len });
+    return .{
+        .prompt_ids = try ids.toOwnedSlice(gpa),
+        .media = try media.toOwnedSlice(gpa),
+    };
+}
 pub fn encodeChat(
     gpa: std.mem.Allocator,
     s: *const Served,

@@ -2,6 +2,7 @@
 
 const auth = @import("../http/auth.zig");
 const std = @import("std");
+const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const kv_quant = @import("../../sdk/blocks/attention/kv_quant.zig");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
@@ -68,6 +69,39 @@ pub fn nonStreamingViaScheduler(
     /// instead of grinding out a ghost generation nobody will read.
     conn: ?*Conn,
 ) !request_mod.GenerationResult {
+    return nonStreamingViaSchedulerWithEngineMedia(allocator, sch, lm, tok, prompt_ids, full_prompt, max_tokens, sampling, eos_token_ids, cached_tokens, has_tools, enable_thinking, enable_pld, enable_drafter, enable_mtp, allow_batch_mtp, timeout_ns, vision_embeddings, media, &.{}, cache_key, mrope, logprobs_n, prompt_logprobs, kv_quant_override, kv_attn_explicit, speech, conn);
+}
+
+pub fn nonStreamingViaSchedulerWithEngineMedia(
+    allocator: std.mem.Allocator,
+    sch: *Scheduler,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    prompt_ids: []const u32,
+    full_prompt: []const u32,
+    max_tokens: u32,
+    sampling: request_mod.SamplingParams,
+    eos_token_ids: []const u32,
+    cached_tokens: u32,
+    has_tools: bool,
+    enable_thinking: bool,
+    enable_pld: bool,
+    enable_drafter: bool,
+    enable_mtp: bool,
+    allow_batch_mtp: bool,
+    timeout_ns: u64,
+    vision_embeddings: ?mlx.mlx_array,
+    media: []const MediaSpan,
+    engine_media: []const abi.Media,
+    cache_key: u64,
+    mrope: MropeData,
+    logprobs_n: u32,
+    prompt_logprobs: bool,
+    kv_quant_override: ?kv_quant.KVQuantConfig,
+    kv_attn_explicit: ?bool,
+    speech: ?SpeechRequest,
+    conn: ?*Conn,
+) !request_mod.GenerationResult {
     const kv_attn = resolveKvAttnFlags(lm.config.?, kv_attn_explicit, prompt_ids.len, kv_quant_override);
     const running = try mlx_engine.Running.submit(sch, .{
         .model = lm,
@@ -96,6 +130,7 @@ pub fn nonStreamingViaScheduler(
         .kv_attn_verify_fused = kv_attn.verify_fused,
         .vision_embeddings = vision_embeddings,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
         .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
         .client = if (conn) |c| c.client else .other,

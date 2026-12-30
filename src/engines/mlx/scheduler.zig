@@ -587,7 +587,7 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
             if (slot.holds_session) releaseSessionLocked(self, slot);
             return err;
         };
-        engine_requests.submit(slot, e) catch |err| {
+        engine_requests.submit(slot, e, params.engine_media) catch |err| {
             _ = self.offloaded.pop();
             if (slot.holds_session) releaseSessionLocked(self, slot);
             return err;

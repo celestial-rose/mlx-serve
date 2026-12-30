@@ -2,8 +2,10 @@
 
 const std = @import("std");
 const wav = @import("../../sdk/media/wav.zig");
+const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const chat_mod = @import("../chat/chat.zig");
+const engine_prompt = @import("../engines/prompt.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const radio_vision = @import("../../plugins/nemotron_h/radio_vision.zig");
 const vision_mod = @import("../../abi/mlx_handles.zig");
@@ -168,6 +170,9 @@ pub const MropeData = struct {
 pub const MultimodalPrompt = struct {
     embeddings: ?mlx.mlx_array = null,
     media: []MediaSpan = &.{},
+    /// Raw RGB8 image payloads for an offloaded engine (`Caps.images`, e.g. llama.cpp mtmd).
+    /// Pixels are borrowed from the handler's `RequestMedia`; only the slice header is owned here.
+    engine_media: []abi.Media = &.{},
     mrope: MropeData = .{},
     /// Soft-token rows in `embeddings`.
     rows: usize = 0,
@@ -180,6 +185,7 @@ pub const MultimodalPrompt = struct {
     pub fn deinit(self: *MultimodalPrompt, allocator: std.mem.Allocator) void {
         if (self.embeddings) |e| _ = mlx.mlx_array_free(e);
         allocator.free(self.media);
+        allocator.free(self.engine_media);
         if (self.mrope.pos) |p| allocator.free(p);
         self.* = .{};
     }
@@ -191,6 +197,44 @@ pub fn prepareMultimodalPrompt(allocator: std.mem.Allocator, lm: *LoadedModel, c
     const items = try collectMediaItems(allocator, messages);
     defer allocator.free(items);
     return prepareMultimodalItems(allocator, lm, config, items, prompt_ids);
+}
+
+/// Prepare an offloaded engine's multimodal prompt (llama.cpp mtmd) when `messages` contain images.
+/// No-op when `messages` have no images (keeps `prompt_ids` unchanged). Rejects video/audio on image-only engines.
+pub fn prepareEngineMultimodalPrompt(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    chat_config: *const chat_mod.ChatConfig,
+    messages: []const chat_mod.Message,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+    prompt_ids: *[]u32,
+) !MultimodalPrompt {
+    const items = try collectMediaItems(allocator, messages);
+    defer allocator.free(items);
+    if (items.len == 0) return .{};
+    for (items) |it| {
+        if (it == .video) return error.VideoUnsupported;
+        if (it == .audio) return error.MediaPlaceholderMismatch;
+    }
+    const eng = lm.engine orelse return error.MediaPlaceholderMismatch;
+    const res = try engine_prompt.encodeChatWithImages(
+        allocator,
+        eng,
+        chat_config,
+        messages,
+        tools_json,
+        tool_choice_instruction,
+        enable_thinking,
+        effort,
+        continue_final,
+    );
+    allocator.free(prompt_ids.*);
+    prompt_ids.* = res.prompt_ids;
+    return .{ .engine_media = res.media };
 }
 
 /// `prepareMultimodalPrompt` for items a caller already put in placeholder order.

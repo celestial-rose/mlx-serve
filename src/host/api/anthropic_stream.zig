@@ -12,6 +12,7 @@ const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const log = @import("../../sdk/util/log.zig");
 const responses_mod = @import("responses/model.zig");
 const MediaSpan = @import("../../sdk/kv/media_span.zig").MediaSpan;
+const abi = @import("../../abi/engine.zig");
 const mlx_engine = @import("../engines/mlx.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -81,6 +82,7 @@ pub fn handleAnthropicStreaming(
     allow_batch_mtp: bool,
     vision_embeddings: ?mlx.mlx_array,
     media: []const MediaSpan,
+    engine_media: []const abi.Media,
     mrope: MropeData,
     cache_key: u64,
     /// Wave 1.A: per-request KV-quant override.
@@ -141,6 +143,7 @@ pub fn handleAnthropicStreaming(
         .logprobs_n = 0,
         .vision_embeddings = slot_ve_anth,
         .media = media,
+        .engine_media = engine_media,
         .cache_key = cache_key,
         .client = stream.client,
         .priority = stream.priority,

@@ -12,6 +12,8 @@ pub const Settings = struct {
     ubatch: u32 = 0,
     /// Draft tokens per MTP round when the model ships a head; 0 = off.
     mtp_drafts: u32 = 2,
+    /// Auto-load an `mmproj-*.gguf` vision projector beside the model when present.
+    load_vision: bool = true,
 };
 
 /// KV quant for the llama.cpp engine. Mapped from the CLI flag onto ggml types;

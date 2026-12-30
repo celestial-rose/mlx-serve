@@ -18,7 +18,7 @@ const TokenTable = @import("../own_thread/token_table.zig").TokenTable;
 const logits = @import("../own_thread/logits.zig");
 const load = @import("load.zig");
 const policy = @import("policy.zig");
-
+const ffi = @import("ffi.zig");
 const Book = book_mod.Book;
 const Req = book_mod.Req;
 const Reason = book_mod.Reason;
@@ -82,7 +82,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             file_bytes: u64,
             thread: std.Thread = undefined,
             batched_logged: bool = false,
-            startup_buf: [96]u8 = undefined,
+            startup_buf: [128]u8 = undefined,
         };
 
         /// A request decoding on a sequence: the token it drew last round, not yet emitted nor fed, with its logprob
@@ -93,6 +93,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             seq: *B.LlamaSeq,
             next: i32,
             rng: u64,
+            has_media: bool = false,
             history: logits.History = .{},
             raw: []f32 = &.{},
             top: []abi.Bias = &.{},
@@ -191,6 +192,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                     .penalties = true,
                     .logit_bias = true,
                     .logprobs = true,
+                    .images = opened.engine.hasVision(),
                     .owns_tokenizer = true,
                     .batches = seqs > 1,
                     .drafts = opened.ctx.mtpDrafts() > 0,
@@ -202,7 +204,11 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             };
             errdefer gpa.free(st.eos);
             st.thread = try std.Thread.spawn(.{}, work, .{st});
-            const startup = std.fmt.bufPrint(&st.startup_buf, "llama.cpp: {d} sequences x {d} tokens, {d} MTP drafts", .{ seqs, n_ctx, opened.ctx.mtpDrafts() }) catch "";
+            const startup = std.fmt.bufPrint(
+                &st.startup_buf,
+                "llama.cpp: {d} sequences x {d} tokens, {d} MTP drafts{s}",
+                .{ seqs, n_ctx, opened.ctx.mtpDrafts(), if (opened.engine.hasVision()) ", vision" else "" },
+            ) catch "";
             info.* = .{
                 .name = abi.span(u8, "llama.cpp"),
                 .version = abi.span(u8, build_options.llama_tag),
@@ -302,11 +308,27 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             const seq = &st.ctx.seqs[policy.pickSeq(st.ctx.seqs, prompt).?]; // a free one: fewer live than seqs
             seq.busy = true;
             seq.last_used_ns = @intCast(book_mod.nowNs());
-            var l: Live = .{ .r = r, .seq = seq, .next = 0, .rng = r.seed() };
+            var l: Live = .{ .r = r, .seq = seq, .next = 0, .rng = r.seed(), .has_media = r.media.len > 0 };
             l.top = gpa.alloc(abi.Bias, r.logprobs) catch return end(st, &l, .failed, "OutOfMemory");
             if (l.shaped() and r.logprobs > 0) l.raw = gpa.alloc(f32, st.tokens.pieces.len) catch return end(st, &l, .failed, "OutOfMemory");
-            const cached = seq.syncWithFallback(prompt) catch |err| return end(st, &l, .failed, @errorName(err));
-            if (r.prefilled(@intCast(@max(cached, 0)))) |why| return end(st, &l, why, "");
+            if (r.media.len > 0) {
+                var imgs: std.ArrayList(ffi.Image) = .empty;
+                defer imgs.deinit(gpa);
+                for (r.media) |m| {
+                    if (m.kind != .image) continue;
+                    imgs.append(gpa, .{
+                        .at = @intCast(m.at),
+                        .width = m.width,
+                        .height = m.height,
+                        .rgb = m.data.ptr,
+                    }) catch return end(st, &l, .failed, "OutOfMemory");
+                }
+                const total_toks = seq.syncMedia(prompt, imgs.items) catch |err| return end(st, &l, .failed, @errorName(err));
+                if (r.prefilledWithCount(0, total_toks)) |why| return end(st, &l, why, "");
+            } else {
+                const cached = seq.syncWithFallback(prompt) catch |err| return end(st, &l, .failed, @errorName(err));
+                if (r.prefilled(@intCast(@max(cached, 0)))) |why| return end(st, &l, why, "");
+            }
             l.next = l.draw() catch |err| return end(st, &l, .failed, @errorName(err));
             live.append(gpa, l) catch return end(st, &l, .failed, "OutOfMemory");
         }
@@ -343,7 +365,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             if (n == 0) return;
 
             const first = &live.items[0];
-            const drafts = if (first.onHost()) 0 else policy.draftsThisTick(n, st.ctx.mtpDrafts(), first.r.max_tokens - first.r.emitted);
+            const drafts = if (first.onHost() or first.has_media) 0 else policy.draftsThisTick(n, st.ctx.mtpDrafts(), first.r.max_tokens - first.r.emitted);
             if (drafts > 0) {
                 var buf: [policy.max_drafts + 1]i32 = undefined;
                 const got = first.seq.specStep(first.next, drafts, sampling(first.r), &first.rng, &buf) catch |err| return endAt(st, live, 0, .failed, @errorName(err));
@@ -419,6 +441,9 @@ const FakeBridge = struct {
         pub fn nVocab(_: *LlamaEngine) i32 {
             return vocab;
         }
+        pub fn hasVision(_: *LlamaEngine) bool {
+            return false;
+        }
         pub fn tokenizeText(_: *LlamaEngine, a: std.mem.Allocator, text: []const u8, add_special: bool) ![]i32 {
             const ids = try a.alloc(i32, text.len + @intFromBool(add_special));
             if (add_special) ids[0] = 1;
@@ -474,6 +499,10 @@ const FakeBridge = struct {
             s.resident.shrinkRetainingCapacity(common);
             try s.resident.appendSlice(testing.allocator, p[common..]);
             return @intCast(common);
+        }
+        pub fn syncMedia(s: *LlamaSeq, p: []const i32, _: []const ffi.Image) !u32 {
+            s.resident.clearRetainingCapacity();
+            return @intCast(p.len);
         }
         /// The argmax of the row `logits` handed out (reshaped or not), else of a fresh one.
         pub fn sample(s: *LlamaSeq, _: Sampling, _: *u64) i32 {

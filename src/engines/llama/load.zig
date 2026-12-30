@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const model_discovery = @import("../../host/registry/discovery.zig");
+const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const log = @import("../../sdk/util/log.zig");
 const ffi = @import("ffi.zig");
 
@@ -23,12 +24,16 @@ pub fn open(comptime bridge: type, io: std.Io, gpa: std.mem.Allocator, path: []c
     const mtp_path: ?[]u8 = if (s.mtp_drafts > 0) model_discovery.findLlamaMtpSidecar(io, gpa, path) else null;
     defer if (mtp_path) |p| gpa.free(p);
     if (mtp_path) |p| log.info("[llama] MTP draft head: {s}\n", .{p});
+    const mmproj_path: ?[]u8 = if (s.load_vision) gguf_files.findVisionSidecar(io, gpa, path) else null;
+    defer if (mmproj_path) |p| gpa.free(p);
+    if (mmproj_path) |p| log.info("[llama] vision projector: {s}\n", .{p});
     const engine = try bridge.LlamaEngine.open(gpa, path, .{
         .mtp_path = mtp_path,
         .load_mtp = s.mtp_drafts > 0,
+        .mmproj_path = mmproj_path,
     });
     errdefer engine.close();
-    log.info("[llama] engine ready (EOS={d}, n_vocab={d})\n", .{ engine.eosToken(), engine.nVocab() });
+    log.info("[llama] engine ready (EOS={d}, n_vocab={d}, vision={})\n", .{ engine.eosToken(), engine.nVocab(), engine.hasVision() });
 
     const ctx = try engine.createContext(.{
         .ctx_size = @intCast(ctx_size),

@@ -14,6 +14,7 @@ pub extern fn mlx_llama_open(
     n_gpu_layers: i32,
     mtp_path: ?[*:0]const u8,
     load_mtp: bool,
+    mmproj_path: ?[*:0]const u8,
     err: ?[*]u8,
     errlen: usize,
 ) ?*Engine;
@@ -23,6 +24,7 @@ pub extern fn mlx_llama_eos_token(e: *Engine) i32;
 pub extern fn mlx_llama_is_eog(e: *Engine, token: i32) bool;
 pub extern fn mlx_llama_n_vocab(e: *Engine) i32;
 pub extern fn mlx_llama_has_mtp(e: *Engine) bool;
+pub extern fn mlx_llama_has_vision(e: *Engine) bool;
 
 pub extern fn mlx_llama_tokenize(
     e: *Engine,
@@ -72,6 +74,23 @@ pub extern fn mlx_llama_ctx_mtp_drafts(c: *Ctx) i32;
 pub extern fn mlx_llama_seq_logits(c: *Ctx, seq: i32) ?[*]f32;
 
 pub extern fn mlx_llama_seq_prefill(c: *Ctx, seq: i32, tokens: [*]const i32, n_tokens: i32, err: ?[*]u8, errlen: usize) i32;
+pub const Image = extern struct {
+    at: i32,
+    width: u32,
+    height: u32,
+    rgb: [*]const u8,
+};
+pub extern fn mlx_llama_seq_prefill_media(
+    c: *Ctx,
+    seq: i32,
+    tokens: [*]const i32,
+    n_tokens: i32,
+    images: [*]const Image,
+    n_images: i32,
+    out_prompt_tokens: ?*i32,
+    err: ?[*]u8,
+    errlen: usize,
+) i32;
 pub extern fn mlx_llama_step(c: *Ctx, seqs: [*]const i32, tokens: [*]const i32, n: i32, err: ?[*]u8, errlen: usize) i32;
 pub extern fn mlx_llama_seq_trim(c: *Ctx, seq: i32, n_keep: i32) i32;
 pub extern fn mlx_llama_seq_reset(c: *Ctx, seq: i32) void;

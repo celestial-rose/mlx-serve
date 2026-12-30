@@ -87,6 +87,7 @@ const formatTimingsObject = @import("../format.zig").formatTimingsObject;
 const parseKvQuantOverride = @import("../sampling.zig").parseKvQuantOverride;
 const MultimodalPrompt = @import("../../media/encode.zig").MultimodalPrompt;
 const prepareMultimodalPrompt = @import("../../media/encode.zig").prepareMultimodalPrompt;
+const prepareEngineMultimodalPrompt = @import("../../media/encode.zig").prepareEngineMultimodalPrompt;
 const multimodalFailure = @import("../../media/encode.zig").multimodalFailure;
 const visionPreprocFromConfig = @import("../../media/prepare.zig").visionPreprocFromConfig;
 const appendImageUrlContent = @import("../../media/request_media.zig").appendImageUrlContent;
@@ -617,7 +618,7 @@ fn handleResponsesInner(
         }
     }
 
-    if (lm.vision_encoder == null) {
+    if (!lm.hasVision()) {
         if (mediaRejectReason(pi.messages.items, false)) |reason| {
             log.warn("POST /v1/responses -> 400 ({s})\n", .{reason});
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
@@ -671,6 +672,14 @@ fn handleResponsesInner(
     defer mm.deinit(allocator);
     if (lm.vision_encoder != null) {
         mm = prepareMultimodalPrompt(allocator, lm, config, pi.messages.items, &prompt_ids_raw) catch |err| {
+            allocator.free(prompt_ids_raw);
+            const f = multimodalFailure(err);
+            log.warn("POST /v1/responses -> {d} ({s})\n", .{ f.code, @errorName(err) });
+            try sendErrorResponse(allocator, stream, f.status, f.kind, f.message, f.code);
+            return;
+        };
+    } else if (lm.engineHasImages()) {
+        mm = prepareEngineMultimodalPrompt(allocator, lm, chat_config, pi.messages.items, active_tools_json, active_tool_choice_instruction, enable_thinking, effort_word, false, &prompt_ids_raw) catch |err| {
             allocator.free(prompt_ids_raw);
             const f = multimodalFailure(err);
             log.warn("POST /v1/responses -> {d} ({s})\n", .{ f.code, @errorName(err) });
@@ -943,6 +952,7 @@ fn handleResponsesInner(
             .mtp_depth = lm.mtp_depth,
             .vision_embeddings = slot_ve_resp,
             .media = mm.media,
+            .engine_media = mm.engine_media,
             .cache_key = cache_key,
             .client = stream.client,
             .priority = stream.priority,
@@ -1263,7 +1273,7 @@ fn handleResponsesInner(
         const slot_mrope = mm.mrope;
         mm.mrope = .{};
         // Propagates to `handleResponses`' one error arm, shared with the streaming half.
-        result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream);
+        result = try @import("../submit.zig").nonStreamingViaSchedulerWithEngineMedia(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, mm.media, mm.engine_media, cache_key, slot_mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream);
     }
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);

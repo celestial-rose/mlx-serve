@@ -374,6 +374,20 @@ pub const LoadedModel = struct {
         return e.caps().owns_template;
     }
 
+    /// True when the model can accept image inputs (either via an MLX vision encoder or an embedded engine such as llama.cpp mtmd).
+    pub fn hasVision(self: *const LoadedModel) bool {
+        if (self.vision_encoder != null) return true;
+        if (self.engine) |e| return e.caps().images;
+        return false;
+    }
+
+    /// True when vision is served by an offloaded engine (e.g. llama.cpp mtmd) rather than the MLX vision encoder.
+    pub fn engineHasImages(self: *const LoadedModel) bool {
+        if (self.vision_encoder != null) return false;
+        const e = self.engine orelse return false;
+        return e.caps().images;
+    }
+
     /// Served by a GGUF engine (llama.cpp): it reads its mmapped file and allocates outside MLX.
     pub fn servesGguf(self: *const LoadedModel) bool {
         const e = self.engine orelse return false;

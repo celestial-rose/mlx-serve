@@ -7,7 +7,8 @@
 #include "llama_shim.h"
 
 #include "llama.h"
-
+#include "mtmd.h"
+#include "mtmd-helper.h"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -26,8 +27,13 @@ struct mlx_llama_engine {
     struct llama_model *model;
     struct llama_model *mtp_model; // the sidecar head; NULL when the trunk carries its own
     const struct llama_vocab *vocab;
+    mtmd_context *mtmd;            // multimodal vision projector; NULL when text-only
     bool has_mtp;
+    bool has_vision;
 };
+
+static constexpr int32_t OUT_NONE = -2;
+static constexpr int32_t OUT_LAST = -1;
 
 namespace {
 struct Row {
@@ -49,7 +55,8 @@ struct mlx_llama_ctx {
     int32_t mtp_drafts;
     size_t n_embd_h;              // width of a NextN hidden row
     std::vector<llama_pos> pos;   // tokens in each sequence's KV
-    std::vector<int32_t> out_idx; // batch row holding each sequence's logits, -1 none
+    std::vector<int32_t> out_idx; // batch row holding each sequence's logits, OUT_NONE none, OUT_LAST last
+    std::vector<bool> seq_mtp_ok; // true when MTP head tracks this sequence (false on media sequences)
     std::vector<float> pending_h; // per sequence: the target hidden at its last KV position
     std::vector<float> draft_h;   // the head's hidden, fed to its next draft step
     std::vector<llama_token> drafts;
@@ -69,6 +76,7 @@ static void log_to_mlx_serve(enum ggml_log_level level, const char *text, void *
 
 static void backend_init_once(void) {
     llama_log_set(log_to_mlx_serve, nullptr);
+    mtmd_helper_log_set(log_to_mlx_serve, nullptr);
     llama_backend_init();
     // The Linux and Windows releases load their backends (CUDA, CPU) as plugins,
     // which ggml looks for beside the executable; ours sit beside libllama.
@@ -101,7 +109,7 @@ static void copy_err(char *err, size_t errlen, const char *msg) {
 extern "C" {
 
 mlx_llama_engine *mlx_llama_open(const char *gguf_path, int32_t n_gpu_layers, const char *mtp_path,
-                                 bool load_mtp, char *err, size_t errlen) {
+                                 bool load_mtp, const char *mmproj_path, char *err, size_t errlen) {
     std::call_once(g_backend_once, backend_init_once);
 
     struct llama_model_params mp = llama_model_default_params();
@@ -121,9 +129,23 @@ mlx_llama_engine *mlx_llama_open(const char *gguf_path, int32_t n_gpu_layers, co
         hp.load_mtp = true; // the head IS the NextN tensors, skipped otherwise
         mtp_model = llama_model_load_from_file(mtp_path, hp);
     }
+    // A vision projector that does not load costs vision, never text serving.
+    mtmd_context *mctx = NULL;
+    if (mmproj_path) {
+        struct mtmd_context_params mparams = mtmd_context_params_default();
+        mparams.use_gpu = (n_gpu_layers > 0);
+        mparams.print_timings = false;
+        mparams.warmup = false;
+        mctx = mtmd_init_from_file(mmproj_path, model, mparams);
+        if (mctx && !mtmd_support_vision(mctx)) {
+            mtmd_free(mctx);
+            mctx = NULL;
+        }
+    }
 
     mlx_llama_engine *e = (mlx_llama_engine *)calloc(1, sizeof(*e));
     if (!e) {
+        if (mctx) mtmd_free(mctx);
         if (mtp_model) llama_model_free(mtp_model);
         llama_model_free(model);
         copy_err(err, errlen, "out of memory allocating engine");
@@ -132,13 +154,16 @@ mlx_llama_engine *mlx_llama_open(const char *gguf_path, int32_t n_gpu_layers, co
     e->model = model;
     e->mtp_model = mtp_model;
     e->vocab = llama_model_get_vocab(model);
+    e->mtmd = mctx;
     e->has_mtp = mtp_model ? llama_model_n_layer_nextn(mtp_model) > 0
                            : mp.load_mtp && llama_model_n_layer_nextn(model) > 0;
+    e->has_vision = (mctx != NULL);
     return e;
 }
 
 void mlx_llama_close(mlx_llama_engine *e) {
     if (!e) return;
+    if (e->mtmd) mtmd_free(e->mtmd);
     if (e->mtp_model) llama_model_free(e->mtp_model);
     if (e->model) llama_model_free(e->model);
     free(e);
@@ -158,6 +183,10 @@ int32_t mlx_llama_n_vocab(mlx_llama_engine *e) {
 
 bool mlx_llama_has_mtp(mlx_llama_engine *e) {
     return e->has_mtp;
+}
+
+bool mlx_llama_has_vision(mlx_llama_engine *e) {
+    return e->has_vision;
 }
 
 int32_t mlx_llama_tokenize(mlx_llama_engine *e, const char *text, int32_t text_len,
@@ -283,8 +312,9 @@ extern "C" mlx_llama_ctx *mlx_llama_ctx_create(mlx_llama_engine *e, const mlx_ll
     c->mtp_drafts = 0;
     c->n_embd_h = 0;
     c->pos.assign((size_t)n_seq, 0);
-    c->out_idx.assign((size_t)n_seq, -1);
+    c->out_idx.assign((size_t)n_seq, OUT_NONE);
     if (want_mtp) attach_mtp(c, cp, p->mtp_drafts, err, errlen);
+    c->seq_mtp_ok.assign((size_t)n_seq, c->dft != NULL);
     return c;
 }
 
@@ -312,7 +342,8 @@ static void seq_clear(mlx_llama_ctx *c, int32_t seq) {
         std::fill_n(c->pending_h.begin() + (ptrdiff_t)((size_t)seq * c->n_embd_h), c->n_embd_h, 0.0f);
     }
     c->pos[seq] = 0;
-    c->out_idx[seq] = -1;
+    c->out_idx[seq] = OUT_NONE;
+    c->seq_mtp_ok[seq] = (c->dft != NULL);
 }
 
 // Drop the head's KV from `p0` on, all of it when the head cannot trim partially.
@@ -331,17 +362,27 @@ static void drop_mtp(mlx_llama_ctx *c) {
     c->dbatch = NULL;
     c->dft = NULL;
     c->mtp_drafts = 0;
+    std::fill(c->seq_mtp_ok.begin(), c->seq_mtp_ok.end(), false);
 }
 
 // Pair each target row with the target hidden one position earlier (a
 // sequence's first row with the one carried from its previous batch) and decode
 // the pairs on the MTP head, so its KV covers every position the target holds.
 static int32_t mtp_catch_up(mlx_llama_ctx *c, const Row *rows, int32_t n) {
+    bool any = false;
+    for (int32_t i = 0; i < n; i++) {
+        if (c->seq_mtp_ok[rows[i].seq]) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) return 0;
     const float *h = llama_get_embeddings_nextn(c->tgt);
     if (!h) return -1;
     const size_t w = c->n_embd_h;
     llama_batch_ext_clear(c->dbatch);
     for (int32_t i = 0; i < n; i++) {
+        if (!c->seq_mtp_ok[rows[i].seq]) continue;
         const float *hrow = i > 0 && rows[i - 1].seq == rows[i].seq ? h + (size_t)(i - 1) * w
                                                                     : &c->pending_h[(size_t)rows[i].seq * w];
         const int32_t idx = llama_batch_ext_add_token(c->dbatch, rows[i].seq, rows[i].tok);
@@ -352,6 +393,7 @@ static int32_t mtp_catch_up(mlx_llama_ctx *c, const Row *rows, int32_t n) {
     const int32_t rc = llama_process(c->dft, LLAMA_PROCESS_TYPE_DECODE, c->dbatch);
     if (rc != 0) return rc;
     for (int32_t i = 0; i < n; i++) {
+        if (!c->seq_mtp_ok[rows[i].seq]) continue;
         if (i + 1 < n && rows[i + 1].seq == rows[i].seq) continue;
         memcpy(&c->pending_h[(size_t)rows[i].seq * w], h + (size_t)i * w, w * sizeof(float));
     }
@@ -368,7 +410,7 @@ static int32_t decode_rows(mlx_llama_ctx *c, const Row *rows, int32_t n, int32_t
         llama_batch_ext_set_pos(c->batch, idx, &rows[i].pos);
         if (i >= out_from) llama_batch_ext_set_output_logits(c->batch, idx, true);
     }
-    std::fill(c->out_idx.begin(), c->out_idx.end(), -1);
+    std::fill(c->out_idx.begin(), c->out_idx.end(), OUT_NONE);
     const int32_t rc = llama_process(c->tgt, LLAMA_PROCESS_TYPE_DECODE, c->batch);
     if (rc != 0) return rc;
     for (int32_t i = 0; i < n; i++) {
@@ -397,6 +439,127 @@ extern "C" int32_t mlx_llama_seq_prefill(mlx_llama_ctx *c, int32_t seq, const in
         }
         off += m;
     }
+    return 0;
+}
+
+extern "C" int32_t mlx_llama_seq_prefill_media(mlx_llama_ctx *c, int32_t seq, const int32_t *tokens, int32_t n_tokens,
+                                               const mlx_llama_image *images, int32_t n_images,
+                                               int32_t *out_prompt_tokens, char *err, size_t errlen) {
+    if (!valid_seq(c, seq)) {
+        copy_err(err, errlen, "invalid sequence");
+        return -1;
+    }
+    if (n_images <= 0) {
+        seq_clear(c, seq);
+        if (out_prompt_tokens) *out_prompt_tokens = n_tokens;
+        return mlx_llama_seq_prefill(c, seq, tokens, n_tokens, err, errlen);
+    }
+    if (!c->e->mtmd) {
+        copy_err(err, errlen, "vision projector not loaded");
+        return -1;
+    }
+
+    seq_clear(c, seq);
+    c->seq_mtp_ok[seq] = false;
+
+    // Disable NextN extraction during mtmd_helper_eval_chunks so DeepStack / M-RoPE
+    // image chunks run on a clean target context, then restore for text sequences.
+    struct NextnGuard {
+        mlx_llama_ctx *ctx;
+        bool active;
+        ~NextnGuard() {
+            if (active && ctx->dft) llama_set_embeddings_nextn(ctx->tgt, true, false);
+        }
+    } guard{ c, c->dft != NULL };
+    if (guard.active) llama_set_embeddings_nextn(c->tgt, false, false);
+
+    const char *marker = mtmd_get_marker(c->e->mtmd);
+    if (!marker) marker = mtmd_default_marker();
+    const mtmd_input_text marker_text = { marker, strlen(marker), false, true };
+
+    int32_t cursor = 0;
+    int32_t total_tokens = 0;
+
+    auto prefill_text_slice = [&](int32_t start, int32_t end, bool want_last_logit) -> bool {
+        int32_t off = start;
+        while (off < end) {
+            const int32_t m = std::min(end - off, c->n_batch);
+            c->rows.resize((size_t)m);
+            for (int32_t i = 0; i < m; i++) c->rows[i] = { tokens[off + i], c->pos[seq] + i, seq };
+            const int32_t out_from = (want_last_logit && off + m == end) ? (m - 1) : m;
+            if (decode_rows(c, c->rows.data(), m, out_from) != 0) return false;
+            off += m;
+        }
+        total_tokens += (end - start);
+        return true;
+    };
+
+    for (int32_t k = 0; k < n_images; k++) {
+        const mlx_llama_image &img = images[k];
+        if (img.at < cursor || img.at > n_tokens || img.width == 0 || img.height == 0 || !img.rgb) {
+            seq_clear(c, seq);
+            copy_err(err, errlen, "invalid media image descriptor");
+            return -1;
+        }
+        if (img.at > cursor) {
+            if (!prefill_text_slice(cursor, img.at, false)) {
+                seq_clear(c, seq);
+                copy_err(err, errlen, "llama_process failed during media text prefill");
+                return -1;
+            }
+            cursor = img.at;
+        }
+
+        mtmd_bitmap *bmp = mtmd_bitmap_init(img.width, img.height, img.rgb);
+        if (!bmp) {
+            seq_clear(c, seq);
+            copy_err(err, errlen, "mtmd_bitmap_init failed");
+            return -1;
+        }
+        mtmd_input_chunks *chunks = mtmd_input_chunks_init();
+        if (!chunks) {
+            mtmd_bitmap_free(bmp);
+            seq_clear(c, seq);
+            copy_err(err, errlen, "mtmd_input_chunks_init failed");
+            return -1;
+        }
+        const mtmd_bitmap *bmp_ptr = bmp;
+        const int32_t trc = mtmd_tokenize(c->e->mtmd, chunks, &marker_text, &bmp_ptr, 1);
+        if (trc != 0) {
+            mtmd_input_chunks_free(chunks);
+            mtmd_bitmap_free(bmp);
+            seq_clear(c, seq);
+            copy_err(err, errlen, "mtmd_tokenize failed");
+            return -1;
+        }
+        total_tokens += (int32_t)mtmd_helper_get_n_tokens(chunks);
+        const bool is_last_overall = (k == n_images - 1) && (cursor == n_tokens);
+        llama_pos new_n_past = c->pos[seq];
+        const int32_t erc = mtmd_helper_eval_chunks(c->e->mtmd, c->tgt, chunks, c->pos[seq], seq,
+                                                    c->n_batch, is_last_overall, &new_n_past);
+        mtmd_input_chunks_free(chunks);
+        mtmd_bitmap_free(bmp);
+        if (erc != 0) {
+            seq_clear(c, seq);
+            copy_err(err, errlen, "mtmd_helper_eval_chunks failed");
+            return -1;
+        }
+        c->pos[seq] = new_n_past;
+        if (is_last_overall) {
+            std::fill(c->out_idx.begin(), c->out_idx.end(), OUT_NONE);
+            c->out_idx[seq] = OUT_LAST;
+        }
+    }
+
+    if (cursor < n_tokens) {
+        if (!prefill_text_slice(cursor, n_tokens, true)) {
+            seq_clear(c, seq);
+            copy_err(err, errlen, "llama_process failed during media tail prefill");
+            return -1;
+        }
+    }
+
+    if (out_prompt_tokens) *out_prompt_tokens = total_tokens;
     return 0;
 }
 
@@ -431,7 +594,7 @@ extern "C" int32_t mlx_llama_seq_trim(mlx_llama_ctx *c, int32_t seq, int32_t n_k
     }
     if (c->dft) dft_trim(c, seq, n_keep);
     c->pos[seq] = n_keep;
-    c->out_idx[seq] = -1;
+    c->out_idx[seq] = OUT_NONE;
     return 0;
 }
 
@@ -487,12 +650,12 @@ static int32_t sample_row(mlx_llama_ctx *c, int32_t idx, llama_pos pos, float te
 
 extern "C" int32_t mlx_llama_seq_sample(mlx_llama_ctx *c, int32_t seq, float temperature, int32_t top_k,
                                         float top_p, float min_p, uint64_t *rng) {
-    if (!valid_seq(c, seq) || c->out_idx[seq] < 0) return -1;
+    if (!valid_seq(c, seq) || c->out_idx[seq] == OUT_NONE) return -1;
     return sample_row(c, c->out_idx[seq], c->pos[seq], temperature, top_k, top_p, min_p, rng);
 }
 
 extern "C" float *mlx_llama_seq_logits(mlx_llama_ctx *c, int32_t seq) {
-    if (!valid_seq(c, seq) || c->out_idx[seq] < 0) return nullptr;
+    if (!valid_seq(c, seq) || c->out_idx[seq] == OUT_NONE) return nullptr;
     return llama_get_logits_ith(c->tgt, c->out_idx[seq]);
 }
 
@@ -534,7 +697,7 @@ extern "C" int32_t mlx_llama_seq_spec_step(mlx_llama_ctx *c, int32_t seq, int32_
     const llama_pos pos0 = c->pos[seq];
     int32_t k = std::min(max_drafts, c->mtp_drafts);
     k = std::min(k, (int32_t)llama_n_ctx_seq(c->tgt) - pos0 - 1);
-    const int32_t n_draft = c->dft && k > 0 ? draft(c, seq, id_last, pos0, k) : 0;
+    const int32_t n_draft = c->dft && c->seq_mtp_ok[seq] && k > 0 ? draft(c, seq, id_last, pos0, k) : 0;
 
     // Verify: id_last and the drafts in one target pass, logits for every row.
     c->rows.resize((size_t)n_draft + 1);
@@ -569,11 +732,11 @@ extern "C" int32_t mlx_llama_seq_spec_step(mlx_llama_ctx *c, int32_t seq, int32_
         dft_trim(c, seq, keep);
         c->pos[seq] = keep;
     }
-    if (c->dft) {
+    if (c->dft && c->seq_mtp_ok[seq]) {
         const size_t w = c->n_embd_h;
         memcpy(&c->pending_h[(size_t)seq * w], llama_get_embeddings_nextn(c->tgt) + (size_t)accepted * w,
                w * sizeof(float));
     }
-    c->out_idx[seq] = -1;
+    c->out_idx[seq] = OUT_NONE;
     return accepted + 1;
 }

@@ -29,7 +29,9 @@ const gguf_pick = @import("../../../sdk/quant/gguf/engine_pick.zig");
 /// open at it, confirm, install, ready.
 pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const kind = served_mod.fromGguf(route.engine);
-    const settings = try std.json.Stringify.valueAlloc(sch.allocator, params.llama, .{});
+    var llama_settings = params.llama;
+    llama_settings.load_vision = !scheduler_mod.no_vision_global;
+    const settings = try std.json.Stringify.valueAlloc(sch.allocator, llama_settings, .{});
     defer sch.allocator.free(settings);
     const trained: u32 = blk: {
         var info = gguf_pick.readFromFile(sch.io, sch.allocator, route.path) catch break :blk 0;
@@ -45,7 +47,8 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     try confirmEngineContext(params, s);
     // The stub's geometry is a placeholder: the row's model maximum is the GGUF's own.
     params.config.max_position_embeddings = if (trained > 0) trained else s.info.context_window;
-    // The host renders a GGUF's embedded template through its own Jinja (tool synthesis included).
+    // Decode incoming images as raw RGB8 when the engine owns its own vision projector (mtmd).
+    if (s.caps().images) params.config.plugin_media = true;
     if (s.chatTemplate()) |tmpl| {
         const cc = params.chat_config;
         const dup = try cc.allocator.dupe(u8, tmpl);

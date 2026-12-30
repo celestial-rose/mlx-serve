@@ -17,7 +17,8 @@ pub fn pickSeq(seqs: anytype, prompt: []const i32) ?usize {
     var lru: ?usize = null;
     for (seqs, 0..) |*seq, i| {
         if (seq.busy) continue;
-        const shared = std.mem.indexOfDiff(i32, seq.resident.items, prompt) orelse prompt.len;
+        const has_media = @hasField(@TypeOf(seq.*), "has_media") and seq.has_media;
+        const shared = if (has_media) 0 else (std.mem.indexOfDiff(i32, seq.resident.items, prompt) orelse prompt.len);
         if (shared > best_shared) {
             best_shared = shared;
             best = i;

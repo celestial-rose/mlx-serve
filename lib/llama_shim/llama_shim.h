@@ -32,9 +32,10 @@ typedef struct mlx_llama_ctx mlx_llama_ctx;
 // Load a GGUF model. n_gpu_layers: layers to offload to Metal (999 = all).
 // mtp_path: an MTP draft-head GGUF to load beside the trunk, or NULL. load_mtp:
 // with no mtp_path, load the trunk's own NextN heads when it ships them.
+// mmproj_path: a multimodal vision projector GGUF (`mmproj-*.gguf`), or NULL.
 // Returns NULL on failure with `err` filled.
 mlx_llama_engine *mlx_llama_open(const char *gguf_path, int32_t n_gpu_layers, const char *mtp_path,
-                                 bool load_mtp, char *err, size_t errlen);
+                                 bool load_mtp, const char *mmproj_path, char *err, size_t errlen);
 void mlx_llama_close(mlx_llama_engine *e);
 
 int32_t mlx_llama_eos_token(mlx_llama_engine *e);
@@ -42,7 +43,8 @@ bool    mlx_llama_is_eog(mlx_llama_engine *e, int32_t token); // EOS or any end-
 int32_t mlx_llama_n_vocab(mlx_llama_engine *e);
 // True when an MTP head is loaded (the sidecar, or the trunk's own heads).
 bool    mlx_llama_has_mtp(mlx_llama_engine *e);
-
+// True when a vision projector (mtmd) is loaded and supports image input.
+bool    mlx_llama_has_vision(mlx_llama_engine *e);
 // Tokenize `text` (length `text_len`). Writes up to `out_cap` ids into `out`.
 // Returns the number of tokens written, or a negative value (= -required) when
 // `out_cap` is too small (caller re-allocates and retries). Mirrors llama_tokenize.
@@ -89,6 +91,24 @@ int32_t mlx_llama_ctx_mtp_drafts(mlx_llama_ctx *c);
 // left cleared: nothing resident).
 int32_t mlx_llama_seq_prefill(mlx_llama_ctx *c, int32_t seq, const int32_t *tokens, int32_t n_tokens,
                               char *err, size_t errlen);
+
+// One image spliced into a prompt at token offset `at` (0 <= at <= n_tokens).
+// `rgb` is RGB8 pixels (width * height * 3 bytes).
+typedef struct {
+    int32_t        at;
+    uint32_t       width;
+    uint32_t       height;
+    const uint8_t *rgb;
+} mlx_llama_image;
+
+// Reset `seq` and prefill `tokens` with `images` spliced at their token offsets
+// (monotonically non-decreasing). Encodes images via mtmd, handles M-RoPE /
+// non-causal attention automatically, and leaves logits for the final position.
+// Writes the total prompt token count (text + image embeddings) to
+// `out_prompt_tokens` when non-NULL. 0 ok, -1 on failure (`seq` left cleared).
+int32_t mlx_llama_seq_prefill_media(mlx_llama_ctx *c, int32_t seq, const int32_t *tokens, int32_t n_tokens,
+                                    const mlx_llama_image *images, int32_t n_images,
+                                    int32_t *out_prompt_tokens, char *err, size_t errlen);
 
 // One decode step for `n` sequences in ONE batch: tokens[i] goes to seqs[i] at
 // its next position, with logits for every row. 0 ok, -1 on failure.

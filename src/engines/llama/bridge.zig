@@ -39,6 +39,8 @@ pub const OpenOptions = struct {
     mtp_path: ?[]const u8 = null,
     /// Without `mtp_path`, load the trunk's own NextN heads when it ships them.
     load_mtp: bool = false,
+    /// Multimodal vision projector GGUF (`mmproj-*.gguf`) beside the model.
+    mmproj_path: ?[]const u8 = null,
 };
 
 pub const ContextOptions = struct {
@@ -65,15 +67,28 @@ pub const LlamaEngine = struct {
         errdefer allocator.free(path_z);
         const mtp_z: ?[:0]u8 = if (opts.mtp_path) |p| (allocator.dupeSentinel(u8, p, 0) catch return Error.OutOfMemory) else null;
         defer if (mtp_z) |p| allocator.free(p);
+        const mmproj_z: ?[:0]u8 = if (opts.mmproj_path) |p| (allocator.dupeSentinel(u8, p, 0) catch return Error.OutOfMemory) else null;
+        defer if (mmproj_z) |p| allocator.free(p);
 
         var err_buf: [256]u8 = undefined;
-        const raw = ffi.mlx_llama_open(path_z.ptr, opts.n_gpu_layers, if (mtp_z) |p| p.ptr else null, opts.load_mtp, &err_buf, err_buf.len);
+        const raw = ffi.mlx_llama_open(
+            path_z.ptr,
+            opts.n_gpu_layers,
+            if (mtp_z) |p| p.ptr else null,
+            opts.load_mtp,
+            if (mmproj_z) |p| p.ptr else null,
+            &err_buf,
+            err_buf.len,
+        );
         if (raw == null) {
             log.err("[llama] open failed: {s} (model={s})\n", .{ std.mem.sliceTo(&err_buf, 0), model_path });
             return Error.EngineOpenFailed;
         }
         if (opts.mtp_path) |p| if (!ffi.mlx_llama_has_mtp(raw.?)) {
             log.warn("[llama] MTP head did not load, serving without drafts: {s}\n", .{p});
+        };
+        if (opts.mmproj_path) |p| if (!ffi.mlx_llama_has_vision(raw.?)) {
+            log.warn("[llama] vision projector did not load, serving text-only: {s}\n", .{p});
         };
 
         const wrapper = allocator.create(LlamaEngine) catch {
@@ -109,6 +124,11 @@ pub const LlamaEngine = struct {
     /// An MTP head is loaded (the sidecar, or the trunk's own heads).
     pub fn hasMtp(self: *LlamaEngine) bool {
         return ffi.mlx_llama_has_mtp(self.handle);
+    }
+
+    /// A vision projector (mtmd) is loaded and supports image input.
+    pub fn hasVision(self: *LlamaEngine) bool {
+        return ffi.mlx_llama_has_vision(self.handle);
     }
 
     /// Tokenize free-form text. `add_special` controls BOS/special insertion.
@@ -332,6 +352,8 @@ pub const LlamaSeq = struct {
     last_used_ns: i64 = 0,
     /// A request is decoding on this sequence. Guarded by the scheduler's queue lock.
     busy: bool = false,
+    /// True when this sequence currently holds multimodal embeddings (prevents text prefix matching).
+    has_media: bool = false,
 
     pub fn pos(self: *LlamaSeq) i32 {
         return ffi.mlx_llama_seq_pos(self.ctx.handle, self.id);
@@ -345,9 +367,9 @@ pub const LlamaSeq = struct {
     /// exist for sampling — even when the whole prompt is already resident we
     /// back off one position.
     pub fn sync(self: *LlamaSeq, prompt_ids: []const i32) Error!i32 {
+        if (self.has_media) self.reset();
         var common = commonPrefixLen(self.resident.items, prompt_ids);
         if (common == prompt_ids.len and common > 0) common -= 1;
-
         if (common < self.resident.items.len) {
             // 1 = the tail could not be rolled back (recurrent state) and the
             // whole sequence was cleared: nothing is resident any more.
@@ -375,6 +397,34 @@ pub const LlamaSeq = struct {
     pub fn reset(self: *LlamaSeq) void {
         ffi.mlx_llama_seq_reset(self.ctx.handle, self.id);
         self.resident.clearRetainingCapacity();
+        self.has_media = false;
+    }
+
+    /// Reset and prefill a multimodal prompt (text tokens + RGB8 images at token offsets).
+    /// Returns the total prompt token count (text + image embeddings).
+    pub fn syncMedia(self: *LlamaSeq, prompt_ids: []const i32, images: []const ffi.Image) Error!u32 {
+        self.resident.clearRetainingCapacity();
+        self.has_media = false;
+        var err_buf: [256]u8 = undefined;
+        var total_tokens: i32 = 0;
+        if (ffi.mlx_llama_seq_prefill_media(
+            self.ctx.handle,
+            self.id,
+            prompt_ids.ptr,
+            @intCast(prompt_ids.len),
+            images.ptr,
+            @intCast(images.len),
+            &total_tokens,
+            &err_buf,
+            err_buf.len,
+        ) != 0) {
+            log.err("[llama] media prefill failed: {s}\n", .{std.mem.sliceTo(&err_buf, 0)});
+            self.resident.clearRetainingCapacity();
+            self.has_media = false;
+            return Error.SessionSyncFailed;
+        }
+        self.has_media = images.len > 0;
+        return @intCast(@max(total_tokens, 0));
     }
 
     /// `sync` with a one-shot defense against libllama transients (the

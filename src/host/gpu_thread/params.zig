@@ -209,6 +209,9 @@ pub const SubmitParams = struct {
     vision_embeddings: ?mlx.mlx_array = null,
     /// Media items in the prompt, for the prefix-cache key. Borrowed; the slot copies it.
     media: []const MediaSpan = &.{},
+    /// Raw media payloads (e.g. RGB8 images) for an offloaded engine (`Caps.images`, llama.cpp mtmd).
+    /// Borrowed during `Scheduler.submit`; the engine copies what it keeps synchronously in `submit`.
+    engine_media: []const abi.Media = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
     /// Optional `X-Session-Key` tag (0 = none): tags the module entries the request commits.

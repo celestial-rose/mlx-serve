@@ -2155,6 +2155,7 @@ fn withLaunchFlags(base: LoadParams, spec: SpecLoadFlags, kv: KVQuantConfig) Loa
     p.ane = server_mod.launch().ane;
     p.ane_slots = ane_slots;
     p.ane_resolvers = true;
+    p.llama = server_mod.llama_settings;
     p.metrics = server_mod.g_metrics;
     return p;
 }

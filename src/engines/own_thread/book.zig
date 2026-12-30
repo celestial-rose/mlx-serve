@@ -14,11 +14,22 @@ pub fn nowNs() u64 {
     return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
 }
 
+/// One media payload owned by a queued/running request.
+pub const OwnedMedia = struct {
+    kind: abi.MediaKind,
+    at: u32,
+    width: u32,
+    height: u32,
+    data: []u8,
+    hash: u64,
+};
+
 /// One request, owned by its book from `add` to `done`.
 pub const Req = struct {
     id: u64,
     sink: abi.Sink,
     prompt: []u32,
+    media: []OwnedMedia = &.{},
     eos: []u32,
     bias: []abi.Bias,
     sampling: abi.Sampling, // `logit_bias` points into `bias`
@@ -47,9 +58,19 @@ pub const Req = struct {
 
     /// The prompt is in the engine, `cached` of it kept from before. Null: decode on; else the reason it ends.
     pub fn prefilled(r: *Req, cached: u32) ?Reason {
+        return r.prefilledWithCount(cached, 0);
+    }
+
+    /// Like `prefilled`, reporting the engine's total prompt token count (e.g. text + image tokens).
+    pub fn prefilledWithCount(r: *Req, cached: u32, prompt_tokens: u32) ?Reason {
         if (r.isCancelled()) return .cancelled;
         r.stats.prefill_ns = nowNs() - r.t0;
-        const ev: abi.Event = .{ .kind = .prefilled, .cached = @min(cached, @as(u32, @intCast(r.prompt.len))) };
+        const limit: u32 = if (prompt_tokens > 0) prompt_tokens else @intCast(r.prompt.len);
+        const ev: abi.Event = .{
+            .kind = .prefilled,
+            .cached = @min(cached, limit),
+            .prompt_tokens = prompt_tokens,
+        };
         if (r.sink.event(r.sink.ctx, r.id, &ev) == .stop) return .stop;
         return if (r.max_tokens == 0) .length else null;
     }
@@ -150,12 +171,33 @@ pub const Book = struct {
         const eos = try b.gpa.dupe(u32, abi.items(u32, r.eos));
         errdefer b.gpa.free(eos);
         const bias = try b.gpa.dupe(abi.Bias, abi.items(abi.Bias, r.sampling.logit_bias));
+        errdefer b.gpa.free(bias);
+        const raw_media = abi.items(abi.Media, r.media);
+        var media = try b.gpa.alloc(OwnedMedia, raw_media.len);
+        var copied: usize = 0;
+        errdefer {
+            for (media[0..copied]) |m| b.gpa.free(m.data);
+            b.gpa.free(media);
+        }
+        for (raw_media, 0..) |m, i| {
+            const data = try b.gpa.dupe(u8, abi.items(u8, m.data));
+            media[i] = .{
+                .kind = m.kind,
+                .at = m.at,
+                .width = m.width,
+                .height = m.height,
+                .data = data,
+                .hash = m.hash,
+            };
+            copied = i + 1;
+        }
         var sampling = r.sampling;
         sampling.logit_bias = abi.span(abi.Bias, bias);
         req.* = .{
             .id = id,
             .sink = sink,
             .prompt = prompt,
+            .media = media,
             .eos = eos,
             .bias = bias,
             .sampling = sampling,
@@ -168,6 +210,8 @@ pub const Book = struct {
 
     fn free(b: *Book, r: *Req) void {
         b.gpa.free(r.prompt);
+        for (r.media) |m| b.gpa.free(m.data);
+        b.gpa.free(r.media);
         b.gpa.free(r.eos);
         b.gpa.free(r.bias);
         b.gpa.destroy(r);
