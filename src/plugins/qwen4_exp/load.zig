@@ -29,16 +29,16 @@ pub fn loadHcWeights(weights: *const Weights, base: []const u8, with_inject: boo
     // fold that into the (de)quantization affine or the dense weight.
     const inv_hc = mlx.mlx_array_new_float(1.0 / @as(f32, @floatFromInt(hc)));
     defer _ = mlx.mlx_array_free(inv_hc);
-    if (out.down_s.ctx == null and out.up_s.ctx == null) {
-        const rows = struct {
-            fn view(a: mlx.mlx_array, o: *std.ArrayList(mlx.mlx_array), al: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
-                var v = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_view(&v, a, .uint32, st));
-                try mlx.check(mlx.mlx_array_eval(v));
-                try o.append(al, v);
-                return v;
-            }
-        };
+    const rows = struct {
+        fn view(a: mlx.mlx_array, o: *std.ArrayList(mlx.mlx_array), al: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
+            var v = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_view(&v, a, .uint32, st));
+            try mlx.check(mlx.mlx_array_eval(v));
+            try o.append(al, v);
+            return v;
+        }
+    };
+    if (out.down_s.ctx == null) {
         const down_src = weights.get(std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down.weight", .{base}) catch unreachable).?;
         var k = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(k);
@@ -49,12 +49,16 @@ pub fn loadHcWeights(weights: *const Weights, base: []const u8, with_inject: boo
         try owned_bf16.append(allocator, scaled);
         out.down_w = try transposeBf16Weight(scaled, s);
         try owned_bf16.append(allocator, out.down_w);
-        const up_src = weights.get(std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up.weight", .{base}) catch unreachable).?;
-        if (mlx.mlx_array_dtype(down_src) == .bfloat16 and mlx.mlx_array_dtype(up_src) == .bfloat16) {
+        if (mlx.mlx_array_dtype(down_src) == .bfloat16) {
             out.down_rows = try rows.view(scaled, owned_bf16, allocator, s);
-            out.up_rows = try rows.view(up_src, owned_bf16, allocator, s);
         }
     } else try scaleTriple(&out.down_w, &out.down_s, &out.down_b, inv_hc, owned_bf16, allocator, s);
+    if (out.up_s.ctx == null) {
+        const up_src = weights.get(std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up.weight", .{base}) catch unreachable).?;
+        if (mlx.mlx_array_dtype(up_src) == .bfloat16) {
+            out.up_rows = try rows.view(up_src, owned_bf16, allocator, s);
+        }
+    }
     if (with_inject) {
         const inj = try weightTriple(weights, std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}) catch unreachable, hc * hidden, owned_bf16, allocator, s);
         out.inject_w = inj.w;

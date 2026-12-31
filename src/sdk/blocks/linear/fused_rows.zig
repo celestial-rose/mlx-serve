@@ -228,6 +228,85 @@ pub fn fuseRowsInPlace(
     return fused;
 }
 
+/// Join 2..4 pre-transposed BF16 weights (`[in, out_i]`, no scales/biases) into one
+/// contiguous `[sum(out_i), in]` buffer (K=in stride 1) exposed as a transposed `[in, sum(out_i)]`
+/// view, swapping both `parts` and `weights` map entries for zero-copy views so the original
+/// buffers are released immediately with zero extra resident RAM.
+pub fn fuseBf16Columns(
+    parts: []*mlx.mlx_array,
+    names: []const []const u8,
+    weights: *Weights,
+    name_buf: *[256]u8,
+    prefix: []const u8,
+    li: u32,
+    owned: *std.ArrayList(mlx.mlx_array),
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+) !FusedRows {
+    if (parts.len < 2 or parts.len > 4 or parts.len != names.len) return .{};
+    const w0 = parts[0].*;
+    if (w0.ctx == null or mlx.mlx_array_dtype(w0) != .bfloat16) return .{};
+    const sh0 = mlx.getShape(w0);
+    if (sh0.len != 2) return .{};
+    const in_dim = sh0[0];
+    var widths: [4]c_int = @splat(0);
+    var arrs: [4]mlx.mlx_array = undefined;
+    var originals: [4]mlx.mlx_array = undefined;
+    for (parts, 0..) |p, i| {
+        const w = p.*;
+        if (w.ctx == null or mlx.mlx_array_dtype(w) != .bfloat16) return .{};
+        const sh = mlx.getShape(w);
+        if (sh.len != 2 or sh[0] != in_dim) return .{};
+        widths[i] = sh[1];
+        arrs[i] = w;
+        originals[i] = w;
+    }
+    var row_arrs: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (row_arrs[0..parts.len]) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (arrs[0..parts.len], 0..) |a, i| {
+        row_arrs[i] = try transposeBf16Weight(a, s);
+    }
+    const vec = mlx.mlx_vector_array_new_data(&row_arrs, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var joined = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(joined);
+    try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 0, s));
+    var backing = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(backing);
+    try mlx.check(mlx.mlx_contiguous(&backing, joined, false, s));
+    try mlx.check(mlx.mlx_array_eval(backing));
+    try owned.append(allocator, backing);
+    const out = try transposeBf16Weight(backing, s);
+    try owned.append(allocator, out);
+    var start: c_int = 0;
+    for (parts, 0..) |p, i| {
+        const stop = start + widths[i];
+        var row_slice = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&row_slice, backing, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, in_dim }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        const view = try transposeBf16Weight(row_slice, s);
+        try owned.append(allocator, view);
+        p.* = view;
+        const name = std.fmt.bufPrint(name_buf, "{s}.layers.{d}.{s}.weight", .{ prefix, li, names[i] }) catch unreachable;
+        if (weights.get(name) != null) {
+            weights.replace(name, row_slice);
+        } else {
+            _ = mlx.mlx_array_free(row_slice);
+        }
+        for (owned.items, 0..) |a, j| {
+            if (a.ctx == originals[i].ctx) {
+                _ = mlx.mlx_array_free(a);
+                _ = owned.swapRemove(j);
+                break;
+            }
+        }
+        start = stop;
+    }
+    fused_row_groups += 1;
+    return .{ .w = out, .widths = widths, .count = @intCast(parts.len) };
+}
+
 // ── a join frees its sources ──
 //
 // One invariant, owned here: a joined source's buffer is freed at its join. The load's tensor map (the `abi.Source`
@@ -585,4 +664,90 @@ test "a GGUF group joins raw rows of one block type, each part a view beside its
     };
     const mixed = [_][3]*mlx.mlx_array{ .{ &w2[0], &sc2[0], &bi[0] }, .{ &w2[1], &sc2[1], &bi[1] } };
     try testing.expect(try fuseRowGroup(&mixed, s) == null);
+}
+
+test "fuseBf16Columns joins transposed bf16 weights with coalesced K stride and replaces map entries" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xBF16F05E);
+    const rnd = prng.random();
+    const K: c_int = 128;
+    const N: c_int = 64;
+
+    const makeBf16 = struct {
+        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, sh: []const c_int) !mlx.mlx_array {
+            var n: usize = 1;
+            for (sh) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) - 0.5) * 0.5;
+            const f32a = mlx.mlx_array_new_data(buf.ptr, sh.ptr, @intCast(sh.len), .float32);
+            defer _ = mlx.mlx_array_free(f32a);
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&out, f32a, .bfloat16, st));
+            try mlx.check(mlx.mlx_array_eval(out));
+            return out;
+        }
+    }.f;
+
+    const g_orig = try makeBf16(allocator, rnd, s, &.{ N, K });
+    const u_orig = try makeBf16(allocator, rnd, s, &.{ N, K });
+    const g_ref = try transposeBf16Weight(g_orig, s);
+    defer _ = mlx.mlx_array_free(g_ref);
+    const u_ref = try transposeBf16Weight(u_orig, s);
+    defer _ = mlx.mlx_array_free(u_ref);
+
+    var weights = Weights.init(allocator);
+    defer weights.deinit();
+    try weights.put("m.layers.0.mlp.shared_expert.gate_proj.weight", g_orig);
+    try weights.put("m.layers.0.mlp.shared_expert.up_proj.weight", u_orig);
+
+    var owned = std.ArrayList(mlx.mlx_array).empty;
+    defer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(allocator);
+    }
+    var g_live = try transposeBf16Weight(g_orig, s);
+    try owned.append(allocator, g_live);
+    var u_live = try transposeBf16Weight(u_orig, s);
+    try owned.append(allocator, u_live);
+
+    var parts = [_]*mlx.mlx_array{ &g_live, &u_live };
+    const names = [_][]const u8{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" };
+    var nb: [256]u8 = undefined;
+    const fused = try fuseBf16Columns(&parts, &names, &weights, &nb, "m", 0, &owned, allocator, s);
+    try testing.expect(fused.w.ctx != null);
+    try testing.expectEqual(@as(c_int, N), fused.widths[0]);
+    try testing.expectEqual(@as(c_int, N), fused.widths[1]);
+
+    const x = try makeBf16(allocator, rnd, s, &.{ 1, 3, K });
+    defer _ = mlx.mlx_array_free(x);
+    var y_joined = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_joined);
+    try mlx.check(mlx.mlx_matmul(&y_joined, x, fused.w, s));
+    var y_g = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_g);
+    try mlx.check(mlx.mlx_matmul(&y_g, x, g_ref, s));
+    var y_u = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_u);
+    try mlx.check(mlx.mlx_matmul(&y_u, x, u_ref, s));
+
+    var p0 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p0);
+    var p1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p1);
+    try fused.part(&p0, y_joined, 0, s);
+    try fused.part(&p1, y_joined, 1, s);
+
+    const h1 = try allocator.alloc(f32, @intCast(3 * N));
+    defer allocator.free(h1);
+    const h2 = try allocator.alloc(f32, @intCast(3 * N));
+    defer allocator.free(h2);
+    try testReadF32(y_g, h1, s);
+    try testReadF32(p0, h2, s);
+    for (h1, h2) |a, b| try testing.expect(@abs(a - b) <= 1e-2);
+    try testReadF32(y_u, h1, s);
+    try testReadF32(p1, h2, s);
+    for (h1, h2) |a, b| try testing.expect(@abs(a - b) <= 1e-2);
 }

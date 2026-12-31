@@ -99,13 +99,13 @@ fn run(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config,
     }
 }
 
-const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int, solo: bool };
+const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, up_bits: u32 = 0, up_gs: c_int = 0, dtype: mlx.mlx_dtype, rows: c_int, solo: bool };
 const Armed = struct { key: Key, nd: mlx.mlx_fast_metal_kernel_config, up: mlx.mlx_fast_metal_kernel_config, upv: ?mlx.mlx_fast_metal_kernel_config };
 var nd_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_v_kernel: ?mlx.mlx_fast_metal_kernel = null;
 /// A mixed pack's per-layer widths each keep their configs, so no layer re-arms; round-robin eviction.
-var armed: [16]?Armed = @splat(null);
+var armed: [128]?Armed = @splat(null);
 var armed_next: usize = 0;
 
 /// Rows the vectorized up launch serves (hc 4, 8-bit weights, 1..16 rows): its threadgroup holds every row's activations.
@@ -153,35 +153,67 @@ pub fn read(
     group_size: u32,
     pend: ?Pending,
 ) !?Out {
+    return readMixed(s, x, nw, dw, ds, db, uw, us, ub, iw, eps, rows, hc, hidden, bits, group_size, bits, group_size, pend);
+}
+
+pub fn readMixed(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    nw: mlx.mlx_array,
+    dw: mlx.mlx_array,
+    ds: mlx.mlx_array,
+    db: mlx.mlx_array,
+    uw: mlx.mlx_array,
+    us: mlx.mlx_array,
+    ub: mlx.mlx_array,
+    iw: mlx.mlx_array,
+    eps: mlx.mlx_array,
+    rows: c_int,
+    hc: c_int,
+    hidden: c_int,
+    down_bits: u32,
+    down_group_size: u32,
+    up_bits: u32,
+    up_group_size: u32,
+    pend: ?Pending,
+) !?Out {
     if (!mlx.streamIsGpu(s)) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (dt != .bfloat16 and dt != .float16) return null;
-    const dense = bits == 16;
+    const down_dense = down_bits == 16;
+    const up_dense = up_bits == 16;
     if (nw.ctx == null or mlx.mlx_array_dtype(nw) != dt) return null;
-    if (!dense) inline for (.{ ds, db, us, ub }) |a| {
+    if (!down_dense) inline for (.{ ds, db }) |a| {
         if (a.ctx == null or mlx.mlx_array_dtype(a) != dt) return null;
     };
-    if (dense and dt != .bfloat16) return null;
+    if (!up_dense) inline for (.{ us, ub }) |a| {
+        if (a.ctx == null or mlx.mlx_array_dtype(a) != dt) return null;
+    };
+    if ((down_dense or up_dense) and dt != .bfloat16) return null;
     if (iw.ctx != null and mlx.mlx_array_dtype(iw) != dt) return null;
-    const vpw = packValues(bits) orelse return null;
-    const b: c_int = @intCast(bits);
-    const gs: c_int = @intCast(group_size);
+    const d_vpw = packValues(down_bits) orelse return null;
+    const u_vpw = packValues(up_bits) orelse return null;
+    const dbits: c_int = @intCast(down_bits);
+    const ubits: c_int = @intCast(up_bits);
+    const dgs: c_int = @intCast(down_group_size);
+    const ugs: c_int = @intCast(up_group_size);
     const K = hc * hidden;
-    if (hc < 1 or hc > 8 or @rem(hidden, 256) != 0 or @rem(gs, 16) != 0 or @rem(hidden, gs) != 0) return null;
+    if (hc < 1 or hc > 8 or @rem(hidden, 256) != 0 or @rem(dgs, 16) != 0 or @rem(hidden, dgs) != 0 or @rem(ugs, 16) != 0) return null;
     const dsh = mlx.getShape(dw);
     const ush = mlx.getShape(uw);
-    if (dsh.len != 2 or ush.len != 2 or dsh[1] * 32 != K * b or ush[0] != K) return null;
+    if (dsh.len != 2 or ush.len != 2 or dsh[1] * 32 != K * dbits or ush[0] != K) return null;
     const R = dsh[0];
-    if (ush[1] * 32 != R * b or @rem(R, vpw) != 0 or @rem(R, ROWS_TG) != 0 or @rem(R, gs) != 0 or @rem(hidden, COLS_TG) != 0) return null;
+    if (ush[1] * 32 != R * ubits or @rem(R, u_vpw) != 0 or @rem(R, ROWS_TG) != 0 or @rem(R, ugs) != 0 or @rem(hidden, COLS_TG) != 0) return null;
     // A lane's 16 values are whole words, and a down row's slice splits into whole slots.
-    if (@rem(16, vpw) != 0 or @rem(hidden, 16) != 0) return null;
+    if (@rem(16, d_vpw) != 0 or @rem(16, u_vpw) != 0 or @rem(hidden, 16) != 0) return null;
     const inj: c_int = @intFromBool(iw.ctx != null);
     const wr: c_int = @intFromBool(pend != null);
     if (rows < 1 or mlx.mlx_array_size(x) != @as(usize, @intCast(rows * K)) or mlx.mlx_array_size(nw) != @as(usize, @intCast(K))) return null;
 
+    const gpu = @import("../../../mlx/device.zig").device();
     const shape = mlx.getShape(x);
-    const solo = shape.len >= 3 and shape[0] == 1 and shape[1] == rows;
-    const key = Key{ .solo = solo, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = gs, .dtype = dt, .rows = rows };
+    const solo = gpu.nax and shape.len >= 3 and shape[0] == 1 and shape[1] == rows;
+    const key = Key{ .solo = solo, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = down_bits, .gs = dgs, .up_bits = up_bits, .up_gs = ugs, .dtype = dt, .rows = rows };
     if (nd_kernel == null) {
         const ins = [_][*:0]const u8{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in", "dw_q", "dw_s", "dw_b" };
         const outs = [_][*:0]const u8{ "xn_out", "parts_out", "xs_out" };
@@ -202,16 +234,15 @@ pub fn read(
         if (a != null and std.meta.eql(a.?.key, key)) break a.?;
     } else blk: {
         const groups = @divExact(R, ROWS_TG) + inj;
-        const gpu = @import("../../../mlx/device.zig").device();
         const adjacent = adjacentDownRows(gpu, key);
         const grid = [3]c_int{ if (adjacent) 256 * rows else 256, groups * hc, if (gpu.nax) 1 else rows };
         const nd_rows_tmpl: c_int = if (gpu.nax and !adjacent) rows else 1;
-        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, grid, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
+        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, grid, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", dgs }, .{ "BITS", dbits }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(nd);
-        const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
+        const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", ugs }, .{ "BITS", ubits }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(up);
-        const upv: ?mlx.mlx_fast_metal_kernel_config = if (upVectorized(rows, hc, R, bits, gs))
-            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * UPV_SGS * @divExact(hidden, 2 * UPV_SGS), 1, 1 }, 32 * UPV_SGS, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", UPV_SGS } }, dt)
+        const upv: ?mlx.mlx_fast_metal_kernel_config = if (upVectorized(rows, hc, R, up_bits, ugs))
+            try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * UPV_SGS * @divExact(hidden, 2 * UPV_SGS), 1, 1 }, 32 * UPV_SGS, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", ugs }, .{ "BITS", ubits }, .{ "INJ", inj }, .{ "ROWS", rows }, .{ "SGS", UPV_SGS } }, dt)
         else
             null;
         if (armed[armed_next]) |old| {
@@ -228,7 +259,12 @@ pub fn read(
     const wo = if (pend) |p| p.out else nw;
     const wi = if (pend) |p| p.inj else nw;
     // Dense weights carry no scales; the kernel never reads the operands bound in their place.
-    const dsb: [4]mlx.mlx_array = if (dense) .{ nw, nw, nw, nw } else .{ ds, db, us, ub };
+    const dsb: [4]mlx.mlx_array = .{
+        if (down_dense) nw else ds,
+        if (down_dense) nw else db,
+        if (up_dense) nw else us,
+        if (up_dense) nw else ub,
+    };
     try run(nd_kernel.?, cfgs.nd, &.{ x, nw, if (inj == 1) iw else nw, eps, wo, wi, dw, dsb[0], dsb[1] }, s, &nd_out);
     defer _ = mlx.mlx_array_free(nd_out[0]);
     defer _ = mlx.mlx_array_free(nd_out[1]);
@@ -252,7 +288,11 @@ pub fn read(
     }
     if (!engaged) {
         engaged = true;
-        log.info("[qwen4] two-launch hyper-connection read engaged: hc={d} hidden={d} lowrank={d} {d}-bit g{d}\n", .{ hc, hidden, R, bits, group_size });
+        if (down_bits == up_bits and down_group_size == up_group_size) {
+            log.info("[qwen4] two-launch hyper-connection read engaged: hc={d} hidden={d} lowrank={d} {d}-bit g{d}\n", .{ hc, hidden, R, down_bits, down_group_size });
+        } else {
+            log.info("[qwen4] two-launch hyper-connection read engaged: hc={d} hidden={d} lowrank={d} down={d}-bit g{d} up={d}-bit g{d}\n", .{ hc, hidden, R, down_bits, down_group_size, up_bits, up_group_size });
+        }
     }
     served += 1;
     return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };

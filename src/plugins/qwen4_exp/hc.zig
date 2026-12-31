@@ -18,8 +18,8 @@ const HC_FUSED_MAX_ROWS = @import("hc_fused.zig").HC_FUSED_MAX_ROWS;
 const HcFusedOut = @import("hc_fused.zig").HcFusedOut;
 const HcPending = @import("hc_fused.zig").HcPending;
 const hcFusedEnabled = @import("hc_fused.zig").hcFusedEnabled;
-const hcReadFused = @import("hc_fused.zig").hcReadFused;
-const hcReadJoined = @import("hc_fused.zig").hcReadJoined;
+const hcReadFusedMixed = @import("hc_fused.zig").hcReadFusedMixed;
+const hcReadJoinedMixed = @import("hc_fused.zig").hcReadJoinedMixed;
 const HcWeights = @import("weights.zig").HcWeights;
 const PleWeights = @import("weights.zig").PleWeights;
 const pleGvnCallback = @import("ple.zig").pleGvnCallback;
@@ -195,12 +195,35 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
         }
     }
     if (batch * seq_len > HC_FUSED_MAX_ROWS or (w.inject_w.ctx != null and w.inject_flat.ctx == null)) return null;
-    if (w.down_rows.ctx != null) return hcReadFused(self.s, stream, batch, seq_len, w.norm_w, w.down_rows, .{ .ctx = null }, .{ .ctx = null }, w.up_rows, .{ .ctx = null }, .{ .ctx = null }, w.inject_flat, self.config.rms_norm_eps, hc, hidden, 16, 16, pend);
-    if (w.down_s.ctx == null or w.up_s.ctx == null) return null;
-    const dqp = self.quantParamsHinted(w.down_w, w.down_s, @intCast(hc * hidden));
-    const uqp = self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w));
-    if (dqp.bits != uqp.bits or dqp.group_size != uqp.group_size or dqp.mode != .affine or uqp.mode != .affine) return null;
-    return hcReadFused(self.s, stream, batch, seq_len, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, self.config.rms_norm_eps, hc, hidden, dqp.bits, dqp.group_size, pend);
+    const down_dense = w.down_rows.ctx != null;
+    const up_dense = w.up_rows.ctx != null;
+    if (!down_dense and w.down_s.ctx == null) return null;
+    if (!up_dense and w.up_s.ctx == null) return null;
+    const dqp: QuantParams = if (down_dense) .{ .bits = 16, .group_size = 16 } else self.quantParamsHinted(w.down_w, w.down_s, @intCast(hc * hidden));
+    const uqp: QuantParams = if (up_dense) .{ .bits = 16, .group_size = 16 } else self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w));
+    if (dqp.mode != .affine or uqp.mode != .affine) return null;
+    return hcReadFusedMixed(
+        self.s,
+        stream,
+        batch,
+        seq_len,
+        w.norm_w,
+        if (down_dense) w.down_rows else w.down_w,
+        if (down_dense) .{ .ctx = null } else w.down_s,
+        if (down_dense) .{ .ctx = null } else w.down_b,
+        if (up_dense) w.up_rows else w.up_w,
+        if (up_dense) .{ .ctx = null } else w.up_s,
+        if (up_dense) .{ .ctx = null } else w.up_b,
+        w.inject_flat,
+        self.config.rms_norm_eps,
+        hc,
+        hidden,
+        dqp.bits,
+        dqp.group_size,
+        uqp.bits,
+        uqp.group_size,
+        pend,
+    );
 }
 
 pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: usize, index: usize) !void {
@@ -228,11 +251,14 @@ pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]Hc
         inputs[i] = row.h;
         if (row.pending) |p| pending[i] = p;
     }
-    const dense = w.down_rows.ctx != null;
-    const dqp: QuantParams = if (dense) .{ .bits = 16, .group_size = 16 } else self.quantParamsHinted(w.down_w, w.down_s, @intCast(self.config.hc_count * self.config.hidden_size));
-    const uqp: QuantParams = if (dense) dqp else self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w));
-    if (dqp.bits != uqp.bits or dqp.group_size != uqp.group_size or dqp.mode != .affine or uqp.mode != .affine) return null;
-    const joined = (try hcReadJoined(self.allocator, self.s, inputs[0..rows.len], w.*, width, self.config.rms_norm_eps, dqp.bits, dqp.group_size, if (has_pending) pending[0..rows.len] else null)) orelse return null;
+    const down_dense = w.down_rows.ctx != null;
+    const up_dense = w.up_rows.ctx != null;
+    if (!down_dense and w.down_s.ctx == null) return null;
+    if (!up_dense and w.up_s.ctx == null) return null;
+    const dqp: QuantParams = if (down_dense) .{ .bits = 16, .group_size = 16 } else self.quantParamsHinted(w.down_w, w.down_s, @intCast(self.config.hc_count * self.config.hidden_size));
+    const uqp: QuantParams = if (up_dense) .{ .bits = 16, .group_size = 16 } else self.quantParamsHinted(w.up_w, w.up_s, upInputDim(w));
+    if (dqp.mode != .affine or uqp.mode != .affine) return null;
+    const joined = (try hcReadJoinedMixed(self.allocator, self.s, inputs[0..rows.len], w.*, width, self.config.rms_norm_eps, dqp.bits, dqp.group_size, uqp.bits, uqp.group_size, if (has_pending) pending[0..rows.len] else null)) orelse return null;
     defer self.allocator.free(joined);
     errdefer for (joined) |value| inline for (.{ "mixed", "inj", "stream" }) |name| {
         if (@field(value, name).ctx != null) _ = mlx.mlx_array_free(@field(value, name));

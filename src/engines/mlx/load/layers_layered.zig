@@ -14,6 +14,7 @@ const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const loadHcWeights = @import("../../../plugins/qwen4_exp/load.zig").loadHcWeights;
 const loadPleWeights = @import("../../../plugins/qwen4_exp/load.zig").loadPleWeights;
 const fuseRowsInPlace = @import("../../../sdk/blocks/linear/fused_rows.zig").fuseRowsInPlace;
+const fuseBf16Columns = @import("../../../sdk/blocks/linear/fused_rows.zig").fuseBf16Columns;
 const joinableCols = @import("../../../sdk/blocks/linear/fused_rows.zig").joinableCols;
 const MoeLayerWeights = @import("../layer_weights.zig").MoeLayerWeights;
 const QW = @import("../layer_weights.zig").QW;
@@ -190,12 +191,12 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                         var qz_parts = [_][3]*mlx.mlx_array{ .{ &la.qkv_w, &la.qkv_s, &la.qkv_b }, .{ &la.z_w, &la.z_s, &la.z_b } };
                         const qz_names = [_][]const u8{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z" };
                         la.in_qz = try fuseRowsInPlace(&qz_parts, 0, &qz_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
-                        if (la.a_s.ctx != null) {
-                            var ab_parts = [_][3]*mlx.mlx_array{ .{ &la.a_w, &la.a_s, &la.a_b }, .{ &la.b_w, &la.b_s, &la.b_b } };
-                            const ab_names = [_][]const u8{ "linear_attn.in_proj_a", "linear_attn.in_proj_b" };
-                            la.in_ab = try fuseRowsInPlace(&ab_parts, 0, &ab_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
-                        }
                     }
+                }
+                if (la.in.w.ctx == null and la.a_s.ctx != null and la.b_s.ctx != null) {
+                    var ab_parts = [_][3]*mlx.mlx_array{ .{ &la.a_w, &la.a_s, &la.a_b }, .{ &la.b_w, &la.b_s, &la.b_b } };
+                    const ab_names = [_][]const u8{ "linear_attn.in_proj_a", "linear_attn.in_proj_b" };
+                    la.in_ab = try fuseRowsInPlace(&ab_parts, 0, &ab_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
                 }
             }
         } else {
@@ -464,6 +465,10 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                     var parts = [_][3]*mlx.mlx_array{ .{ &mw.shared_gate_w, &mw.shared_gate_s, &mw.shared_gate_b }, .{ &mw.shared_up_w, &mw.shared_up_s, &mw.shared_up_b } };
                     const names = [_][]const u8{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" };
                     mw.shared_gu = try fuseRowsInPlace(&parts, 0, &names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
+                } else if (is_qwen4 and mw.shared_gate_w.ctx != null and mw.shared_gate_s.ctx == null and mw.shared_up_w.ctx != null and mw.shared_up_s.ctx == null) {
+                    var gu_bf16 = [_]*mlx.mlx_array{ &mw.shared_gate_w, &mw.shared_up_w };
+                    const gu_names = [_][]const u8{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" };
+                    mw.shared_gu = try fuseBf16Columns(&gu_bf16, &gu_names, weights, name_buf, prefix, li, &owned_bf16, allocator, s);
                 }
                 if (mw.shared_expert_gate_w) |*seg_w_ptr| {
                     try dequantizeSmall(seg_w_ptr, &mw.shared_expert_gate_s.?, &mw.shared_expert_gate_b.?, config.hidden_size, &owned_bf16, allocator, s);

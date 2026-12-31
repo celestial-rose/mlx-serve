@@ -8,6 +8,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const mrope = @import("../../../sdk/vision/mrope.zig");
 const log = @import("../../../sdk/util/log.zig");
 const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");
+const decode_attn_quant = @import("../../../sdk/blocks/attention/decode_attn_quant.zig");
 const layered = @import("../../../engines/mlx/batched/layered.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const MAX_BATCH_ROWS = layered.MAX_BATCH_ROWS;
@@ -86,7 +87,8 @@ pub fn gatedFullAttnProjected(
     defer for (joined) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
-    if (projected == null and fa.qkv.w.ctx != null and (self.rowGroupServes(batch * seq_len) or batch * seq_len > 16)) {
+    const qkv_ok = fa.qkv.w.ctx != null and !(fa.qkv.s.ctx == null and batch == 1 and !is_prefill and decode_attn_quant.decodeAttnQuantEnabled());
+    if (projected == null and qkv_ok and (self.rowGroupServes(batch * seq_len) or (fa.qkv.s.ctx != null and batch * seq_len > 16))) {
         const all = try self.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b);
         defer _ = mlx.mlx_array_free(all);
         for (&joined, 0..) |*p, i| {

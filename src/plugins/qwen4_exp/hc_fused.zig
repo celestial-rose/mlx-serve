@@ -53,6 +53,10 @@ pub const HcPending = struct {
 /// (caller keeps the chain).
 pub const HC_FUSED_MAX_ROWS: c_int = 16;
 pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, bits: u32, gs: u32, pending: ?[]const HcPending) !?[]HcFusedOut {
+    return hcReadJoinedMixed(a, s, inputs, w, width, eps, bits, gs, bits, gs, pending);
+}
+
+pub fn hcReadJoinedMixed(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, down_bits: u32, down_gs: u32, up_bits: u32, up_gs: u32, pending: ?[]const HcPending) !?[]HcFusedOut {
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len > 8 or width < 2) return null;
     const total = @as(c_int, @intCast(inputs.len)) * width;
     if (total > HC_FUSED_MAX_ROWS or w.inject_flat.ctx == null) return null;
@@ -99,8 +103,9 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
         errdefer _ = mlx.mlx_array_free(out);
         joined_pending = .{ .out = out, .inj = try Join.array(s, injs[0..values.len]) };
     }
-    const dense = w.down_rows.ctx != null;
-    const full = (try hcReadFused(s, joined, 1, total, w.norm_w, if (dense) w.down_rows else w.down_w, w.down_s, w.down_b, if (dense) w.up_rows else w.up_w, w.up_s, w.up_b, w.inject_flat, eps, 4, hidden, bits, gs, joined_pending)) orelse return null;
+    const down_dense = w.down_rows.ctx != null;
+    const up_dense = w.up_rows.ctx != null;
+    const full = (try hcReadFusedMixed(s, joined, 1, total, w.norm_w, if (down_dense) w.down_rows else w.down_w, w.down_s, w.down_b, if (up_dense) w.up_rows else w.up_w, w.up_s, w.up_b, w.inject_flat, eps, 4, hidden, down_bits, down_gs, up_bits, up_gs, joined_pending)) orelse return null;
     defer inline for (.{ "mixed", "inj", "stream" }) |name| {
         if (@field(full, name).ctx != null) _ = mlx.mlx_array_free(@field(full, name));
     };
@@ -160,30 +165,60 @@ pub fn hcReadFused(
     group_size: u32,
     pend: ?HcPending,
 ) !?HcFusedOut {
+    return hcReadFusedMixed(s, x, batch, seq, nw, dw, ds, db, uw, us, ub, iw, eps, hc, hidden, bits, group_size, bits, group_size, pend);
+}
+
+pub fn hcReadFusedMixed(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    batch: c_int,
+    seq: c_int,
+    nw: mlx.mlx_array,
+    dw: mlx.mlx_array,
+    ds: mlx.mlx_array,
+    db: mlx.mlx_array,
+    uw: mlx.mlx_array,
+    us: mlx.mlx_array,
+    ub: mlx.mlx_array,
+    iw: mlx.mlx_array,
+    eps: f32,
+    hc: c_int,
+    hidden: c_int,
+    down_bits: u32,
+    down_group_size: u32,
+    up_bits: u32,
+    up_group_size: u32,
+    pend: ?HcPending,
+) !?HcFusedOut {
     if (!hcFusedEnabled()) return null;
     if (!mlx.streamIsGpu(s) and !mlx.cudaAvailable()) return null;
-    const vpw = hc_decode2.packValues(bits) orelse return null;
+    const d_vpw = hc_decode2.packValues(down_bits) orelse return null;
+    const u_vpw = hc_decode2.packValues(up_bits) orelse return null;
     const rows = batch * seq;
     if (rows < 1 or rows > HC_FUSED_MAX_ROWS) return null;
-    if (@rem(@as(c_int, @intCast(group_size)), vpw) != 0) return null;
-    if (bits != 16 and (ds.ctx == null or db.ctx == null or us.ctx == null or ub.ctx == null)) return null;
+    if (@rem(@as(c_int, @intCast(down_group_size)), d_vpw) != 0) return null;
+    if (@rem(@as(c_int, @intCast(up_group_size)), u_vpw) != 0) return null;
+    if (down_bits != 16 and (ds.ctx == null or db.ctx == null)) return null;
+    if (up_bits != 16 and (us.ctx == null or ub.ctx == null)) return null;
     const xd = mlx.mlx_array_dtype(x);
     if (xd != .bfloat16 and xd != .float16) return null;
     if (mlx.mlx_array_dtype(nw) != xd) return null;
     const K: c_int = hc * hidden;
-    if (hc < 1 or hc > 8 or hidden < 8 or @rem(hidden, 8) != 0 or @rem(hidden, vpw) != 0) return null;
+    if (hc < 1 or hc > 8 or hidden < 8 or @rem(hidden, 8) != 0 or @rem(hidden, d_vpw) != 0) return null;
     if (mlx.mlx_array_size(x) != @as(usize, @intCast(rows * K)) or mlx.mlx_array_size(nw) != @as(usize, @intCast(K))) return null;
     const dsh = mlx.getShape(dw);
     const ush = mlx.getShape(uw);
     if (dsh.len != 2 or ush.len != 2) return null;
     const R: c_int = dsh[0];
-    const bi: c_int = @intCast(bits);
-    if (dsh[1] * 32 != K * bi) return null;
-    if (ush[0] != K or ush[1] * 32 != R * bi) return null;
-    const gsi: c_int = @intCast(group_size);
-    if (@rem(K, gsi) != 0 or @rem(R, gsi) != 0) return null;
+    const dbi: c_int = @intCast(down_bits);
+    const ubi: c_int = @intCast(up_bits);
+    if (dsh[1] * 32 != K * dbi) return null;
+    if (ush[0] != K or ush[1] * 32 != R * ubi) return null;
+    const dgsi: c_int = @intCast(down_group_size);
+    const ugsi: c_int = @intCast(up_group_size);
+    if (@rem(K, dgsi) != 0 or @rem(R, ugsi) != 0) return null;
     // N: 256 threads per stream; D: 8 simdgroups × 32 lanes split each row's packs.
-    if (@rem(hidden, 256) != 0 or @rem(@divTrunc(K, vpw), 256) != 0 or @rem(R, vpw) != 0) return null;
+    if (@rem(hidden, 256) != 0 or @rem(@divTrunc(K, d_vpw), 256) != 0 or @rem(R, u_vpw) != 0) return null;
     const inj: c_int = @intFromBool(iw.ctx != null);
     if (pend) |pd| {
         if (mlx.mlx_array_dtype(pd.out) != xd or mlx.mlx_array_dtype(pd.inj) != xd) return null;
@@ -197,9 +232,12 @@ pub fn hcReadFused(
 
     const pending: ?hc_decode2.Pending = if (pend) |pd| .{ .out = pd.out, .inj = pd.inj } else null;
     const read = if (mlx.cudaAvailable())
-        try @import("../../sdk/blocks/hc/hc_cuda.zig").read(s, x, nw, dw, ds, db, uw, us, ub, iw, try hcEpsArray(eps), rows, hc, hidden, bits, group_size, pending)
+        if (down_bits == up_bits and down_group_size == up_group_size)
+            try @import("../../sdk/blocks/hc/hc_cuda.zig").read(s, x, nw, dw, ds, db, uw, us, ub, iw, try hcEpsArray(eps), rows, hc, hidden, down_bits, down_group_size, pending)
+        else
+            null
     else if (rows <= hc_decode2.maxRows())
-        try hc_decode2.read(s, x, nw, dw, ds, db, uw, us, ub, iw, try hcEpsArray(eps), rows, hc, hidden, bits, group_size, pending)
+        try hc_decode2.readMixed(s, x, nw, dw, ds, db, uw, us, ub, iw, try hcEpsArray(eps), rows, hc, hidden, down_bits, down_group_size, up_bits, up_group_size, pending)
     else
         null;
     {
@@ -1030,5 +1068,121 @@ test "hc prefill: batched verify (B=4..33, S=2) WR=0/1 matches compiled chain an
                 try testing.expect(up_mixed == null);
             }
         }
+    }
+}
+
+test "hcReadFusedMixed: 8-bit g32 down + 16-bit bf16 up matches unfused chain (rows=1 and rows=3)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xC41E571A);
+    const rnd = prng.random();
+    const HC: c_int = 4;
+    const H: c_int = 512;
+    const K: c_int = HC * H;
+    const R: c_int = 64;
+    const eps: f32 = 1e-6;
+
+    _ = allocator;
+    const nw = try attn256RandBf16(rnd, &.{ HC, H }, s);
+    defer _ = mlx.mlx_array_free(nw);
+    const iw = try attn256RandBf16(rnd, &.{ K, HC }, s);
+    defer _ = mlx.mlx_array_free(iw);
+    const down_bf16 = try attn256RandBf16(rnd, &.{ R, K }, s);
+    defer _ = mlx.mlx_array_free(down_bf16);
+    var dq = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(dq);
+    try mlx.check(mlx.mlx_quantize(&dq, down_bf16, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "affine", .{}, s));
+    var dw = mlx.mlx_array_new();
+    var ds = mlx.mlx_array_new();
+    var db = mlx.mlx_array_new();
+    defer {
+        _ = mlx.mlx_array_free(dw);
+        _ = mlx.mlx_array_free(ds);
+        _ = mlx.mlx_array_free(db);
+    }
+    try mlx.check(mlx.mlx_vector_array_get(&dw, dq, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&ds, dq, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&db, dq, 2));
+
+    const up_bf16 = try attn256RandBf16(rnd, &.{ K, R }, s);
+    defer _ = mlx.mlx_array_free(up_bf16);
+    var up_rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(up_rows);
+    try mlx.check(mlx.mlx_view(&up_rows, up_bf16, .uint32, s));
+    try mlx.check(mlx.mlx_array_eval(up_rows));
+    var up_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(up_t);
+    try mlx.check(mlx.mlx_transpose(&up_t, up_bf16, s));
+
+    const ones = try standinOnes(&.{H}, s);
+    defer _ = mlx.mlx_array_free(ones);
+
+    for ([_]c_int{ 1, 3 }) |rows| {
+        const x = try attn256RandBf16(rnd, &.{ 1, rows, K }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const got = (try hcReadFusedMixed(s, x, 1, rows, nw, dw, ds, db, up_rows, .{ .ctx = null }, .{ .ctx = null }, iw, eps, HC, H, 8, 32, 16, 16, null)) orelse return error.HcFusedDeclined;
+        defer {
+            _ = mlx.mlx_array_free(got.mixed);
+            _ = mlx.mlx_array_free(got.inj);
+        }
+
+        // Unfused reference
+        var x4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x4);
+        try mlx.check(mlx.mlx_reshape(&x4, x, &[_]c_int{ 1, rows, HC, H }, 4, s));
+        var n_rms = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(n_rms);
+        try mlx.check(mlx.mlx_fast_rms_norm(&n_rms, x4, ones, eps, s));
+        var n4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(n4);
+        try mlx.check(mlx.mlx_multiply(&n4, n_rms, nw, s));
+        var n_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(n_flat);
+        try mlx.check(mlx.mlx_reshape(&n_flat, n4, &[_]c_int{ 1, rows, K }, 3, s));
+        const d_out = try qmatmulBits(n_flat, dw, ds, db, 8, 32, .affine, s);
+        defer _ = mlx.mlx_array_free(d_out);
+        var sig_d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig_d);
+        try mlx.check(mlx.mlx_sigmoid(&sig_d, d_out, s));
+        var act = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(act);
+        try mlx.check(mlx.mlx_multiply(&act, d_out, sig_d, s));
+        var u_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(u_out);
+        try mlx.check(mlx.mlx_matmul(&u_out, act, up_t, s));
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, u_out, &[_]c_int{ 1, rows, HC, H }, 4, s));
+        var u_sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(u_sig);
+        try mlx.check(mlx.mlx_sigmoid(&u_sig, up4, s));
+        var prod = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(prod);
+        try mlx.check(mlx.mlx_multiply(&prod, u_sig, n4, s));
+        var ref_mixed = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_mixed);
+        try mlx.check(mlx.mlx_mean_axis(&ref_mixed, prod, 2, false, s));
+
+        var raw_inj = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(raw_inj);
+        try mlx.check(mlx.mlx_matmul(&raw_inj, n_flat, iw, s));
+        var inj_sig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(inj_sig);
+        try mlx.check(mlx.mlx_sigmoid(&inj_sig, raw_inj, s));
+        const two_s = mlx.mlx_array_new_float(2.0);
+        defer _ = mlx.mlx_array_free(two_s);
+        var two = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(two);
+        try mlx.check(mlx.mlx_astype(&two, two_s, .bfloat16, s));
+        var ref_inj2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_inj2);
+        try mlx.check(mlx.mlx_multiply(&ref_inj2, inj_sig, two, s));
+        var ref_inj = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref_inj);
+        try mlx.check(mlx.mlx_reshape(&ref_inj, ref_inj2, &[_]c_int{ 1, rows, HC, 1 }, 4, s));
+
+        try testing.expect(try attn256MaxDiff(ref_mixed, got.mixed, s) <= 2e-2);
+        try testing.expect(try attn256MaxDiff(ref_inj, got.inj, s) <= 2e-2);
     }
 }
