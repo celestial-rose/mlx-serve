@@ -103,8 +103,106 @@ pub const Hparams = struct {
     }
 };
 
+/// A Qwen3-VL / Qwen4 `mmproj-*.gguf` vision tower (`general.architecture == "clip"`,
+/// `clip.projector_type == "qwen3vl_merger"`).
+pub const Vision = struct {
+    depth: u32,
+    hidden: u32,
+    intermediate: u32,
+    heads: u32,
+    patch: u32,
+    temporal_patch: u32,
+    merge: u32,
+    num_pos_emb: u32,
+    out_hidden: u32,
+    vision_start_id: u32 = 248053,
+    vision_end_id: u32 = 248054,
+    image_id: u32 = 248056,
+    video_id: u32 = 248057,
+
+    pub fn read(f: *const gguf.File, trunk_hidden: u32, trunk_file: ?*const gguf.File) !Vision {
+        if (!std.mem.eql(u8, f.getString("general.architecture") orelse "", "clip")) return error.UnsupportedArch;
+        if (!std.mem.eql(u8, f.getString("clip.projector_type") orelse "", "qwen3vl_merger")) return error.UnsupportedArch;
+        const out_hidden = try arch.u32Key(f, "clip.vision.projection_dim");
+        if (out_hidden != trunk_hidden) return error.OtherCheckpoint;
+        const pos = f.tensors.get("v.position_embd.weight") orelse return error.MissingMetadata;
+        if (pos.n_dims != 2 or pos.dims[1] == 0 or pos.dims[1] > std.math.maxInt(u32)) return error.BadMetadata;
+        var vis = Vision{
+            .depth = try arch.u32Key(f, "clip.vision.block_count"),
+            .hidden = try arch.u32Key(f, "clip.vision.embedding_length"),
+            .intermediate = try arch.u32Key(f, "clip.vision.feed_forward_length"),
+            .heads = try arch.u32Key(f, "clip.vision.attention.head_count"),
+            .patch = try arch.u32Key(f, "clip.vision.patch_size"),
+            .temporal_patch = if (f.tensors.contains("v.patch_embd.weight.1")) 2 else 1,
+            .merge = try arch.u32Key(f, "clip.vision.spatial_merge_size"),
+            .num_pos_emb = @intCast(pos.dims[1]),
+            .out_hidden = out_hidden,
+        };
+        if (trunk_file) |tf| {
+            if (tf.getArray("tokenizer.ggml.tokens")) |toks| {
+                var it = toks.strings();
+                var i: usize = 0;
+                while (it.next()) |s| : (i += 1) {
+                    if (std.mem.eql(u8, s, "<|vision_start|>")) vis.vision_start_id = @intCast(i)
+                    else if (std.mem.eql(u8, s, "<|vision_end|>")) vis.vision_end_id = @intCast(i)
+                    else if (std.mem.eql(u8, s, "<|image_pad|>")) vis.image_id = @intCast(i)
+                    else if (std.mem.eql(u8, s, "<|video_pad|>")) vis.video_id = @intCast(i);
+                }
+            }
+        }
+        return vis;
+    }
+};
+
+/// Map a Qwen3-VL / Qwen4 `mmproj` GGUF tensor to the `vision_tower.*` key that `qwen_vision.zig` reads.
+pub fn mapVisionTensor(buf: []u8, name: []const u8) ?arch.Mapped {
+    const vp = "vision_tower.";
+    const globals = [_]struct { []const u8, []const u8 }{
+        .{ "v.patch_embd.weight", vp ++ "patch_embed.proj.weight" },
+        .{ "v.patch_embd.weight.1", vp ++ "patch_embed.proj.weight.1" },
+        .{ "v.patch_embd.bias", vp ++ "patch_embed.proj.bias" },
+        .{ "v.position_embd.weight", vp ++ "pos_embed.weight" },
+        .{ "v.post_ln.weight", vp ++ "merger.norm.weight" },
+        .{ "v.post_ln.bias", vp ++ "merger.norm.bias" },
+        .{ "mm.0.weight", vp ++ "merger.linear_fc1.weight" },
+        .{ "mm.0.bias", vp ++ "merger.linear_fc1.bias" },
+        .{ "mm.2.weight", vp ++ "merger.linear_fc2.weight" },
+        .{ "mm.2.bias", vp ++ "merger.linear_fc2.bias" },
+    };
+    for (globals) |g| if (std.mem.eql(u8, name, g[0])) return .{ .name = g[1], .transform = .none };
+
+    const rest = if (std.mem.startsWith(u8, name, "v.blk.")) name["v.blk.".len..] else return null;
+    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+    const layer = std.fmt.parseInt(u32, rest[0..dot], 10) catch return null;
+    const leaf = rest[dot + 1 ..];
+    const leaves = [_]struct { []const u8, []const u8 }{
+        .{ "ln1.weight", "norm1.weight" },
+        .{ "ln1.bias", "norm1.bias" },
+        .{ "ln2.weight", "norm2.weight" },
+        .{ "ln2.bias", "norm2.bias" },
+        .{ "attn_qkv.weight", "attn.qkv.weight" },
+        .{ "attn_qkv.bias", "attn.qkv.bias" },
+        .{ "attn_out.weight", "attn.proj.weight" },
+        .{ "attn_out.bias", "attn.proj.bias" },
+        .{ "ffn_up.weight", "mlp.linear_fc1.weight" },
+        .{ "ffn_up.bias", "mlp.linear_fc1.bias" },
+        .{ "ffn_down.weight", "mlp.linear_fc2.weight" },
+        .{ "ffn_down.bias", "mlp.linear_fc2.bias" },
+    };
+    for (leaves) |l| if (std.mem.eql(u8, leaf, l[0])) {
+        const out = std.fmt.bufPrint(buf, "{s}blocks.{d}.{s}", .{ vp, layer, l[1] }) catch return null;
+        return .{ .name = out, .transform = .none };
+    };
+    return null;
+}
+
 /// The config.json of our qwen4_exp packs, text only (no MTP head, no tower: the file carries neither).
 pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
+    return configJsonWith(allocator, hp, null);
+}
+
+/// The config.json of our qwen4_exp packs, optionally carrying a `vision_config` from an `mmproj-*.gguf` sidecar.
+pub fn configJsonWith(allocator: std.mem.Allocator, hp: Hparams, vision: ?Vision) ![]u8 {
     const b = hp.base;
     var layer_types: std.ArrayList(u8) = .empty;
     defer layer_types.deinit(allocator);
@@ -177,11 +275,32 @@ pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
         .vocab = b.vocab,
     });
     defer allocator.free(trunk);
+    const vis_part: []u8 = if (vision) |v| try std.fmt.allocPrint(allocator,
+        \\,"video_token_id":{[vid]d},"vision_start_token_id":{[vstart]d},"vision_end_token_id":{[vend]d},
+        \\"vision_config":{{"depth":{[depth]d},"hidden_size":{[hidden]d},"intermediate_size":{[inter]d},
+        \\"num_heads":{[heads]d},"patch_size":{[patch]d},"temporal_patch_size":{[tpatch]d},"spatial_merge_size":{[merge]d},
+        \\"in_channels":3,"num_position_embeddings":{[npos]d},"out_hidden_size":{[outh]d},"model_type":"qwen4_exp_vision"}}
+    , .{
+        .vid = v.video_id,
+        .vstart = v.vision_start_id,
+        .vend = v.vision_end_id,
+        .depth = v.depth,
+        .hidden = v.hidden,
+        .inter = v.intermediate,
+        .heads = v.heads,
+        .patch = v.patch,
+        .tpatch = v.temporal_patch,
+        .merge = v.merge,
+        .npos = v.num_pos_emb,
+        .outh = v.out_hidden,
+    }) else try allocator.dupe(u8, "");
+    defer allocator.free(vis_part);
+    const img_id = if (vision) |v| (if (hp.image_token != 0) hp.image_token else v.image_id) else hp.image_token;
     return std.fmt.allocPrint(allocator,
         \\{{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp","tie_word_embeddings":{[tied]},
         \\"eos_token_id":{[eos_id]d},"image_token_id":{[image]d},"qwen4_norm_convention":"folded",
-        \\"quantization":{{"group_size":32,"bits":4,"mode":"affine"}},"text_config":{{{[trunk]s},{[ple]s}}}}}
-    , .{ .tied = b.tied, .eos_id = b.eos_id, .image = hp.image_token, .trunk = trunk, .ple = ple });
+        \\"quantization":{{"group_size":32,"bits":4,"mode":"affine"}},"text_config":{{{[trunk]s},{[ple]s}}}{[vis]s}}}
+    , .{ .tied = b.tied, .eos_id = b.eos_id, .image = img_id, .trunk = trunk, .ple = ple, .vis = vis_part });
 }
 
 /// The indexer's two halves, joined into `self_attn.indexer.index_qk_proj` by `joinIndexer`.
@@ -358,4 +477,58 @@ test "fused: the merged projections split into the unfused names, rows a then b"
     try std.testing.expectEqual(@as(u32, 8192), fused("attn_qkv_gate.weight", hp).?.a_rows);
     try std.testing.expectEqual(@as(u32, 32), fused("ssm_beta_alpha.weight", hp).?.a_rows);
     try std.testing.expect(fused("ssm_out.weight", hp) == null);
+}
+
+test "qwen3vl mmproj: Vision.read, mapVisionTensor, and configJsonWith" {
+    const a = std.testing.allocator;
+    var f = gguf.File{ .arena = std.heap.ArenaAllocator.init(a), .version = 3 };
+    defer f.deinit();
+    const aa = f.arena.allocator();
+    try f.kv.put(aa, "general.architecture", .{ .string = "clip" });
+    try f.kv.put(aa, "clip.projector_type", .{ .string = "qwen3vl_merger" });
+    try f.kv.put(aa, "clip.vision.projection_dim", .{ .uint = 2048 });
+    try f.kv.put(aa, "clip.vision.block_count", .{ .uint = 27 });
+    try f.kv.put(aa, "clip.vision.embedding_length", .{ .uint = 1152 });
+    try f.kv.put(aa, "clip.vision.feed_forward_length", .{ .uint = 4304 });
+    try f.kv.put(aa, "clip.vision.attention.head_count", .{ .uint = 16 });
+    try f.kv.put(aa, "clip.vision.patch_size", .{ .uint = 16 });
+    try f.kv.put(aa, "clip.vision.spatial_merge_size", .{ .uint = 2 });
+    try f.tensors.put(aa, "v.position_embd.weight", .{ .dims = .{ 1152, 2304, 1, 1 }, .n_dims = 2, .ty = .f32, .data = &.{} });
+    try f.tensors.put(aa, "v.patch_embd.weight.1", .{ .dims = .{ 16, 16, 3, 1152 }, .n_dims = 4, .ty = .f32, .data = &.{} });
+
+    const vis = try Vision.read(&f, 2048, null);
+    try std.testing.expectEqual(@as(u32, 27), vis.depth);
+    try std.testing.expectEqual(@as(u32, 1152), vis.hidden);
+    try std.testing.expectEqual(@as(u32, 2304), vis.num_pos_emb);
+    try std.testing.expectEqual(@as(u32, 2), vis.temporal_patch);
+    try std.testing.expectError(error.OtherCheckpoint, Vision.read(&f, 5120, null));
+
+    var buf: [96]u8 = undefined;
+    try std.testing.expectEqualStrings("vision_tower.patch_embed.proj.weight", mapVisionTensor(&buf, "v.patch_embd.weight").?.name);
+    try std.testing.expectEqualStrings("vision_tower.patch_embed.proj.weight.1", mapVisionTensor(&buf, "v.patch_embd.weight.1").?.name);
+    try std.testing.expectEqualStrings("vision_tower.pos_embed.weight", mapVisionTensor(&buf, "v.position_embd.weight").?.name);
+    try std.testing.expectEqualStrings("vision_tower.blocks.12.attn.qkv.weight", mapVisionTensor(&buf, "v.blk.12.attn_qkv.weight").?.name);
+    try std.testing.expectEqualStrings("vision_tower.blocks.12.mlp.linear_fc2.bias", mapVisionTensor(&buf, "v.blk.12.ffn_down.bias").?.name);
+    try std.testing.expectEqualStrings("vision_tower.merger.norm.weight", mapVisionTensor(&buf, "v.post_ln.weight").?.name);
+    try std.testing.expectEqualStrings("vision_tower.merger.linear_fc2.weight", mapVisionTensor(&buf, "mm.2.weight").?.name);
+    try std.testing.expect(mapVisionTensor(&buf, "unknown.weight") == null);
+
+    var hp = std.mem.zeroes(Hparams);
+    hp.base.n_layers = 4;
+    hp.base.full_attn_interval = 4;
+    hp.base.head_dim = 256;
+    hp.base.hidden = 2048;
+    hp.ngram_size = 2;
+    hp.heads_per_ngram = 8;
+    hp.ple_row = 128;
+    hp.ngram_divisor = 512;
+    const json = try configJsonWith(a, hp, vis);
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const vc = parsed.value.object.get("vision_config").?.object;
+    try std.testing.expectEqual(@as(i64, 27), vc.get("depth").?.integer);
+    try std.testing.expectEqual(@as(i64, 2304), vc.get("num_position_embeddings").?.integer);
+    try std.testing.expectEqual(@as(i64, 2048), vc.get("out_hidden_size").?.integer);
+    try std.testing.expectEqual(@as(i64, 248053), parsed.value.object.get("vision_start_token_id").?.integer);
 }

@@ -76,6 +76,17 @@ fn configJson(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.File
         }
         return gguf.gguf_arch.inkling2.configJson(allocator, arch.inkling2, ds);
     }
+    if (arch == .qwen4exp) {
+        const q4 = gguf.gguf_arch.qwen4exp;
+        var vision: ?q4.Vision = null;
+        if (visionTower(io, allocator, f, path)) |tower| {
+            defer allocator.free(tower);
+            var v = try gguf.gguf.File.open(allocator, tower);
+            defer v.deinit();
+            vision = try q4.Vision.read(&v, arch.qwen4exp.base.hidden, f);
+        }
+        return q4.configJsonWith(allocator, arch.qwen4exp, vision);
+    }
     if (arch != .deepseek41) return gguf.meta.configJson(allocator, f);
     const ds41 = gguf.gguf_arch.deepseek41;
     var ds: ?ds41.Dspark = null;
@@ -120,24 +131,38 @@ pub fn weightBytes(io: std.Io, model_dir: []const u8) ?u64 {
         defer allocator.free(tower);
         var v = gguf.gguf.File.open(allocator, tower) catch return bytes;
         defer v.deinit();
-        bytes += gguf.weights.visionResidentBytes(&v, (gguf.gguf_arch.Arch.read(&f) catch return bytes).deepseek41) catch 0;
+        bytes += switch (gguf.gguf_arch.Arch.read(&f) catch return bytes) {
+            .deepseek41 => |hp| gguf.weights.visionResidentBytes(&v, hp) catch 0,
+            .qwen4exp => |hp| gguf.weights.qwenVisionResidentBytes(&v, hp) catch 0,
+            else => 0,
+        };
     }
     return bytes;
 }
 
-/// The vision tower GGUF beside the DeepSeek-V4.1 set at `path` (`gguf_files.findVisionSidecar`) when it was built
-/// for this set (`deepseek41.Vision.read`). Caller frees.
+/// The vision tower GGUF beside the set at `path` (`gguf_files.findVisionSidecar`) when it was built
+/// for this set (DeepSeek-V4.1 or Qwen4 `qwen3vl_merger` mmproj). Caller frees.
 fn visionTower(io: std.Io, allocator: std.mem.Allocator, f: *const gguf.gguf.File, path: []const u8) ?[]u8 {
     const trunk = gguf.gguf_arch.Arch.read(f) catch return null;
-    if (trunk != .deepseek41) return null;
+    if (trunk != .deepseek41 and trunk != .qwen4exp) return null;
     const tower = gguf_files.findVisionSidecar(io, allocator, path) orelse return null;
     var v = gguf.gguf.File.open(allocator, tower) catch {
         allocator.free(tower);
         return null;
     };
     defer v.deinit();
-    if (gguf.gguf_arch.deepseek41.Vision.read(&v, trunk.deepseek41, f.getString("general.source.revision"))) |_| return tower else |e|
-        log.info("[gguf] mlx engine: {s} is not this set's vision tower ({s})\n", .{ std.fs.path.basename(tower), @errorName(e) });
+    const ok = switch (trunk) {
+        .deepseek41 => |hp| if (gguf.gguf_arch.deepseek41.Vision.read(&v, hp, f.getString("general.source.revision"))) |_| true else |e| blk: {
+            log.info("[gguf] mlx engine: {s} is not this set's vision tower ({s})\n", .{ std.fs.path.basename(tower), @errorName(e) });
+            break :blk false;
+        },
+        .qwen4exp => |hp| if (gguf.gguf_arch.qwen4exp.Vision.read(&v, hp.base.hidden, f)) |_| true else |e| blk: {
+            log.info("[gguf] mlx engine: {s} is not this set's vision tower ({s})\n", .{ std.fs.path.basename(tower), @errorName(e) });
+            break :blk false;
+        },
+        else => false,
+    };
+    if (ok) return tower;
     allocator.free(tower);
     return null;
 }
@@ -209,7 +234,11 @@ pub fn loadVision(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u
     defer allocator.free(tower);
     var v = try gguf.gguf.File.open(allocator, tower);
     defer v.deinit();
-    try gguf.weights.loadVision(allocator, &v, (try gguf.gguf_arch.Arch.read(&f)).deepseek41, out, mlx.gpuStream());
+    switch (try gguf.gguf_arch.Arch.read(&f)) {
+        .deepseek41 => |hp| try gguf.weights.loadVision(allocator, &v, hp, out, mlx.gpuStream()),
+        .qwen4exp => |hp| try gguf.weights.loadQwenVision(allocator, &v, hp, out, mlx.gpuStream()),
+        else => return false,
+    }
     log.info("[gguf] mlx engine: vision {s}\n", .{std.fs.path.basename(tower)});
     return true;
 }

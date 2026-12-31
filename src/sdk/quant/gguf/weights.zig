@@ -396,6 +396,49 @@ pub fn visionResidentBytes(f: *const gguf.File, hp: arch_mod.deepseek41.Hparams)
     return total;
 }
 
+/// Load a Qwen3-VL / Qwen4 `mmproj-*.gguf` vision tower into `out` under `vision_tower.*` keys.
+pub fn loadQwenVision(allocator: std.mem.Allocator, f: *const gguf.File, hp: arch_mod.qwen4exp.Hparams, out: *WeightMap, s: mlx.mlx_stream) !void {
+    _ = try arch_mod.qwen4exp.Vision.read(f, hp.base.hidden, null);
+    const arch: Arch = .{ .qwen4exp = hp };
+    var buf: [96]u8 = undefined;
+    var it = f.tensors.iterator();
+    while (it.next()) |e| {
+        const mapped = arch_mod.qwen4exp.mapVisionTensor(&buf, e.key_ptr.*) orelse return error.UnsupportedTensor;
+        try loadTensor(allocator, f, e.key_ptr.*, e.value_ptr.*, mapped, arch, arch.gdn(), true, out, s);
+    }
+    try joinQwenPatchEmbed(allocator, out, s);
+}
+
+/// Stack `v.patch_embd.weight` (`[out, 3, ps, ps]`) and `v.patch_embd.weight.1` (`[out, 3, ps, ps]`)
+/// along temporal axis 2 into `[out, 3, 2, ps, ps]` (`channels_first`), matching `qwen_vision.zig`.
+fn joinQwenPatchEmbed(allocator: std.mem.Allocator, out: *WeightMap, s: mlx.mlx_stream) !void {
+    const w1 = out.fetchRemove("vision_tower.patch_embed.proj.weight.1") orelse return;
+    defer allocator.free(w1.key);
+    defer _ = mlx.mlx_array_free(w1.value);
+    const w0_ptr = out.getPtr("vision_tower.patch_embed.proj.weight") orelse return error.UnsupportedTensor;
+    const parts = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts);
+    _ = mlx.mlx_vector_array_append_value(parts, w0_ptr.*);
+    _ = mlx.mlx_vector_array_append_value(parts, w1.value);
+    var stacked = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_stack_axis(&stacked, parts, 2, s));
+    try mlx.check(mlx.mlx_array_eval(stacked));
+    _ = mlx.mlx_array_free(w0_ptr.*);
+    w0_ptr.* = stacked;
+}
+
+/// `residentBytes` of a Qwen3-VL / Qwen4 `mmproj-*.gguf` vision tower (`loadQwenVision`).
+pub fn qwenVisionResidentBytes(f: *const gguf.File, hp: arch_mod.qwen4exp.Hparams) !u64 {
+    _ = try arch_mod.qwen4exp.Vision.read(f, hp.base.hidden, null);
+    var total: u64 = 0;
+    var buf: [96]u8 = undefined;
+    for (f.tensors.keys(), f.tensors.values()) |name, t| {
+        if (arch_mod.qwen4exp.mapVisionTensor(&buf, name) == null) return error.UnsupportedTensor;
+        total += loadedBytes(t, false, null);
+    }
+    return total;
+}
+
 /// Every `*<suffix>` A_log in bf16, as our qwen4_exp packs and mlx-lm's Nemotron-H packs ship it: the fused GDN decode
 /// and Mamba2 step kernels read it in the activation dtype and decline an f32 one (Mamba2 then scans row by row).
 fn narrowALog(out: *WeightMap, suffix: []const u8, s: mlx.mlx_stream) !void {
